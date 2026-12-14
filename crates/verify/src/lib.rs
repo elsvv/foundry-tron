@@ -11,7 +11,7 @@ extern crate tracing;
 
 mod etherscan;
 
-mod tronscan;
+pub mod tronscan;
 
 pub mod provider;
 

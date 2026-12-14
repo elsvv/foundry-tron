@@ -36,9 +36,9 @@ use serde::Deserialize;
 use std::time::Duration;
 
 /// Tron mainnet chain id (`728126428`).
-pub(crate) const TRON_MAINNET_CHAIN_ID: u64 = 728_126_428;
+pub const TRON_MAINNET_CHAIN_ID: u64 = 728_126_428;
 /// Tron Nile testnet chain id (`3448148188`).
-pub(crate) const TRON_NILE_CHAIN_ID: u64 = 3_448_148_188;
+pub const TRON_NILE_CHAIN_ID: u64 = 3_448_148_188;
 
 /// Canonical mainnet TronScan API host.
 const MAINNET_API_HOST: &str = "https://apilist.tronscanapi.com";
@@ -54,7 +54,7 @@ const INFO_STATUS_VERIFIED: i64 = 2;
 
 /// The resolved TronScan hosts for a verification run.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TronscanHosts {
+pub struct TronscanHosts {
     /// API base without a trailing slash, e.g. `https://nileapi.tronscan.org`.
     pub api: String,
     /// Browser contract-page base, e.g. `https://nile.tronscan.org/#/contract`.
@@ -69,7 +69,7 @@ pub(crate) struct TronscanHosts {
 /// work); the browser link is still filled in when the chain id is recognized.
 /// When neither a URL nor a recognized chain id is available the caller cannot
 /// know where to submit, so this returns a clear error asking for `--verifier-url`.
-pub(crate) fn resolve_tronscan_hosts(
+pub fn resolve_tronscan_hosts(
     chain_id: Option<u64>,
     verifier_url: Option<&str>,
 ) -> Result<TronscanHosts> {

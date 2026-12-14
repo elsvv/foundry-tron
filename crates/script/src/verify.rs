@@ -131,6 +131,17 @@ impl VerifyBundle {
 
     /// Configures the chain and sets the etherscan key, if available
     pub fn set_chain(&mut self, config: &Config, chain: Chain) -> Result<()> {
+        if config.networks.is_tron() {
+            // Tron verification routes through keyless TronScan; do not touch Etherscan/Sourcify
+            // config (a misconfigured `[etherscan]` alias must not block TronScan verification).
+            self.source_sourcify_url = None;
+            self.source_etherscan_url = None;
+            self.source_etherscan_key = None;
+            self.etherscan.key = None;
+            self.etherscan.chain = Some(chain);
+            return Ok(());
+        }
+
         // If dealing with multiple chains, we need to be able to change in between the config
         // chain_id.
         let config_key = source_api_key(config, chain);
@@ -244,7 +255,7 @@ impl VerifyBundle {
             print_submission_result_to_stdout: false,
             retry: self.retry,
             libraries: libraries.to_vec(),
-            root: None,
+            root: self.project_paths.root.clone(),
             verifier: self.verifier.clone(),
             via_ir: self.via_ir,
             license_type: None,
@@ -422,6 +433,12 @@ fn take_matching_index<T>(
     Some(index)
 }
 
+fn should_run_verification(verify: &VerifyBundle, config: &Config) -> bool {
+    verify.etherscan.has_key()
+        || !verify.verifier.effective_type().is_etherscan()
+        || config.networks.is_tron()
+}
+
 /// Given the broadcast log, it matches transactions with receipts, and tries to verify any
 /// created contract on etherscan.
 async fn verify_contracts<FEN: FoundryEvmNetwork>(
@@ -433,7 +450,7 @@ async fn verify_contracts<FEN: FoundryEvmNetwork>(
 
     verify.set_chain(config, sequence.chain.into())?;
 
-    if verify.etherscan.has_key() || !verify.verifier.effective_type().is_etherscan() {
+    if should_run_verification(&verify, config) {
         trace!(target: "script", "prepare future verifications");
 
         let mut verification_jobs = Vec::with_capacity(sequence.receipts.len());
@@ -975,5 +992,85 @@ mod tests {
             "chain 1111: At least one of `url` or `chain` must be present for Etherscan config with unknown alias `broken`\n\
              chain 2222: At least one of `url` or `chain` must be present for Etherscan config with unknown alias `broken`"
         );
+    }
+
+    #[test]
+    fn tron_verify_gate_runs_without_etherscan_api_key() {
+        // Broken etherscan alias must not prevent Tron `set_chain` from succeeding.
+        let tron_config = Config {
+            networks: foundry_evm_networks::NetworkConfigs::with_tron(),
+            etherscan_api_key: Some("broken".into()),
+            etherscan: serde_json::from_str(r#"{"broken":{"key":"KEY"}}"#).unwrap(),
+            ..Default::default()
+        };
+
+        for verifier in [
+            VerifierArgs::default(),
+            VerifierArgs {
+                verifier: Some(VerificationProviderType::Tronscan),
+                ..Default::default()
+            },
+            VerifierArgs {
+                verifier: Some(VerificationProviderType::Etherscan),
+                ..Default::default()
+            },
+        ] {
+            let mut verify = bundle(&tron_config, verifier);
+            verify
+                .set_chain(&tron_config, Chain::from(forge_verify::tronscan::TRON_NILE_CHAIN_ID))
+                .unwrap();
+            assert_eq!(
+                verify.etherscan.chain,
+                Some(Chain::from(forge_verify::tronscan::TRON_NILE_CHAIN_ID))
+            );
+            assert!(!verify.etherscan.has_key());
+            assert!(
+                should_run_verification(&verify, &tron_config),
+                "Tron verification must enter keyless TronScan even without an Etherscan key"
+            );
+        }
+
+        // Control: non-Tron explicit Etherscan without a key does NOT enter verification.
+        let eth_config = Config::default();
+        let verify = bundle(
+            &eth_config,
+            VerifierArgs {
+                verifier: Some(VerificationProviderType::Etherscan),
+                ..Default::default()
+            },
+        );
+        assert!(!should_run_verification(&verify, &eth_config));
+    }
+
+    #[test]
+    fn get_verify_args_preserves_project_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::with_root(dir.path()).sanitized();
+        let mut verify = bundle(&config, VerifierArgs::default());
+        let bytecode = Bytes::from_static(&[0x60, 0x00]);
+        verify.known_contracts = ContractsByArtifact::new([(
+            ArtifactId {
+                path: "out/Test.json".into(),
+                name: "Test".into(),
+                source: "src/Test.sol".into(),
+                version: Version::new(0, 8, 27),
+                build_id: String::new(),
+                profile: "default".into(),
+            },
+            CompactContractBytecode {
+                abi: Some(Default::default()),
+                bytecode: Some(CompactBytecode {
+                    object: BytecodeObject::Bytecode(bytecode.clone()),
+                    source_map: None,
+                    link_references: Default::default(),
+                }),
+                deployed_bytecode: None,
+            },
+        )]);
+
+        let args = verify
+            .get_verify_args(Address::ZERO, 0, &bytecode, &[], EvmVersion::Osaka)
+            .expect("should build VerifyArgs");
+        assert_eq!(args.root.as_deref(), Some(config.root.as_path()));
     }
 }

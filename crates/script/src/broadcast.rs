@@ -1247,6 +1247,14 @@ impl<FEN: FoundryEvmNetwork> BundledState<FEN> {
     }
 
     pub async fn verify_preflight_check(&self) -> Result<()> {
+        if self.script_config.config.networks.is_tron() {
+            return crate::tron::tron_verify_preflight_check(
+                self.sequence.sequences().iter().map(|sequence| sequence.chain),
+                &self.args.verifier,
+                self.args.verify_external,
+            );
+        }
+
         if self.args.verify_external && self.script_config.config.offline {
             bail!("External contract verification is unavailable in offline mode");
         }

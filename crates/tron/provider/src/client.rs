@@ -403,6 +403,31 @@ impl TronProvider {
         opts: &TxOptions,
         poll: (u32, Duration),
     ) -> Result<(B256, Address, TxInfo), TronError> {
+        self.deploy_contract_with_params(
+            signer,
+            bytecode_with_args,
+            name,
+            DEFAULT_ORIGIN_ENERGY_LIMIT,
+            DEFAULT_USER_FEE_PERCENT,
+            opts,
+            poll,
+        )
+        .await
+    }
+
+    /// Like [`Self::deploy_contract`], with explicit `origin_energy_limit` and
+    /// `user_fee_percentage` (`consume_user_resource_percent`) contract parameters.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn deploy_contract_with_params<S: Signer + ?Sized>(
+        &self,
+        signer: &S,
+        bytecode_with_args: Vec<u8>,
+        name: &str,
+        origin_energy_limit: i64,
+        user_fee_percentage: i64,
+        opts: &TxOptions,
+        poll: (u32, Duration),
+    ) -> Result<(B256, Address, TxInfo), TronError> {
         let owner = signer.address();
         let (rb, now_ms) = self.tapos().await?;
         let raw = build_create_raw(
@@ -410,8 +435,8 @@ impl TronProvider {
             bytecode_with_args,
             name,
             0,
-            DEFAULT_ORIGIN_ENERGY_LIMIT,
-            DEFAULT_USER_FEE_PERCENT,
+            origin_energy_limit,
+            user_fee_percentage,
             rb,
             now_ms,
             opts,

@@ -784,10 +784,12 @@ impl VerifyArgs {
     /// multipart verify request. TronScan returns the terminal result directly (no async GUID), so
     /// when `--watch` is set the contract's `/info` is re-queried until `status == 2`.
     async fn run_tron(self, config: Config) -> Result<()> {
-        // Route by chain id from config (`chain_id` in foundry.toml). A Tron node's partial `eth_*`
-        // surface makes alloy chain-resolution unreliable, so we deliberately do not query it here;
-        // when the chain id is unknown, `resolve_tronscan_hosts` requires `--verifier-url`.
-        let chain_id = config.chain.map(|c| c.id());
+        self.validate_tron_verifier()?;
+        // Route by chain id (`--chain` / `VerifyBundle::set_chain`, falling back to `chain_id` in
+        // foundry.toml). A Tron node's partial `eth_*` surface makes alloy chain-resolution
+        // unreliable, so we deliberately do not query it here; when the chain id is unknown,
+        // `resolve_tronscan_hosts` requires `--verifier-url`.
+        let chain_id = self.etherscan.chain.or(config.chain).map(|c| c.id());
         let verifier_url = self.verifier.verifier_url.clone();
         let context = self.resolve_tron_context(config)?;
         let hosts = resolve_tronscan_hosts(chain_id, verifier_url.as_deref())?;
@@ -822,12 +824,27 @@ impl VerifyArgs {
     /// --verify` fail fast on a misconfigured verify request before it deploys and spends TRX.
     /// The `address` is not read (a placeholder is fine for the pre-broadcast preflight).
     pub async fn tron_preflight_check(&self, config: Config) -> Result<()> {
-        let chain_id = config.chain.map(|c| c.id());
+        self.validate_tron_verifier()?;
+        let chain_id = self.etherscan.chain.or(config.chain).map(|c| c.id());
         let verifier_url = self.verifier.verifier_url.clone();
         let hosts = resolve_tronscan_hosts(chain_id, verifier_url.as_deref())?;
         let context = self.resolve_tron_context(config)?;
         let mut provider = TronscanVerificationProvider::new(hosts);
         provider.preflight_verify_check(self.clone(), context).await
+    }
+
+    /// Rejects an explicit non-TronScan `--verifier` when running on a Tron project.
+    fn validate_tron_verifier(&self) -> Result<()> {
+        if let Some(explicit) = self.verifier.verifier
+            && explicit != VerificationProviderType::Tronscan
+        {
+            eyre::bail!(
+                "unsupported verifier `{explicit}` for Tron network (`network = \"tron\"`); \
+                 Tron verification routes through TronScan automatically (omit `--verifier` or \
+                 pass `--verifier tronscan`)"
+            );
+        }
+        Ok(())
     }
 
     /// Resolves a [`VerificationContext`] for the Tron path.
@@ -1605,5 +1622,34 @@ mod tests {
         let runs = args.collect_runs(Chain::mainnet(), None, resolved, true).unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].label, VerificationProviderType::Blockscout);
+    }
+
+    #[test]
+    fn tron_verifier_validation_accepts_default_and_tronscan_rejects_others() {
+        let default_args: VerifyArgs = VerifyArgs::parse_from([
+            "foundry-cli",
+            "0x0000000000000000000000000000000000000000",
+            "src/Counter.sol:Counter",
+        ]);
+        assert!(default_args.validate_tron_verifier().is_ok());
+
+        let tronscan_args: VerifyArgs = VerifyArgs::parse_from([
+            "foundry-cli",
+            "0x0000000000000000000000000000000000000000",
+            "src/Counter.sol:Counter",
+            "--verifier",
+            "tronscan",
+        ]);
+        assert!(tronscan_args.validate_tron_verifier().is_ok());
+
+        let etherscan_args: VerifyArgs = VerifyArgs::parse_from([
+            "foundry-cli",
+            "0x0000000000000000000000000000000000000000",
+            "src/Counter.sol:Counter",
+            "--verifier",
+            "etherscan",
+        ]);
+        let err = etherscan_args.validate_tron_verifier().unwrap_err().to_string();
+        assert!(err.contains("etherscan"), "unexpected error: {err}");
     }
 }

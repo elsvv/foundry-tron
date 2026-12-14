@@ -586,14 +586,6 @@ impl ScriptArgs {
                 // and sends them through `/wallet/*` rather than `eth_sendRawTransaction`.
                 // On-chain fork simulation (phase 2) needs full `eth_*` and is skipped by forcing
                 // `skip_simulation`.
-                if self.verify {
-                    eyre::bail!(
-                        "--verify is not supported under `forge script` on tron yet; broadcast without \
-                         --verify, then verify each deployed contract with `forge verify-contract \
-                         <address> <path>:<name>` (or deploy with `forge create --verify`) — both \
-                         route to the TronScan provider"
-                    );
-                }
                 let mut this = self;
                 this.skip_simulation = true;
                 Box::pin(async move {
@@ -608,7 +600,10 @@ impl ScriptArgs {
                         Some(bundled) => bundled,
                         None => return Ok(()),
                     };
-                    bundled.broadcast_tron().await?;
+                    let broadcasted = bundled.broadcast_tron().await?;
+                    if broadcasted.args.verify {
+                        broadcasted.verify().await?;
+                    }
                     Ok(())
                 })
                 .await
@@ -2511,7 +2506,8 @@ mod tests {
             root.as_os_str().to_str().unwrap(),
         ]);
 
-        let (config, evm_opts) = args.resolved_evm_opts().await.unwrap();
+        let (config, evm_opts) = args.load_config_and_evm_opts().unwrap();
+        let (config, evm_opts) = args.resolved_evm_opts(config, evm_opts).await.unwrap();
         assert!(evm_opts.networks.is_tron());
         // Tron never forks: the endpoint is a broadcast target, not an EVM fork.
         assert!(evm_opts.fork_url.is_none());
@@ -2549,7 +2545,8 @@ mod tests {
             root.as_os_str().to_str().unwrap(),
         ]);
 
-        let err = args.resolved_evm_opts().await.unwrap_err();
+        let (config, evm_opts) = args.load_config_and_evm_opts().unwrap();
+        let err = args.resolved_evm_opts(config, evm_opts).await.unwrap_err();
         assert!(err.to_string().contains("forking a Tron node is not supported"), "{err}");
     }
 

@@ -25,8 +25,11 @@ use alloy_network::Ethereum;
 use alloy_primitives::{Address, B256, Bloom, TxKind, U256, hex};
 use alloy_rpc_types::TransactionReceipt;
 use alloy_signer::Signer;
-use eyre::{Result, bail};
-use forge_script_sequence::{TransactionWithMetadata, TronTxMeta};
+use eyre::{Context, Result, bail};
+use forge_script_sequence::{ScriptSequence, TransactionWithMetadata, TronTxMeta};
+use forge_verify::{
+    VerifierArgs, provider::VerificationProviderType, tronscan::resolve_tronscan_hosts,
+};
 use foundry_common::shell;
 use foundry_config::TronConfig;
 use foundry_evm::core::evm::TronEvmNetwork;
@@ -99,10 +102,15 @@ impl BundledState<TronEvmNetwork> {
 
         // Library predeploys become their own `Create` transactions with an EVM-scheme address the
         // rest of the script links against. Remapping those to the txid-derived Tron address after
-        // the fact would desync every already-linked reference, so predeploys are out of scope for
-        // this stage. Counter needs none; a script that does is rejected up front.
+        // the fact would desync every already-linked reference, so automatic library predeploys are
+        // unsupported on Tron.
         if build_data.predeploy_libraries.libraries_count() > 0 {
-            bail!("library predeploys on tron: stage 2");
+            bail!(
+                "automatic library predeploys are not supported on Tron: Tron deploy addresses \
+                 are derived from the broadcast txid rather than an EVM nonce, so pre-linked \
+                 library addresses from simulation cannot be remapped after broadcast. Deploy the \
+                 libraries first and pass their addresses with `--libraries`."
+            );
         }
 
         // Tron uses the async `sign_hash` path, so every WalletSigner backend works.
@@ -150,8 +158,11 @@ impl BundledState<TronEvmNetwork> {
             let mut contract_cache: HashMap<Address, bool> = HashMap::new();
 
             for index in already..total {
-                let (call, sim_addr, to_for_receipt, from) =
-                    classify(&sequence.sequences()[i].transactions[index], &remap, &script_config)?;
+                let (call, sim_addr, to_for_receipt, from) = classify(
+                    &sequence.sequences()[i].transactions[index],
+                    &remap,
+                    script_config.evm_opts.sender,
+                )?;
                 // A value-only call (empty calldata) whose destination is a contract must use
                 // `TriggerSmartContract`, not `TransferContract`. Resolved here, after `classify`
                 // has applied the deploy remap, so a transfer to a just-deployed contract is
@@ -262,6 +273,21 @@ impl BundledState<TronEvmNetwork> {
         }
 
         if !shell::is_json() {
+            let deployed = collect_deployed_contracts(sequence.sequences());
+            if !deployed.is_empty() {
+                sh_println!(
+                    "\n## Deployed contracts on Tron (real on-chain addresses; simulation stdout above printed local EVM-nonce placeholders — also written to broadcast/.../run-latest.json):"
+                )?;
+                for contract in &deployed {
+                    sh_println!(
+                        "  {} -> {} ({:#x}) [tx {}]",
+                        contract.name,
+                        contract.base58,
+                        contract.address,
+                        hex::encode(contract.txid),
+                    )?;
+                }
+            }
             sh_println!("\n\n==========================")?;
             sh_println!("\nTRON EXECUTION COMPLETE & SUCCESSFUL.")?;
         }
@@ -276,10 +302,10 @@ impl BundledState<TronEvmNetwork> {
 fn classify(
     tx: &TransactionWithMetadata<Ethereum>,
     remap: &HashMap<Address, Address>,
-    script_config: &crate::ScriptConfig<TronEvmNetwork>,
+    default_sender: Address,
 ) -> Result<(TronCall, Option<Address>, Option<Address>, Address)> {
     let inner = tx.tx();
-    let from = inner.from().unwrap_or(script_config.evm_opts.sender);
+    let from = inner.from().unwrap_or(default_sender);
     let value = value_to_sun(inner.value())?;
 
     let (call, to_for_receipt) = match inner.to() {
@@ -651,6 +677,68 @@ fn report_progress(sent: &SentTx) -> Result<()> {
     Ok(())
 }
 
+/// Validates Tron verification options before broadcasting so misconfigured `--verify` flags fail
+/// fast before spending TRX.
+///
+/// TronScan verification is keyless, so no Etherscan API key or credential probe is required.
+/// Instead, this checks that `--verify-external` is not requested, no non-TronScan `--verifier` was
+/// explicitly chosen, and every sequence chain can route to a TronScan API host (mainnet, Nile, or
+/// an explicit `--verifier-url`).
+pub(crate) fn tron_verify_preflight_check(
+    chains: impl IntoIterator<Item = u64>,
+    verifier: &VerifierArgs,
+    verify_external: bool,
+) -> Result<()> {
+    if verify_external {
+        bail!(
+            "--verify-external is not supported on Tron: TronScan does not support external \
+             Etherscan/Sourcify provenance discovery"
+        );
+    }
+    if let Some(explicit) = verifier.verifier
+        && explicit != VerificationProviderType::Tronscan
+    {
+        bail!(
+            "unsupported verifier `{explicit}` for Tron network (`network = \"tron\"`); \
+             Tron verification routes through TronScan automatically (omit `--verifier` or \
+             pass `--verifier tronscan`)"
+        );
+    }
+    for chain_id in chains {
+        resolve_tronscan_hosts(Some(chain_id), verifier.verifier_url.as_deref()).wrap_err_with(
+            || format!("Verification preflight check failed for chain {chain_id}"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Summary entry for a contract deployed during `broadcast_tron`.
+#[derive(Debug, PartialEq, Eq)]
+struct DeployedTronContract<'a> {
+    name: &'a str,
+    base58: &'a str,
+    address: Address,
+    txid: B256,
+}
+
+/// Collects all deployed contracts across broadcasted Tron sequences in execution order.
+fn collect_deployed_contracts(
+    sequences: &[ScriptSequence<Ethereum>],
+) -> Vec<DeployedTronContract<'_>> {
+    sequences
+        .iter()
+        .flat_map(|seq| seq.transactions.iter())
+        .filter_map(|tx| {
+            let tron = tx.tron.as_ref()?;
+            let base58 = tron.contract_address_base58.as_deref()?;
+            let address = tx.contract_address?;
+            let name =
+                tx.contract_name.as_deref().filter(|n| !n.is_empty()).unwrap_or("<contract>");
+            Some(DeployedTronContract { name, base58, address, txid: tron.txid })
+        })
+        .collect()
+}
+
 /// Resolves the Tron chain id for `rpc` (used to name the `broadcast/<script>/<chain>/`
 /// directory). Reads `eth_chainId` from the node's `/jsonrpc` endpoint via [`TronProvider`], which
 /// targets the correct path (the wallet base rejects JSON-RPC).
@@ -701,18 +789,6 @@ mod tests {
         TransactionWithMetadata::from_tx_request(TransactionMaybeSigned::new(req))
     }
 
-    fn script_config() -> crate::ScriptConfig<TronEvmNetwork> {
-        // A cheap default; only `evm_opts.sender` is read by `classify`.
-        crate::ScriptConfig {
-            config: Default::default(),
-            evm_opts: Default::default(),
-            sender_nonce: 1,
-            backends: Default::default(),
-            batch: false,
-            tempo: Default::default(),
-        }
-    }
-
     #[test]
     fn classify_create_from_missing_to() {
         let code = Bytes::from(vec![0x60, 0x80, 0x60, 0x40]);
@@ -723,7 +799,7 @@ mod tests {
             ..Default::default()
         });
         let (call, _, to_for_receipt, from) =
-            classify(&tx, &HashMap::new(), &script_config()).unwrap();
+            classify(&tx, &HashMap::new(), Address::ZERO).unwrap();
         assert!(matches!(call, TronCall::Create { code: c, value: 0 } if c == code.to_vec()));
         assert_eq!(to_for_receipt, None);
         assert_eq!(from, address!("0x1111111111111111111111111111111111111111"));
@@ -739,8 +815,7 @@ mod tests {
             input: data.into(),
             ..Default::default()
         });
-        let (call, _, to_for_receipt, _) =
-            classify(&tx, &HashMap::new(), &script_config()).unwrap();
+        let (call, _, to_for_receipt, _) = classify(&tx, &HashMap::new(), Address::ZERO).unwrap();
         assert!(matches!(call, TronCall::Trigger { to: t, .. } if t == to));
         assert_eq!(to_for_receipt, Some(to));
     }
@@ -754,7 +829,7 @@ mod tests {
             value: Some(U256::from(1_000_000u64)),
             ..Default::default()
         });
-        let (call, ..) = classify(&tx, &HashMap::new(), &script_config()).unwrap();
+        let (call, ..) = classify(&tx, &HashMap::new(), Address::ZERO).unwrap();
         assert!(matches!(call, TronCall::Transfer { to: t, value: 1_000_000 } if t == to));
     }
 
@@ -770,7 +845,7 @@ mod tests {
             input: Bytes::from(hex::decode("3fb5c1cb").unwrap()).into(),
             ..Default::default()
         });
-        let (call, _, to_for_receipt, _) = classify(&tx, &remap, &script_config()).unwrap();
+        let (call, _, to_for_receipt, _) = classify(&tx, &remap, Address::ZERO).unwrap();
         assert!(matches!(call, TronCall::Trigger { to: t, .. } if t == real));
         assert_eq!(to_for_receipt, Some(real));
     }
@@ -907,5 +982,129 @@ mod tests {
         assert!(verify_deploy_address(local, &bad).is_err());
         let none = TxInfo { contract_address: None, ..ok };
         assert!(verify_deploy_address(local, &none).is_err());
+    }
+
+    #[test]
+    fn tron_verify_preflight_accepts_mainnet_nile_and_custom_url() {
+        use forge_verify::tronscan::{TRON_MAINNET_CHAIN_ID, TRON_NILE_CHAIN_ID};
+
+        let default_verifier = VerifierArgs::default();
+        assert!(
+            tron_verify_preflight_check([TRON_MAINNET_CHAIN_ID], &default_verifier, false).is_ok()
+        );
+        assert!(
+            tron_verify_preflight_check([TRON_NILE_CHAIN_ID], &default_verifier, false).is_ok()
+        );
+        assert!(
+            tron_verify_preflight_check(
+                [TRON_MAINNET_CHAIN_ID, TRON_NILE_CHAIN_ID],
+                &default_verifier,
+                false,
+            )
+            .is_ok()
+        );
+
+        let explicit_tronscan = VerifierArgs {
+            verifier: Some(VerificationProviderType::Tronscan),
+            ..Default::default()
+        };
+        assert!(
+            tron_verify_preflight_check([TRON_NILE_CHAIN_ID], &explicit_tronscan, false).is_ok()
+        );
+
+        let custom_url = VerifierArgs {
+            verifier_url: Some("https://mirror.tronscan.example".into()),
+            ..Default::default()
+        };
+        assert!(tron_verify_preflight_check([2_494_104_990], &custom_url, false).is_ok());
+    }
+
+    #[test]
+    fn tron_verify_preflight_rejects_unknown_chain_external_and_wrong_verifier() {
+        use forge_verify::tronscan::TRON_NILE_CHAIN_ID;
+
+        let default_verifier = VerifierArgs::default();
+        let err =
+            tron_verify_preflight_check([999], &default_verifier, false).unwrap_err().to_string();
+        assert!(err.contains("999"), "unexpected error: {err}");
+
+        let err = tron_verify_preflight_check([TRON_NILE_CHAIN_ID], &default_verifier, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--verify-external"), "unexpected error: {err}");
+
+        let wrong_verifier = VerifierArgs {
+            verifier: Some(VerificationProviderType::Etherscan),
+            ..Default::default()
+        };
+        let err = tron_verify_preflight_check([TRON_NILE_CHAIN_ID], &wrong_verifier, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("etherscan"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn collect_deployed_contracts_filters_deploys_and_defaults_unnamed() {
+        let deploy1_addr = address!("0x1111111111111111111111111111111111111111");
+        let deploy2_addr = address!("0x2222222222222222222222222222222222222222");
+        let txid1 = B256::repeat_byte(0x11);
+        let txid2 = B256::repeat_byte(0x22);
+        let txid3 = B256::repeat_byte(0x33);
+
+        let mut deploy_named = tx_with(TransactionRequest::default());
+        deploy_named.contract_name = Some("Counter".into());
+        deploy_named.contract_address = Some(deploy1_addr);
+        deploy_named.tron = Some(TronTxMeta {
+            txid: txid1,
+            owner_base58: to_base58(Address::ZERO),
+            contract_address_base58: Some(to_base58(deploy1_addr)),
+            fee_limit: 100_000_000,
+            energy_used: Some(10_000),
+            fee_sun: Some(100_000),
+            expiration_ms: None,
+        });
+
+        let mut call_tx = tx_with(TransactionRequest::default());
+        call_tx.contract_name = Some("Counter".into());
+        call_tx.contract_address = Some(deploy1_addr);
+        call_tx.tron = Some(TronTxMeta {
+            txid: txid2,
+            owner_base58: to_base58(Address::ZERO),
+            contract_address_base58: None,
+            fee_limit: 100_000_000,
+            energy_used: Some(5_000),
+            fee_sun: Some(50_000),
+            expiration_ms: None,
+        });
+
+        let mut deploy_unnamed = tx_with(TransactionRequest::default());
+        deploy_unnamed.contract_name = Some(String::new());
+        deploy_unnamed.contract_address = Some(deploy2_addr);
+        deploy_unnamed.tron = Some(TronTxMeta {
+            txid: txid3,
+            owner_base58: to_base58(Address::ZERO),
+            contract_address_base58: Some(to_base58(deploy2_addr)),
+            fee_limit: 100_000_000,
+            energy_used: Some(12_000),
+            fee_sun: Some(120_000),
+            expiration_ms: None,
+        });
+
+        let mut seq = ScriptSequence::<Ethereum>::default();
+        seq.transactions.push_back(deploy_named);
+        seq.transactions.push_back(call_tx);
+        seq.transactions.push_back(deploy_unnamed);
+
+        let sequences = [seq];
+        let deployed = collect_deployed_contracts(&sequences);
+        assert_eq!(deployed.len(), 2);
+        assert_eq!(deployed[0].name, "Counter");
+        assert_eq!(deployed[0].address, deploy1_addr);
+        assert_eq!(deployed[0].base58, to_base58(deploy1_addr));
+        assert_eq!(deployed[0].txid, txid1);
+        assert_eq!(deployed[1].name, "<contract>");
+        assert_eq!(deployed[1].address, deploy2_addr);
+        assert_eq!(deployed[1].base58, to_base58(deploy2_addr));
+        assert_eq!(deployed[1].txid, txid3);
     }
 }

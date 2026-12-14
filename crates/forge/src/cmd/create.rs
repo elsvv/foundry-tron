@@ -302,10 +302,8 @@ impl CreateArgs {
             preflight.tron_preflight_check(config.clone()).await?;
         }
 
-        // Tron `fee_limit`/`expiration` come from the `[tron]` config, overridden by `--tron.*`.
-        // `origin_energy_limit`/`user_fee_percentage` use the provider defaults (identical to the
-        // `[tron]` defaults); non-default overrides of those two are honored on the `cast`/`forge
-        // script` paths but not here (stage-1 simplification).
+        // Tron deploy parameters (`fee_limit`, `expiration`, `origin_energy_limit`,
+        // `user_fee_percentage`) come from the `[tron]` config, overridden by `--tron.*`.
         let tron_cfg = self.tron.apply(&config.tron);
         let opts = tron_tx_options(&tron_cfg);
 
@@ -329,8 +327,17 @@ impl CreateArgs {
         }
 
         sh_status!("Deploying {} to Tron...", self.contract.name)?;
-        let (txid, addr, info) =
-            provider.deploy_contract(&signer, bytecode, "", &opts, poll).await?;
+        let (txid, addr, info) = provider
+            .deploy_contract_with_params(
+                &signer,
+                bytecode,
+                "",
+                tron_cfg.origin_energy_limit,
+                tron_cfg.user_fee_percentage,
+                &opts,
+                poll,
+            )
+            .await?;
 
         if shell::is_json() {
             let output = json!({
