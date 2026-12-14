@@ -4,11 +4,11 @@ use chrono::DateTime;
 use std::{error::Error, path::PathBuf};
 
 /// Version of the Tron toolchain layered on top of this upstream Foundry checkout. Bumped per
-/// fidelity stage (stage 4 = plan I: TIP-491 dynamic energy, precompile clamp, value-only contract
-/// calls, base58 traces, tron-solc 0.8.28). It is stamped into `--version` next to the `tron`
-/// marker so a user can tell which Tron fidelity level a binary carries, independent of the
-/// upstream Foundry version.
-const TRON_TOOLCHAIN_VERSION: &str = "0.2.0";
+/// fidelity stage (stage 5: Foundry v1.9.0 / revm 43, TVM Osaka CLZ/P256Verify/ModExp/TIP-854,
+/// tron-solc 0.8.33 + linux-arm64, forge script --verify & deployed-address summary, forge create
+/// energy params). It is stamped into `--version` next to the `tron` marker so a user can tell
+/// which Tron fidelity level a binary carries, independent of the upstream Foundry version.
+const TRON_TOOLCHAIN_VERSION: &str = "0.3.0";
 
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build.rs");
@@ -66,7 +66,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // the upstream `<version> (<...>)` shape and stays parseable by the version snapshot tests.
     // The SemVer string above is deliberately left untouched so `strip_semver_metadata`
     // (the `foundryVersionCmp`/`foundryVersionAtLeast` cheatcodes) still parses cleanly.
-    // Example: 0.3.0-dev (tron 0.2.0; 3cb96bde9b 2025-01-16T15:04:03.522021223Z)
+    // Example: 1.9.0-dev (tron 0.3.0; 3cb96bde9b 2025-01-16T15:04:03.522021223Z)
     println!(
         "cargo:rustc-env=FOUNDRY_SHORT_VERSION={version} (tron {TRON_TOOLCHAIN_VERSION}; {sha_short} {build_timestamp})"
     );
@@ -84,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     //
     // ```text
     // <BIN>
-    // Version: 0.3.0-dev (tron fork 0.2.0)
+    // Version: 1.9.0-dev (tron fork 0.3.0)
     // Commit SHA: 5186142d3bb4d1be7bb4ade548b77c8e2270717e
     // Build Timestamp: 2025-01-16T15:04:03.522021223Z (1737039843)
     // Build Profile: debug

@@ -8,8 +8,9 @@ network = "tron"
 # mainnet's chain id (728126428), so `block.chainid` resolves without pinning it
 # here. `testTronChainId` asserts that default. Set `chain_id = 3448148188` to
 # target Nile instead.
-evm_version = "cancun"
+# TVM Osaka is live on Tron mainnet (java-tron GreatVoyage-v4.8.2.4, 2026-12-14).
+evm_version = "osaka"
 # No `solc` key: on `network = "tron"` forge auto-resolves the native tron-solc
-# (github.com/tronprotocol/solidity, tag tv_0.8.27, sha256-pinned) into
-# ~/.foundry-tron/solc/tron-solc-0.8.27, downloading it once if absent. An
+# (github.com/tronprotocol/solidity, tag tv_0.8.33, sha256-pinned) into
+# ~/.foundry-tron/solc/tron-solc-0.8.33, downloading it once if absent. An
 # explicit `solc = "/abs/path"` still overrides this for a locally built binary.

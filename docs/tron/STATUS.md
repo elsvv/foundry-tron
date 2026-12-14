@@ -4,7 +4,7 @@
 
 Локальный путь на этой машине: `/Users/andrey/vibe_projects/foundry-tron` — это САМ репозиторий (плоская структура: `crates/`, `docs/tron/`, `sandbox/` прямо в корне). Никакой обёрточной папки/вложенного `foundry/` больше нет — если видите путь вида `.../foundry-tron/foundry/...`, это устаревшее упоминание из старой сессии.
 
-Обновлено: 2026-07-23. Этап 4 (план I, «fidelity») — в ветке **`tron-stage4`** (от `master`).
+Обновлено: 2026-12-14. Этап 5 (Foundry `v1.9.0`, TVM Osaka, `tron-solc 0.8.33`, `forge script --verify`, релиз `0.3.0`) — в ветке **`tron-stage5`** (от `master`).
 
 ## Документы
 
@@ -25,6 +25,7 @@
 | G | Fork-режим (`forge test --fork-url` через `/jsonrpc`) с постоянным shim `eth_getTransactionCount → 0x0` (java-tron отдаёт `-32601`) + tip-only state-читка (`/jsonrpc` берёт state только на `latest`) | ✅ Готов. Nonce-shim (G1) + unpin state-блока для tron (G2). Live read-only mainnet fork на USDT зелёный (см. «План G» ниже) |
 | H | Этап 3 «полировка/OSS» (ветка `tron-stage3`): gas-report energy+bandwidth (H2), fork-guard на явный исторический блок (H1), TRONSCAN verify — `forge verify-contract` + embedded `forge create --verify` (H3/H4), USER_GUIDE/README/version-stamp (H5), tron-live CI workflow (H6) | ✅ Готов. H1–H6 (см. «План H» ниже). Live acceptance-гейт verify E2E пройден на Nile |
 | I | Этап 4 «fidelity» (ветка `tron-stage4`): precompile-кламп = ровно java-tron (I1), value-only вызов контракта через TriggerSmartContract (I2), tron-solc 0.8.28 + динамический резолв из solc-bin (I3), chainid-дефолт/BASEFEE-env/no-op-warn (I4), getchainparameters (I5), energy_penalty/estimateenergy/`cast estimate`/fee_limit-валидация (I6), TIP-491 penalty в gas-report + фикс Deployment Energy (I7), base58 в трейсах (I8), release prep (I9) | ✅ Готов. Оффлайн-юниты зелёные; live-гейты `TRON_LIVE=1` (mainnet read-only / Nile spend) и `TRON_SOLC_DOWNLOAD=1` — см. «План I» ниже. Тулчейн-версия штампа `--version` → `0.2.0` |
+| Stage 5 | Этап 5 (ветка `tron-stage5`): мердж upstream Foundry `v1.9.0` (`revm 43.0.3`, `alloy 2.5`, `auto-opt`, `forge lsp`), TVM Osaka (`CLZ` `0x1e`, `P256Verify` `0x100`, TIP-7823/7883/871 `ModExp`, TIP-854 strict ABI на `0x09`/`0x0a`), `OnceLock`-кэширование EVM-таблиц/precompile'ов + HTTP-таймауты `TronProvider`, `tron-solc` 0.8.29–0.8.33 (дефолт 0.8.33) + нативный `linux-arm64`, `forge script --verify` + post-broadcast сводная таблица адресов, `forge create` energy-параметры, модернизация CI (`ubuntu-22.04`, `cast@1.9.0`, теги `tron-v*`) | ✅ Готов. Тулчейн-версия штампа `--version` → `0.3.0` (см. «Этап 5» ниже). Миграция на `evm2` (Foundry `v1.10+`) вынесена в будущий Этап 6 |
 
 ## План D — что работает (сквозной цикл Этапа 1 на Nile)
 
@@ -33,7 +34,7 @@
 - **cast**: `to-sun`/`from-sun`/`tron-address` (оффлайн-утилиты), `call` (constant через `triggerconstantcontract`), `balance` (`--ether` печатает TRX), `send` (native transfer / `trigger` / `--create` деплой). Адреса принимаются в `T…`/`41…`/`0x…`.
 - **forge script `--broadcast`**: `prepare_bundled::<TronEvmNetwork>` симулирует локально, фаза-2 fork-симуляции пропускается, `broadcast_tron` шлёт каждую tx protobuf'ом. Артефакт `broadcast/<script>/3448148188/run-latest.json` — стандартной формы, `hash` = txID, плюс опц. блок `tron { txid, ownerBase58, contractAddressBase58, feeLimit, energyUsed, feeSun }` (EVM-фикстуры не ломаются: `#[serde(default, skip_serializing_if)]`).
 - **forge create**: Tron-ветка первой в `CreateArgs::run`; компиляция/линковка как у generic, затем `deploy_contract`. **`--verify` реализован (план H, H4):** после деплоя контракт верифицируется через TronScan-провайдера (деплой + верификация одной командой `forge create --verify`), с pre-broadcast preflight (валидирует compiler-пин/хост/флаттен ДО траты TRX, зеркало generic). `--unlocked`/`--browser` остаются явными ошибками «not supported on tron yet»; `--fork-url` в forge script — Stage-2 ошибка.
-- **forge script `--verify`** — **пока НЕ поддержан на tron: явная ошибка (план H, H4).** Причина (шов НЕ ложится зеркально `forge create`): скриптовая верификация идёт через etherscan-центричный `verify_contracts`/`VerifyBundle` (гейт `verify.etherscan.has_key() || effective_type() != Etherscan`, а tron-ветка `run` вообще не зовёт `broadcasted.verify()`). Разблокировка потребовала бы форсить TronScan-провайдера в `VerifyBundle`, добавить вызов `verify()` в tron-ветку и скипнуть generic-preflight — не проверяемо live без траты TRX в рамках H4. **Follow-up (DEFER):** развести `verify_contracts` на TronScan-провайдера, покрыть live-E2E (Nile). Standalone `forge verify-contract`/`forge create --verify` уже покрывают эту потребность (оба маршрутизируются в TronScan).
+- **forge script `--verify`** — **реализован в Этапе 5 (`0.3.0`)** (keyless TronScan preflight и post-broadcast верификация; в плане H / H4 был временно отложен явной ошибкой). Также в `forge script --broadcast` добавлена post-broadcast сводная таблица задеплоенных контрактов (ContractName, Base58, `0x` hex, txid) и понятная ошибка для library-предеплоев.
 - **fee_limit/expiration**: из `[tron]` конфига, перекрываются `--tron.fee-limit`/`--tron.expiration`.
 
 **Live-подтверждения (Nile, chain id 3448148188, 2026-07-12), sandbox `tron-counter`:** `forge build` (tron-solc) → `forge test` 4/4 (на tron-solc-байткоде) →
@@ -67,7 +68,7 @@ svm непригоден (`SOLC_RELEASES_URL` захардкожен на `binar
 2. **Интеграция в config (F2).** `Config::ensure_solc` при `self.networks.is_tron()` и `solc` = `None`/`Version(v)`: выбор версии (None → `default_version()`=0.8.27; Version(v) → v) → `resolve_tron_solc(&v, self.offline)` → `Solc::new_with_version(path, v)` (без exec `--version`, без `verify_checksum`). `SolcReq::Local` — как раньше (явный оверрайд, падает в общую ветку, резолвер не трогается). Non-tron путь не изменён. Диспетч не ломается: `ensure_solc` теперь отдаёт `Some(Solc)` → `SolcCompiler::Specific` (не AutoDetect).
 3. **Sandbox без абсолютного пути.** `sandbox/tron-counter/foundry.toml` больше НЕ несёт `solc = "/Users/…"` — резолвится авто в машинный кэш. `forge build` + `forge test` = 5/5 через авторезолв (кэш-хит).
 
-**Известный gap:** нативного Linux-ARM бинарника tron-solc нет (`linux-arm64`/`macosx-aarch64` в solc-bin отдают 404) — `Platform::LinuxAarch64` → понятная ошибка `UnsupportedPlatform` (build-from-source). macOS ARM покрыт universal `solc-macos` под ключом `macosx-amd64`.
+**Обновление Этапа 5 (`0.3.0`):** нативный `linux-arm64` (`solc-static-linux-arm`, лист `linux-arm64`) появился начиная с `tron-solc 0.8.31` и запинен для `0.8.31` / `0.8.33`; дефолт обновлён до **0.8.33**. Версии `< 0.8.31` на Linux ARM по-прежнему не имеют upstream-бинарников и отдают понятную ошибку. macOS ARM покрыт universal `solc-macos` под ключом `macosx-amd64`.
 
 Тесты: `cargo test -p foundry-tron-solc` (оффлайн + гейт); `cargo test -p foundry-config tron` = 8 зелёных (4 новых config-теста: авторезолв-дефолт из кэша, honors explicit Local, Version-арм → резолвер (unknown-версия → NoPin, детерминированно без сети), non-tron не изменился).
 
@@ -234,9 +235,7 @@ fork-safe); экшены пиненые теми же SHA, что и в репо
   CI и живой верификации; foundryup уже параметризован `FOUNDRYUP_REPO`, `release.yml`
   fork-safe (`${{ github.repository }}`), Docker/installer захардкожены на foundry-rs
   (документировать в USER_GUIDE, не менять).
-- `forge script --verify` через TronScan — шов асимметричен (H4); follow-up: развести
-  `verify_contracts`/`VerifyBundle` на TronScan-провайдера + live-E2E (Nile). Standalone
-  `forge verify-contract` и `forge create --verify` уже покрывают потребность.
+- `forge script --verify` через TronScan — ✅ **ЗАКРЫТО в Этапе 5 (`0.3.0`)** (keyless TronScan preflight + post-broadcast верификация; в H4 было отложено).
 - Standard-json / multi-file верификация TRONSCAN (поддержка не доказана) — только flattened.
 - Скраб русских внутренних `docs/tron/*` — USER_GUIDE их суперсидит для пользователей.
 - Первый зелёный прогон CI форка под полной матрицей (0 runs до сих пор) — событие после
@@ -306,12 +305,33 @@ fork-safe); экшены пиненые теми же SHA, что и в репо
 node-fetch'а); I2 live-деплой `PayableSink` + value-only send — **Nile** (spend). Nile
 активирует апгрейды РАНЬШЕ mainnet — параметры двух сетей могут расходиться.
 
-**DEFER (вне скоупа Этапа 4, зафиксировано):** Osaka-вариант precompile/энергомодели (ждём
-активации на Nile; сторожок — warn из I5); anvil-tron / chisel-tron как настоящие
+**DEFER (вне скоупа Этапа 4, зафиксировано):** Osaka-вариант precompile/энергомодели (✅ **ЗАКРЫТО в Этапе 5 / `0.3.0`**); anvil-tron / chisel-tron как настоящие
 TVM-окружения (бинарники — vanilla-EVM); in-loop метеринг penalty (`gasleft()` в горячих
 контрактах); TRC-10 семантика (0xD0–0xD3 — стабы); stake/gov-опкоды 0xd5–0xdf;
 multisig/permission_id/memo в билдере; глубина вызовов 64 (revm `CALL_STACK_LIMIT`); учёт
 1.1 TRX activation-burn; читкод `vm.tronSetEnergyFactor` для локального моделирования penalty.
+
+## Этап 5 — TVM Osaka, Foundry `v1.9.0` и релиз `0.3.0` (ветка `tron-stage5`)
+
+Синхронизация с upstream Foundry `v1.9.0`, полная поддержка TVM Osaka (активирован на Tron mainnet на 2026-12-14, сверено с `java-tron@GreatVoyage-v4.8.2.4`), расширение линейки `tron-solc` до `0.8.33` с нативным `linux-arm64`, и закрытие UX-хвостов `forge script` / `forge create` / CI.
+
+1. **Мердж upstream Foundry `v1.9.0` (`ff5bafafc`).** База обновлена до `v1.9.0` (`revm 43.0.3`, `alloy 2.5`, `auto-opt` оптимизации fuzz/invariant, `forge lsp`, +1 677 коммитов upstream).
+2. **TVM Osaka + `OnceLock`-кэширование (`58274e7e3`).**
+   - **TIP-7939 `CLZ` (`0x1e`):** инструкция с ценой 5 energy.
+   - **TIP-7951 `P256Verify` (`0x100`):** верификация secp256r1, 6900 energy.
+   - **TIP-7823 / TIP-7883 / TIP-871 `ModExp` (`0x05`):** верхний предел 1024 байта, минимальная цена 500 energy, при нулевом модуле возвращает `mod_len` нулевых байт.
+   - **TIP-854 strict ABI:** строгая проверка ABI-фрейминга для `0x09` `BatchValidateSign` (5 header / 6 item words) и `0x0a` `ValidateMultiSign` (5 header / 5 item words).
+   - **BLS12-381 (`0x0b`–`0x11`):** по-прежнему отсутствуют на Tron по построению (итого 34 precompile'а в таблице `tron_precompiles()`).
+   - **`TronChainParams::default()`:** обновлён по live-снапшоту 2026-12-14 (`allow_tvm_osaka: true`). Предупреждение на форке инвертировано: теперь варнит, если нода работает на pre-Osaka (`getAllowTvmOsaka == 0`).
+   - **Производительность и надёжность:** `OnceLock`-кэши статической gas-таблицы, динамических `GasParams` и zero-allocation `PrecompilesMap::from_static` поверх `OnceLock<Precompiles>`; `TronProvider::new` задаёт явные HTTP-таймауты (15s connect / 60s request).
+3. **`tron-solc` 0.8.29–0.8.33 + `linux-arm64` (`fba72a392`).** Добавлены пины sha256 и `longVersion` для `0.8.29`, `0.8.30`, `0.8.31`, `0.8.33` (версии `0.8.32` у `tronprotocol/solidity` нет); `default_version()` поднят до **0.8.33** (`0.8.33+commit.b6af945a`). Добавлена нативная поддержка `linux-arm64` (`solc-static-linux-arm`, `linux-arm64`, пины для `0.8.31` и `0.8.33`).
+4. **Скрипты и деплой (`f8e01a2a8`).**
+   - **`forge script --verify`** разблокирован на Tron: keyless TronScan preflight до broadcast и post-broadcast верификация всех задеплоенных контрактов.
+   - **Post-broadcast сводная таблица адресов** в `forge script --broadcast` (`ContractName`, Base58, `0x` hex, txid, с пояснением что адреса в stdout симуляции — локальные EVM-плейсхолдеры) + понятная ошибка для library-предеплоев.
+   - **`forge create`** на Tron теперь передаёт `origin_energy_limit` и `user_fee_percentage` из `[tron]` через `TronProvider::deploy_contract_with_params`.
+5. **Релиз `0.3.0` и CI.** Штамп `TRON_TOOLCHAIN_VERSION` поднят до **`0.3.0`**; в `crates/evm/core/Cargo.toml` добавлен `"anvil/optimism"` в фичу `optimism` (`cargo test -p foundry-evm-core` теперь собирается без ручного `--features anvil/optimism`); `.github/workflows/foundry-tron-build.yml` переведён на `ubuntu-22.04` для `x86_64-unknown-linux-gnu` (glibc 2.35, совместимость с Ubuntu 22.04 и Debian Bookworm), `-p cast@1.9.0`, и поддерживает версионные релизы по тегам `tron-v*` (без удаления существующего версионного релиза) наряду с rolling prerelease `foundry-tron-latest`.
+
+**Roadmap / Этап 6 (DEFER):** в upstream Foundry `v1.10.x` движок `revm` заменён на `alloy-rs/evm2`, поэтому миграция `tron-revm` на `evm2` и подтягивание Foundry `v1.10+` выделены в отдельный будущий **Этап 6**. Также в бэклоге остаются: вынос tron-крейтов за трейт-границу, Docker-образ, in-loop метеринг penalty (`gasleft()`), call depth 64, TRC-10 / stake / gov опкоды, multisig/permission_id/memo.
 
 ## Ключевые находки (не потерять)
 
@@ -332,17 +352,18 @@ multisig/permission_id/memo в билдере; глубина вызовов 64 
 13. **java-tron `/jsonrpc` отдаёт account/storage/code ТОЛЬКО на TAG `latest`** — на конкретный номер блока (QUANTITY) возвращает `-32602 "QUANTITY not supported, just support TAG as latest"`. Это НЕ то же, что nonce-стаб: `getBalance/getStorageAt/getCode` действительно живые, но fork-backend пинит их на номер fork-блока → падение даже после nonce-shim'а. Отсюда второй слой плана G: для tron НЕ пиним state-блок в `MultiFork::create_fork` (`SharedBackend::new(..., None)` → fork-db шлёт `latest`), fork становится tip-only. Разведка плана G это пропустила (пробовала методы с `latest`, а не с номером блока) — поймано только live-прогоном USDT-теста. Block-env при этом остаётся пиненым на номер fork-блока (`get_block_by_number(number)` java-tron поддерживает — им же BLOCKHASH и питается).
 12. **Live-нода: `https://api.nileex.io`, НЕ `nile.trongrid.io`.** С этой машины `nile.trongrid.io` недоступен (DNS/сеть); `api.nileex.io` работает для `/wallet/*`. ВАЖНО: на nileex `/jsonrpc` НЕ смонтирован (только `/wallet/*`) — поэтому `get_chain_id`/fork-режим (план G) должны учитывать, что eth_* JSON-RPC живёт на другом хосте/пути. Часть старых live-тестов провайдера всё ещё указывает на `nile.trongrid.io` (могут флапать TLS-хэндшейком) — новые (precompile/create2/golden) уже на `api.nileex.io`.
 
-## Следующие шаги (после Этапа 3 / плана H)
+## Следующие шаги (после Этапа 5 / `0.3.0`)
 
 - **Этап 2** (планы E/F/G) — ✅ ГОТОВ: energy/precompiles/CREATE2 (E), резолвер tron-solc (F), read-only fork через `/jsonrpc` (G). См. секции «План E/F/G» выше.
 - **Этап 3 / план H** — ✅ ГОТОВ: gas-report energy+bandwidth, fork-guard на исторический блок, TRONSCAN verify (`forge verify-contract` + embedded `forge create --verify`), USER_GUIDE/README/version-stamp, CI-workflow `tron-live`. См. секцию «План H» выше. Live acceptance-гейт verify E2E пройден на Nile.
-- **Дистрибуция тулчейна** — ✅ ОТГРУЖЕНА (влито в `master`, PR #6): multi-platform CI-сборка `foundry-tron-build.yml` (darwin arm64/amd64, linux arm64/amd64, win32 amd64; feature-surface зеркалит `release.yml`) публикует четыре `*-tron` бинарника (forge-tron, cast-tron, anvil-tron, chisel-tron) в rolling-prerelease с фиксированным тегом **`foundry-tron-latest`** (5 арх-архивов + `.sha256`-сайдкары). Keyless one-liner-инсталлятор `install-foundry-tron.sh` (+ `install-foundry-tron.ps1` для Windows) детектит OS/arch, качает и сверяет sha256, распаковывает в `~/.foundry-tron/bin`, PATH правит только по opt-in `--modify-path`, с фолбэком на `gh release download` когда asset-хост недоступен. Установка:
+- **Этап 4 / план I (`0.2.0`)** — ✅ ГОТОВ: precompile-кламп, value-only `TriggerSmartContract`, `getchainparameters`, TIP-491 penalty в gas-report и `cast estimate`, base58 в трейсах. См. секцию «План I» выше.
+- **Этап 5 (`0.3.0`)** — ✅ ГОТОВ: мердж Foundry `v1.9.0` (`revm 43`), TVM Osaka (`CLZ`, `P256Verify`, TIP-7823/7883/871 `ModExp`, TIP-854 strict ABI), `OnceLock`-кэширование, `tron-solc 0.8.33` + `linux-arm64`, `forge script --verify` + таблица адресов, `forge create` energy-параметры, модернизация CI (`ubuntu-22.04`, теги `tron-v*`). См. секцию «Этап 5» выше.
+- **Дистрибуция тулчейна** — ✅ ОТГРУЖЕНА: multi-platform CI-сборка `foundry-tron-build.yml` (darwin arm64/amd64, linux amd64 на `ubuntu-22.04` / glibc 2.35, linux arm64 на `ubuntu-24.04-arm`, win32 amd64) публикует четыре `*-tron` бинарника (forge-tron, cast-tron, anvil-tron, chisel-tron) в версионные релизы по тегам **`tron-v*`** и в rolling-prerelease **`foundry-tron-latest`** (5 арх-архивов + `.sha256`-сайдкары). Keyless one-liner-инсталлятор `install-foundry-tron.sh` (+ `install-foundry-tron.ps1` для Windows) детектит OS/arch, качает и сверяет sha256, распаковывает в `~/.foundry-tron/bin`, PATH правит только по opt-in `--modify-path`, с фолбэком на `gh release download` когда asset-хост недоступен. Установка:
   ```bash
   curl -fsSL https://raw.githubusercontent.com/elsvv/foundry-tron/master/install-foundry-tron.sh | bash
   ```
-  Плюс пины tron-solc `0.8.23`/`0.8.24` (sha256 + longVersion, три платформы) для авто-резолва под этими pragma.
 - **Пилот tron-1inch** — В РАБОТЕ: тулчейн `*-tron` обкатывается на реальном TronBox-проекте `stonfi/tron-1inch` (1inch escrow/custody для Tron, ветка `feat/init-foundry-tron`) — миграция на foundry-tron как первый внешний потребитель дистрибуции.
-- **Осталось (DEFER, к OSS-релизу):** вынос tron-крейтов за трейт-границу, Docker-образ, `forge script --verify` через TronScan. Детали и обоснования — в блоке «DEFER» плана H. (Первый зелёный прогон CI-сборки под полной матрицей — ✅ ВЫПОЛНЕН через `foundry-tron-build`; публикация бинарных релизов — ✅ ВЫПОЛНЕНА, см. «Дистрибуция тулчейна».)
+- **Этап 6 (впереди):** миграция `tron-revm` на `alloy-rs/evm2` для апгрейда на upstream Foundry `v1.10+`. Также в бэклоге (DEFER, к OSS-релизу): вынос tron-крейтов за трейт-границу, Docker-образ.
 
 ## Окружение (важно для любой машины)
 

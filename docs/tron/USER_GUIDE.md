@@ -13,7 +13,7 @@ Everything here is a fork addition. When `network = "tron"` is **not** set,
 
 > This build identifies itself in `forge --version` / `cast --version` with a
 > `tron` marker carrying the Tron toolchain version (e.g.
-> `forge 1.7.2-dev (tron 0.2.0; <sha> <ts>)`), so you can tell a Tron build apart
+> `forge 1.9.0-dev (tron 0.3.0; <sha> <ts>)`), so you can tell a Tron build apart
 > from an upstream one and see which fidelity stage it carries.
 
 ---
@@ -33,6 +33,7 @@ Everything here is a fork addition. When `network = "tron"` is **not** set,
 11. [VM and energy-model differences](#vm-and-energy-model-differences)
 12. [Live-test environment gates](#live-test-environment-gates)
 13. [Installing from the fork](#installing-from-the-fork)
+14. [Roadmap](#roadmap)
 
 ---
 
@@ -50,7 +51,7 @@ out = "out"
 test = "test"
 network = "tron"          # <- selects the Tron execution + broadcast path
 chain_id = 728126428      # 728126428 = mainnet, 3448148188 = Nile testnet
-evm_version = "cancun"    # TVM (java-tron 4.8.x) is Cancun-equivalent
+evm_version = "osaka"     # TVM Osaka (java-tron GreatVoyage-v4.8.2.4+)
 # No `solc` key: forge auto-resolves the native tron-solc compiler (see below).
 
 [rpc_endpoints]
@@ -104,16 +105,17 @@ by tests and/or confirmed live on Nile/mainnet.
 | Command | Notes |
 |---|---|
 | `forge build` | Auto-resolves and compiles with the native tron-solc. |
-| `forge test` | Runs on `tron-revm`: faithful energy model, java-tron precompiles, Tron CREATE2, Cancun feature set. |
-| `forge test --gas-report` | Report is relabeled to **energy** and gains **bandwidth** columns (see [Gas report](#gas-report-energy-and-bandwidth)). |
+| `forge test` | Runs on `tron-revm`: faithful energy model, java-tron TVM Osaka precompiles & `CLZ`, Tron CREATE2. |
+| `forge test --gas-report` | Report is relabeled to **energy** and gains **bandwidth** (and fork TIP-491 **Penalty Avg**) columns (see [Gas report](#gas-report-energy-and-bandwidth)). |
 | `forge test --fork-url <host>/jsonrpc` | Read-only, tip-only, **mainnet only** (see [Fork mode](#fork-mode-read-only-tip-only)). |
 | `forge snapshot`, `forge coverage` | Share the `forge test` execution path; same Tron behavior. |
-| `forge create` | Deploys via `CreateSmartContract`; the contract address is derived locally and cross-checked against the node. |
+| `forge create` | Deploys via `CreateSmartContract` (honoring `[tron]` `origin_energy_limit` and `user_fee_percentage`); the contract address is derived locally and cross-checked against the node. |
 | `forge create --verify` | Deploy **and** verify on TronScan in one command (a pre-broadcast preflight validates compiler pin / host / flatten before spending TRX). |
-| `forge script --broadcast` | Replays collected `CreateSmartContract` / `TriggerSmartContract` transactions; artifact keeps the standard Foundry shape plus an optional `tron { ... }` block. |
+| `forge script --broadcast` | Replays collected `CreateSmartContract` / `TriggerSmartContract` transactions, prints a post-broadcast deployed-address summary table (ContractName, Base58, `0x` hex, txid — noting simulation stdout addresses are local EVM placeholders), and writes the standard Foundry artifact plus an optional `tron { ... }` block. |
+| `forge script --broadcast --verify` | Keyless TronScan preflight and post-broadcast verification of all contracts deployed by the script. |
 | `forge verify-contract` | Standalone TronScan verification (see [Verification](#contract-verification-tronscan)). |
 | `cast to-sun` / `from-sun` / `tron-address` | Offline unit and address converters. |
-| `cast call` / `send` / `balance` | Route through the protobuf `/wallet/*` path; `send --create <bytecode>` deploys; `balance --ether` prints TRX. |
+| `cast call` / `send` / `balance` / `estimate` | Route through the protobuf `/wallet/*` path; `send --create <bytecode>` deploys; `balance --ether` prints TRX; `estimate` reports energy, TIP-491 penalty, bandwidth, and suggested `fee_limit`. |
 
 ### Explicit error (guarded, not silent)
 
@@ -121,8 +123,8 @@ by tests and/or confirmed live on Nile/mainnet.
 |---|---|
 | `forge create --unlocked` | `--unlocked is not supported on tron yet` |
 | `forge create --browser` | `--browser is not supported on tron yet` |
-| `forge script --verify` | Not supported on Tron yet (script verification does not map cleanly onto the TronScan provider; use `forge verify-contract` or `forge create --verify` instead). |
 | `forge script --fork-url ...` | Forking a Tron node is rejected under `forge script` (broadcast context); use `forge test --fork-url .../jsonrpc` for a read-only fork. |
+| `forge script` library predeploys | Clear actionable error (external library linking/predeploy is not supported on Tron script broadcast). |
 | `forge test/snapshot/coverage --fork-url ... --fork-block-number <N>` | `Tron forks are tip-only: state is served only at the chain tip (/jsonrpc serves state only at TAG latest). Drop --fork-block-number for a tip fork.` |
 | `vm.createFork(url, block)` / `vm.createSelectFork(url, block)` | Same tip-only explanation, as a cheatcode revert. The block-less variants are unaffected. |
 
@@ -217,8 +219,10 @@ cannot fetch or checksum Tron binaries. This fork solves both:
   tron-solc from the `tronprotocol/solidity` GitHub releases into
   `~/.foundry-tron/solc/tron-solc-<version>`, verifying it against a pinned
   sha256 the first time (skipped when `offline`). The default version is
-  **0.8.28**; pinned versions are **0.8.23 – 0.8.28** for linux-amd64 /
-  macos (universal) / windows-amd64.
+  **0.8.33**; pinned versions are **0.8.23 – 0.8.33** (note: `tronprotocol/solidity`
+  has no `0.8.32` release) for `linux-amd64` / macOS (universal) / `windows-amd64`,
+  plus native **`linux-arm64`** (`solc-static-linux-arm`) starting with **0.8.31**
+  (pinned for `0.8.31` and `0.8.33`).
 - **Choosing a version:** set `solc = "X.Y.Z"` in `foundry.toml` to pin a
   specific tron-solc. A pinned version resolves offline against its compiled-in
   sha256. A version **newer than this toolchain release** (not in the pin table)
@@ -233,11 +237,11 @@ cannot fetch or checksum Tron binaries. This fork solves both:
 - `tron-revm` then executes the resulting TVM bytecode, so `forge test` runs the
   real tron-solc output rather than a vanilla-solc stand-in.
 
-There is no native `linux-arm64` tron-solc release; on Linux ARM (and any other
-non-macOS/Windows/linux-x86_64 target) the resolver returns a clear
-`UnsupportedPlatform` error (build from source or supply an explicit `solc`).
+Native `linux-arm64` tron-solc binaries (`solc-static-linux-arm`) are published
+upstream starting with `0.8.31`. Selecting an older version (`< 0.8.31`) on Linux
+ARM64 returns a clear error (upgrade to `>= 0.8.31` or supply an explicit `solc`).
 Apple Silicon is unaffected — macOS aarch64 is served by the universal
-`solc-macos` binary above.
+`solc-macos` binary for all pinned versions.
 
 ---
 
@@ -403,13 +407,21 @@ forge verify-contract <address> src/Counter.sol:Counter \
 - `--watch` polls TronScan's `/info` endpoint until the contract reports
   `status == 2` (verified).
 
-One-shot deploy + verify:
+One-shot deploy + verify (`forge create` or `forge script`):
 
 ```sh
 forge create src/Counter.sol:Counter --rpc-url nile \
   --private-key "$TRON_PRIVATE_KEY" --broadcast \
   --verify --license-type MIT
+
+forge script script/Deploy.s.sol --rpc-url nile \
+  --private-key "$TRON_PRIVATE_KEY" --broadcast \
+  --verify
 ```
+
+Both `forge create --verify` and `forge script --broadcast --verify` run a
+keyless TronScan preflight check before spending TRX and submit flattened source
+for each deployed contract after broadcast.
 
 ### Hosts
 
@@ -431,7 +443,7 @@ Etherscan license code that TronScan expects. Common codes: **3 = MIT**,
 ### Compiler string
 
 TronScan stores the compiler as `tron_v<solc long version>` (e.g.
-`tron_v0.8.27+commit.19164bed`). The fork resolves the correct long-version
+`tron_v0.8.33+commit.b6af945a`). The fork resolves the correct long-version
 commit from a pinned table (source: `tronprotocol.github.io/solc-bin`
 `list.json`) because the tron-solc resolver does not exec `--version`.
 
@@ -439,16 +451,18 @@ commit from a pinned table (source: `tronprotocol.github.io/solc-bin`
 
 ## VM and energy-model differences
 
-`tron-revm` reproduces java-tron 4.8.x semantics on top of a Cancun base. Notable
-differences from a stock EVM, worth knowing when a local result and an on-chain
-result could diverge:
+`tron-revm` reproduces java-tron GreatVoyage-v4.8.2.4 (**TVM Osaka**, live on
+Tron mainnet) semantics on top of revm 43. Notable differences from a stock EVM,
+worth knowing when a local result and an on-chain result could diverge:
 
-- **Energy model.** Tron uses pre-EIP-150 (FRONTIER) gas as a base plus TVM
-  deltas, applied as a data override on Cancun execution. Refunds are disabled
-  (Tron has none), EIP-150's 63/64 call-gas rule is off, and EIP-3860 per-word
-  init-code metering and the EIP-170 code-size cap are removed. Golden energy
-  parity is confirmed exact against Nile (read `number()` = 414, write
-  `setNumber(7)` = 20438 energy).
+- **Energy model & TVM Osaka.** Tron uses pre-EIP-150 (FRONTIER) gas as a base
+  plus TVM deltas, applied as a data override on Osaka execution (including
+  TIP-7939 `CLZ` `0x1e` at 5 energy). Refunds are disabled (Tron has none),
+  EIP-150's 63/64 call-gas rule is off, and EIP-3860 per-word init-code metering
+  and the EIP-170 code-size cap are removed. Golden energy parity is confirmed
+  exact against Nile (read `number()` = 414, write `setNumber(7)` = 20438
+  energy). On a fork, if the remote node reports `getAllowTvmOsaka == 0`
+  (pre-Osaka), foundry prints a warning that the local model targets TVM Osaka.
 - **Chain id.** A local (non-fork) `network = "tron"` run defaults `block.chainid`
   to Tron mainnet (`728126428`), so EIP-712 / permit domains resolve without
   pinning it. Set `chain_id = 3448148188` in `foundry.toml` to target Nile; a fork
@@ -465,8 +479,8 @@ result could diverge:
   opcodes to `0`. Calling them is not an error; foundry prints a one-time stderr
   warning per run so the no-op is visible rather than silent. `vm.difficulty` is
   not in this group: as on any post-Merge chain it hard-errors (`use 'prevrandao'
-  instead`), because Tron runs a Cancun-based spec — so it never reaches, and
-  never prints, the no-op warning.
+  instead`), because Tron runs a post-Merge / Osaka-based spec — so it never
+  reaches, and never prints, the no-op warning.
 - **CREATE2** uses the Tron formula:
   `address = keccak256(0x41 ‖ sender20 ‖ salt ‖ keccak256(initcode))[12..]`, and
   the `computeCreate2Address*` cheatcodes are specialized accordingly.
@@ -475,9 +489,16 @@ result could diverge:
   is a documented local delta.
 - **Call depth** is EVM's 1024 locally versus Tron's 64 on-chain; a contract that
   recurses deeper than 64 passes locally but reverts on-chain.
-- **Precompiles** follow java-tron's table: `0x03` is a double-sha256 (not
-  ripemd160), `0x09` / `0x0a` are TIP-43 / TIP-60 signature validators (replacing
-  blake2f / KZG), real ripemd160 and blake2f move to `0x020003` / `0x020009`.
+- **Precompiles** follow java-tron's TVM Osaka table (34 precompiles total,
+  replacing Ethereum's map wholesale): `0x03` is a double-sha256 (not ripemd160),
+  `0x05` `ModExp` implements TIP-7823 / TIP-7883 / TIP-871 (1024-byte upper
+  bound, 500 minimum energy, zero modulus returns `mod_len` zero bytes),
+  `0x09` / `0x0a` are TIP-43 / TIP-60 signature validators (replacing blake2f /
+  KZG) with TIP-854 strict ABI framing (5 header / 6 item words on `0x09`;
+  5 header / 5 item words on `0x0a`), `0x100` is `P256Verify` (TIP-7951,
+  secp256r1 verification at 6900 energy), real ripemd160 and blake2f move to
+  `0x020003` / `0x020009`, and Ethereum's BLS12-381 precompiles (`0x0b`–`0x11`)
+  remain absent by construction.
 - **ISCONTRACT (`0xD4`)** is a stub that checks for a non-empty code account;
   it can differ from java-tron's contract-account check in edge cases (e.g. a
   self-check inside a constructor).
@@ -514,8 +535,10 @@ Nile faucet: <https://nileex.io/join/getJoinPage>.
 
 The fastest path. It fetches the four Tron CLIs (`forge-tron`, `cast-tron`,
 `anvil-tron`, `chisel-tron`) for your OS/arch from the rolling
-`foundry-tron-latest` release, verifies the SHA-256 checksum, and unpacks them
-into `~/.foundry-tron/bin`:
+`foundry-tron-latest` prerelease (versioned `tron-v*` releases are also
+published on GitHub Releases; `linux-amd64` binaries are built on Ubuntu 22.04 /
+glibc 2.35 for broad Linux compatibility), verifies the SHA-256 checksum, and
+unpacks them into `~/.foundry-tron/bin`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/elsvv/foundry-tron/master/install-foundry-tron.sh | bash
@@ -569,3 +592,12 @@ cargo build --release --bins        # forge, cast, anvil, chisel
 A Tron build reports a `tron` marker in its version string
 (`forge --version` / `cast --version`), so you can confirm you are running the
 fork.
+
+---
+
+## Roadmap
+
+Stage 5 (`0.3.0`) tracks upstream Foundry `v1.9.0` (`revm 43.0.3`, `alloy 2.5`)
+and brings full TVM Osaka parity. Upstream Foundry `v1.10+` replaced `revm` with
+`alloy-rs/evm2`; migrating `tron-revm` onto `evm2` is planned as a dedicated
+Stage 6.
