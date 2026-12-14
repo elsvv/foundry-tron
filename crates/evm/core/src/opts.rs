@@ -1518,8 +1518,9 @@ const TRON_API_KEY_ENV: &str = "TRON_PRO_API_KEY";
 ///
 /// - the node's `getEnergyFee` no longer matches the compile-time [`TRON_ENERGY_FEE_SUN`], so the
 ///   local BASEFEE and every energy→TRX cost the simulation reports are stale;
-/// - the node runs the Osaka TVM (`getAllowTvmOsaka`), which the local pre-Osaka precompile/energy
-///   model does not yet mirror.
+/// - the node runs pre-Osaka TVM (`getAllowTvmOsaka == 0`), while the local model
+///   now mirrors TVM Osaka (TIP-7939 CLZ, TIP-7951 P256Verify, TIP-7823/7883/871 ModExp,
+///   TIP-854 strict ABI).
 ///
 /// The wallet base is the fork's JSON-RPC URL with its `/jsonrpc` read endpoint
 /// swapped for the `/wallet` broadcast host (which serves `getchainparameters`);
@@ -1548,10 +1549,10 @@ async fn maybe_warn_tron_chain_params(fork_url: &str) {
             TRON_ENERGY_FEE_SUN,
         );
     }
-    if params.allow_tvm_osaka {
+    if !params.allow_tvm_osaka {
         let _ = foundry_common::sh_warn!(
-            "tron fork: node runs the Osaka TVM; the local precompile/energy model is \
-             pre-Osaka and may diverge from the node",
+            "tron fork: node runs pre-Osaka TVM (`getAllowTvmOsaka == 0`); the local \
+             precompile/energy model targets TVM Osaka and may diverge from the node",
         );
     }
 }

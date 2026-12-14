@@ -119,14 +119,14 @@ pub struct TronChainParams {
     /// `getDynamicEnergyMaxFactor`: TIP-491 maximum energy factor (precision
     /// 10000, i.e. 34000 = 3.4, so up to 4.4x total charged energy).
     pub dynamic_max_factor: u32,
-    /// `getAllowTvmOsaka`: whether the node runs the Osaka TVM upgrade (0/1). The
-    /// local energy/precompile model is pre-Osaka, so a `true` here means the
-    /// local simulation may diverge from the node.
+    /// `getAllowTvmOsaka`: whether the node runs the Osaka TVM upgrade (0/1).
+    /// Active on Tron mainnet since GreatVoyage-v4.8.2 (TIP-7939 CLZ, TIP-7951
+    /// P256Verify, TIP-7823/7883/871 ModExp, TIP-854 strict ABI).
     pub allow_tvm_osaka: bool,
 }
 
 impl Default for TronChainParams {
-    /// Live mainnet values, probed 2026-07-23 via `api.trongrid.io`
+    /// Live mainnet values, probed 2026-12-14 via `api.trongrid.io`
     /// `/wallet/getchainparameters`. These are the offline defaults used when the
     /// node cannot be reached (best-effort fetch) and the compile-time baseline
     /// the estimate loop falls back to. Governance can move any of them; the live
@@ -141,10 +141,16 @@ impl Default for TronChainParams {
             dynamic_threshold: 5_000_000_000,
             dynamic_increase_factor: 2_000,
             dynamic_max_factor: 34_000,
-            allow_tvm_osaka: false,
+            allow_tvm_osaka: true,
         }
     }
 }
+
+/// Default TCP connect timeout for Tron wallet HTTP requests.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default total request timeout for Tron wallet HTTP requests so a stalled public
+/// node cannot hang CLI commands indefinitely.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct TronProvider {
     base_url: String,
@@ -154,11 +160,11 @@ pub struct TronProvider {
 
 impl TronProvider {
     pub fn new(base_url: &str) -> Result<Self, TronError> {
-        Ok(Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
-            api_key: None,
-            client: reqwest::Client::new(),
-        })
+        let client = reqwest::Client::builder()
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .build()?;
+        Ok(Self { base_url: base_url.trim_end_matches('/').to_string(), api_key: None, client })
     }
 
     pub fn with_api_key(mut self, key: String) -> Self {

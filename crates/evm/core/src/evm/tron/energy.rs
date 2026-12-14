@@ -19,6 +19,7 @@
 //! `.../program/Program.java`,
 //! `chainbase/src/main/java/org/tron/common/runtime/ProgramResult.java`.
 
+use std::sync::OnceLock;
 use alloy_evm::{Database, eth::EthEvmContext, precompiles::PrecompilesMap};
 use alloy_primitives::{Address, map::HashMap};
 use revm::{
@@ -67,6 +68,32 @@ const TRON_TRANSIENT_ENERGY: u16 = 100;
 /// MSTORE + 2 MLOAD, i.e. 8 energy of overcharge removed), and `setNumber(7)` is
 /// 20438 on-chain and 20438 locally (1 MSTORE, 2 removed).
 const TRON_MEMORY_OP_ENERGY: u16 = 1;
+
+/// Tron CLZ (0x1e, TIP-7939, TVM Osaka) static energy: `LOW_TIER` (5)
+/// (`OperationRegistry.java:709` `appendOsakaOperations`).
+const TRON_CLZ_ENERGY: u16 = 5;
+
+/// Cached FRONTIER + TVM-delta static gas table, copied on every `create_evm`
+/// instead of rebuilding from scratch.
+static TRON_STATIC_GAS_TABLE: OnceLock<[u16; 256]> = OnceLock::new();
+
+/// Cached dynamic `GasParams` for Tron, cloned on every `create_evm`.
+static TRON_DYNAMIC_GAS_PARAMS: OnceLock<GasParams> = OnceLock::new();
+
+fn tron_static_gas_table() -> &'static [u16; 256] {
+    TRON_STATIC_GAS_TABLE.get_or_init(|| {
+        let mut table = gas_table();
+        table[opcode::TLOAD as usize] = TRON_TRANSIENT_ENERGY;
+        table[opcode::TSTORE as usize] = TRON_TRANSIENT_ENERGY;
+        table[opcode::SELFDESTRUCT as usize] = TRON_SELFDESTRUCT_ENERGY;
+        table[opcode::MLOAD as usize] = TRON_MEMORY_OP_ENERGY;
+        table[opcode::MSTORE as usize] = TRON_MEMORY_OP_ENERGY;
+        table[opcode::MSTORE8 as usize] = TRON_MEMORY_OP_ENERGY;
+        table[opcode::BASEFEE as usize] = 2;
+        table[opcode::CLZ as usize] = TRON_CLZ_ENERGY;
+        table
+    })
+}
 
 /// Applies the faithful TVM energy model to a freshly built revm EVM: swaps the
 /// static gas table to the FRONTIER baseline, re-asserts the TVM static deltas,
@@ -127,28 +154,15 @@ pub(super) fn apply_tron_energy<DB: Database, I>(
         EthFrame,
     >,
 ) {
-    // 1. Static gas table: wholesale FRONTIER baseline (pre-EIP-150 = Tron
-    // energy tiers), then re-assert the TVM static deltas on top.
-    let instructions = &mut inner.instruction;
-    *instructions.gas_table_mut() = gas_table();
-    instructions.insert_gas(opcode::TLOAD, TRON_TRANSIENT_ENERGY);
-    instructions.insert_gas(opcode::TSTORE, TRON_TRANSIENT_ENERGY);
-    instructions.insert_gas(opcode::SELFDESTRUCT, TRON_SELFDESTRUCT_ENERGY);
-    // MLOAD/MSTORE/MSTORE8 are SPECIAL_TIER (1) + memory on Tron, not VERY_LOW
-    // (3) + memory (see [`TRON_MEMORY_OP_ENERGY`]). The memory expansion is still
-    // charged dynamically inside the revm instruction, so only the static tier
-    // moves from 3 to 1.
-    instructions.insert_gas(opcode::MLOAD, TRON_MEMORY_OP_ENERGY);
-    instructions.insert_gas(opcode::MSTORE, TRON_MEMORY_OP_ENERGY);
-    instructions.insert_gas(opcode::MSTORE8, TRON_MEMORY_OP_ENERGY);
-    // BASEFEE keeps the stock revm instruction (reads `block.basefee`) rather than
-    // a Tron-specific opcode override, so its static tier is no longer set by
-    // `insert_instruction`. The FRONTIER `gas_table` already carries BASE=2 for it;
-    // re-assert here so the tier is pinned regardless of any future table drift.
-    instructions.insert_gas(opcode::BASEFEE, 2);
+    // 1. Static gas table: cached FRONTIER baseline + TVM static deltas
+    // (TLOAD/TSTORE=100, SELFDESTRUCT=5000, MLOAD/MSTORE/MSTORE8=1, BASEFEE=2, CLZ=5).
+    *inner.instruction.gas_table_mut() = *tron_static_gas_table();
 
-    // 2. Dynamic gas: FRONTIER GasParams + the Tron-specific overrides.
-    inner.ctx.cfg.set_gas_params(tron_gas_params());
+    // 2. Dynamic gas: cached FRONTIER GasParams + Tron-specific overrides.
+    inner
+        .ctx
+        .cfg
+        .set_gas_params(TRON_DYNAMIC_GAS_PARAMS.get_or_init(tron_gas_params).clone());
 
     // 3. Limits Tron does not have: no EIP-170 (24KB code cap) and no EIP-3860
     // size cap. `Program.java:927-943` has no size check. The per-word initcode
@@ -676,6 +690,41 @@ mod tests {
             U256::ZERO,
             "Tron BLOBBASEFEE is stubbed to 0"
         );
+    }
+
+    /// TIP-7939 (TVM Osaka): CLZ (0x1e) counts leading zeros in a 256-bit word
+    /// and costs LOW_TIER = 5 energy (`OperationRegistry.java:709`).
+    #[test]
+    fn osaka_clz_semantics_and_energy_cost() {
+        let osaka_env = || {
+            let mut env: EvmEnv<SpecId> =
+                EvmEnv { cfg_env: CfgEnv::new_with_spec(SpecId::OSAKA), ..Default::default() };
+            env.block_env.gas_limit = 30_000_000;
+            env.block_env.prevrandao = Some(B256::with_last_byte(0x11));
+            env
+        };
+        let run_osaka = |code: &[u8]| -> (U256, u64) {
+            let mut evm = TronEvmFactory.create_evm(CacheDB::<EmptyDB>::default(), osaka_env());
+            let out = evm.transact_raw(create_tx(code.to_vec())).unwrap();
+            assert!(out.result.is_success(), "osaka clz must succeed: {:?}", out.result);
+            let word = U256::from_be_slice(out.result.output().unwrap());
+            (word, out.result.tx_gas_used())
+        };
+
+        // PUSH0, CLZ, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN -> clz(0) == 256.
+        let clz_zero = hex::decode("5f1e5f5260205ff3").unwrap();
+        let (val0, gas_with_clz) = run_osaka(&clz_zero);
+        assert_eq!(val0, U256::from(256u64), "clz(0) == 256");
+
+        // PUSH1 1, CLZ, ... -> clz(1) == 255.
+        let clz_one = hex::decode("60011e5f5260205ff3").unwrap();
+        let (val1, _) = run_osaka(&clz_one);
+        assert_eq!(val1, U256::from(255u64), "clz(1) == 255");
+
+        // Baseline without CLZ: PUSH0, PUSH0, MSTORE, PUSH1 32, PUSH0, RETURN.
+        let baseline = hex::decode("5f5f5260205ff3").unwrap();
+        let (_, gas_without_clz) = run_osaka(&baseline);
+        assert_eq!(gas_with_clz - gas_without_clz, 5, "CLZ costs LOW_TIER = 5 energy");
     }
 
     /// Builds a trace node with a given index, address and total (subtree) energy.

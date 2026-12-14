@@ -46,7 +46,7 @@ pub const SHA256: Address = addr(0x02);
 pub const RIPEMD160_BROKEN: Address = addr(0x03);
 /// `0x04` Identity / datacopy (identical to Ethereum).
 pub const IDENTITY: Address = addr(0x04);
-/// `0x05` ModExp with EIP-198 pricing (GQUAD divisor 20, no 200 floor).
+/// `0x05` ModExp with TIP-7823/TIP-7883/TIP-871 (TVM Osaka) pricing and bounds.
 pub const MODEXP: Address = addr(0x05);
 /// `0x06` alt_bn128 addition (Istanbul pricing).
 pub const BN128_ADD: Address = addr(0x06);
@@ -58,6 +58,8 @@ pub const BN128_PAIRING: Address = addr(0x08);
 pub const BATCH_VALIDATE_SIGN: Address = addr(0x09);
 /// `0x0a` ValidateMultiSign (TIP-60). Replaces Ethereum's KZG point-eval here.
 pub const VALIDATE_MULTISIGN: Address = addr(0x0a);
+/// `0x100` P256Verify (secp256r1, TIP-7951, TVM Osaka).
+pub const P256_VERIFY: Address = addr(0x0100);
 /// `0x020003` EthRipemd160 (the real ripemd160), `allowTvmCompatibleEvm`.
 pub const ETH_RIPEMD160: Address = addr(0x02_0003);
 /// `0x020009` Blake2F (EIP-152), `allowTvmCompatibleEvm`.
@@ -119,6 +121,7 @@ pub const TRON_PRECOMPILES: &[(&str, Address)] = &[
     ("BN128Pairing", BN128_PAIRING),
     ("BatchValidateSign", BATCH_VALIDATE_SIGN),
     ("ValidateMultiSign", VALIDATE_MULTISIGN),
+    ("P256Verify", P256_VERIFY),
     ("EthRipemd160", ETH_RIPEMD160),
     ("Blake2F", BLAKE2F),
     ("VerifyMintProof", VERIFY_MINT_PROOF),
@@ -157,6 +160,7 @@ mod tests {
             "0x0000000000000000000000000000000000000009"
         );
         assert_eq!(format!("{VALIDATE_MULTISIGN:?}"), "0x000000000000000000000000000000000000000a");
+        assert_eq!(format!("{P256_VERIFY:?}"), "0x0000000000000000000000000000000000000100");
         assert_eq!(format!("{ETH_RIPEMD160:?}"), "0x0000000000000000000000000000000000020003");
         assert_eq!(format!("{BLAKE2F:?}"), "0x0000000000000000000000000000000000020009");
         assert_eq!(format!("{VERIFY_MINT_PROOF:?}"), "0x0000000000000000000000000000000001000001");
@@ -180,6 +184,6 @@ mod tests {
         for (_, address) in TRON_PRECOMPILES {
             assert!(seen.insert(*address), "duplicate address {address:?} in TRON_PRECOMPILES");
         }
-        assert_eq!(TRON_PRECOMPILES.len(), 33);
+        assert_eq!(TRON_PRECOMPILES.len(), 34);
     }
 }

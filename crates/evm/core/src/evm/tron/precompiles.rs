@@ -1,8 +1,8 @@
-//! java-tron precompiled contracts for tron-revm.
+//! java-tron precompiled contracts for tron-revm (TVM Osaka / GreatVoyage-v4.8.2.4).
 //!
-//! Tron's precompile set (`actuator/.../vm/PrecompiledContracts.java` @develop,
-//! read via jsdelivr on 2026-07-12) diverges from Ethereum's in several ways that
-//! silently corrupt results if left on the vanilla revm set:
+//! Tron's precompile set (`actuator/.../vm/PrecompiledContracts.java` @GreatVoyage-v4.8.2.4,
+//! audited 2026-12-14 against live mainnet `getAllowTvmOsaka = 1`) diverges from Ethereum's
+//! in several ways that silently corrupt results if left on the vanilla revm set:
 //!
 //! - **`0x01` ECRecover** returns the Tron 21-byte address form. java-tron wraps
 //!   `SignUtils.signatureToAddress` (which is `Hash.sha3omit12` = `0x41 || keccak256(pub)[12..32]`,
@@ -12,54 +12,39 @@
 //!   `DataWord(byte[])` left-pad constructor.)
 //! - **`0x03`** is NOT ripemd160: java-tron computes `sha256(sha256(data)[0..20])`
 //!   (`PrecompiledContracts.Ripempd160.execute`). The real ripemd160 lives at `0x020003`.
-//! - **`0x05` ModExp** uses EIP-198 pricing (GQUAD divisor 20, no 200 floor), which is exactly
-//!   revm's `modexp::byzantium_run` (`gas_calc::<0, 8, 20, _>` plus the Byzantium mult-complexity
-//!   curve). Confirmed identical to `ModExp.getMultComplexity` / `getAdjustedExponentLength` /
-//!   `GQUAD_DIVISOR`. The one output-shape difference: for a zero modulus java-tron's
-//!   `ModExp.execute` returns `EMPTY_BYTE_ARRAY` (0 bytes) where revm left-pads to `mod_len` zero
-//!   bytes, so we wrap it (see [`tron_modexp_run`]).
+//! - **`0x05` ModExp** uses TVM Osaka semantics (TIP-7823 1024-byte length cap, TIP-7883
+//!   repricing with 500 minimum energy, and TIP-871 zero-modulus returning `mod_len` zero bytes),
+//!   matching `revm::precompile::modexp::osaka_run`.
 //! - **`0x09`/`0x0a`** are BatchValidateSign (TIP-43) and ValidateMultiSign (TIP-60), which collide
-//!   with Ethereum's blake2f (`0x09`) and KZG point-eval (`0x0a`). We deliberately override both.
+//!   with Ethereum's blake2f (`0x09`) and KZG point-eval (`0x0a`). Under TVM Osaka (TIP-854), both
+//!   enforce `isValidAbiEncoding` (word-aligned, `tail > 0`, `tail % (item_words * 32) == 0`) and
+//!   halt on invalid ABI framing.
+//! - **`0x100` P256Verify** (TIP-7951, secp256r1 verification at 6900 energy) is active under TVM
+//!   Osaka and matches `revm::precompile::secp256r1::P256VERIFY_OSAKA`.
 //!
 //! The map is a **clamp**, not an extension of revm's set: [`tron_precompiles_map`]
-//! builds a fresh [`PrecompilesMap`] from an *empty* base and installs only
-//! [`tron_precompiles`], so the table is exactly the java-tron set and never
-//! revm's spec-derived map. This makes "no P256Verify (`0x100`)" and "no
-//! BLS12-381 (`0x0b`-`0x11`)" true *by construction* at any config `evm_version`,
-//! not merely by omission: those Ethereum-only precompiles do not exist here, so
-//! a call to one is an ordinary empty-account call (success, empty output), just
-//! as on java-tron where `getContractForAddress` returns null and the address is
-//! treated as a plain account.
-//!
-//! The `allowTvmOsaka` flag is inactive on mainnet and Nile (probed 2026-07-12),
-//! so we use the pre-Osaka semantics throughout: EIP-198 modexp pricing, Istanbul
-//! bn128 pricing, no `isValidAbiEncoding` rejection for `0x09`/`0x0a`, and
-//! `allowTvmSelfdestructRestriction` active (arrays capped at 16/5). All
-//! cryptographic cores are reused from `revm-precompile`; nothing new is pulled
-//! in.
-//!
-//! TODO(osaka): when `allowTvmOsaka` activates on Nile/mainnet the table must be
-//! versioned (TIP-7883 ModExp reprice, P256Verify `0x100`, strict-ABI for
-//! `0x09`/`0x0a`). Until then task I4 warns when a node reports
-//! `getAllowTvmOsaka == 1`.
+//! returns a zero-allocation `PrecompilesMap::from_static` backed by a `OnceLock<Precompiles>`
+//! initialized with only the java-tron set. This makes "no BLS12-381 (`0x0b`-`0x11`)" true
+//! *by construction* at any config `evm_version`: those Ethereum-only precompiles do not exist
+//! on TRON, so a call to one is an ordinary empty-account call (success, empty output).
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::OnceLock};
 
-use alloy_evm::precompiles::{DynPrecompile, PrecompileInput, PrecompilesMap};
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_evm::precompiles::PrecompilesMap;
+use alloy_primitives::{Address, Bytes};
 use foundry_evm_networks::tron::{
     AVAILABLE_UNFREEZE_V2_SIZE, BATCH_VALIDATE_SIGN, BLAKE2F, BN128_ADD, BN128_MUL, BN128_PAIRING,
     CHECK_UN_DELEGATE_RESOURCE, DELEGATABLE_RESOURCE, ECRECOVER, ETH_RIPEMD160,
     EXPIRE_UNFREEZE_BALANCE_V2, GET_CHAIN_PARAMETER, IDENTITY, IS_SR_CANDIDATE, MERKLE_HASH,
-    MODEXP, RECEIVED_VOTE_COUNT, RESOURCE_USAGE, RESOURCE_V2, REWARD_BALANCE, RIPEMD160_BROKEN,
-    SHA256, TOTAL_ACQUIRED_RESOURCE, TOTAL_DELEGATED_RESOURCE, TOTAL_RESOURCE, TOTAL_VOTE_COUNT,
-    UNFREEZABLE_BALANCE_V2, USED_VOTE_COUNT, VALIDATE_MULTISIGN, VERIFY_BURN_PROOF,
-    VERIFY_MINT_PROOF, VERIFY_TRANSFER_PROOF, VOTE_COUNT,
+    MODEXP, P256_VERIFY, RECEIVED_VOTE_COUNT, RESOURCE_USAGE, RESOURCE_V2, REWARD_BALANCE,
+    RIPEMD160_BROKEN, SHA256, TOTAL_ACQUIRED_RESOURCE, TOTAL_DELEGATED_RESOURCE, TOTAL_RESOURCE,
+    TOTAL_VOTE_COUNT, UNFREEZABLE_BALANCE_V2, USED_VOTE_COUNT, VALIDATE_MULTISIGN,
+    VERIFY_BURN_PROOF, VERIFY_MINT_PROOF, VERIFY_TRANSFER_PROOF, VOTE_COUNT,
 };
 use revm::precompile::{
-    EthPrecompileOutput, EthPrecompileResult, PrecompileHalt, PrecompileId, PrecompileOutput,
-    PrecompileResult, Precompiles, bn254, calc_linear_cost, crypto, hash, identity, modexp,
-    secp256k1,
+    EthPrecompileOutput, EthPrecompileResult, Precompile, PrecompileHalt, PrecompileId,
+    PrecompileOutput, PrecompileResult, Precompiles, bn254, calc_linear_cost, crypto, hash,
+    identity, modexp, secp256k1, secp256r1,
 };
 
 /// Number of energy units charged per verified signature in BatchValidateSign
@@ -73,131 +58,139 @@ const BATCH_MAX_SIZE: usize = 16;
 /// Length of a Tron signature (`VMConstant.SIG_LENGTH`), r ‖ s ‖ v.
 const SIG_LENGTH: usize = 65;
 
-/// Returns the full java-tron precompile set. [`tron_precompiles_map`] installs
-/// it into an otherwise-empty [`PrecompilesMap`]. Pure precompiles use
-/// [`DynPrecompile::new`] (cacheable); state-dependent ones and stubs use
-/// [`DynPrecompile::new_stateful`].
+/// Generates a zero-allocation `Precompile` entry for a fixed-energy loud-fail
+/// stub (shielded-TRC20 / vote / FreezeV2 precompiles that require chain/zk state).
+macro_rules! tron_stub {
+    ($fn_name:ident, $addr:expr, $label:expr, $energy:expr) => {{
+        fn $fn_name(_input: &[u8], gas_limit: u64, reservoir: u64) -> PrecompileResult {
+            stub_precompile(gas_limit, reservoir, $label, $energy)
+        }
+        Precompile::new(custom($label), $addr, $fn_name)
+    }};
+}
+
+/// Returns the full java-tron precompile set as static [`Precompile`] entries.
 ///
-/// Because the map is built from an empty base rather than a spec map, this set
-/// is the *entire* table: it supplies revm-faithful cores at `0x01`-`0x08`, the
-/// TIP-43/TIP-60 pair at `0x09`/`0x0a` (where Ethereum has blake2f/KZG), and the
-/// Tron-only addresses (`0x020003`, `0x020009`, and the shielded/vote/FreezeV2
-/// stub range). Its `0x03` is java-tron's double-sha256 (not ripemd160) and its
-/// `0x05` is EIP-198 modexp (not Berlin). Ethereum-only precompiles — Osaka's
-/// BLS12-381 (`0x0b`-`0x11`) and P256Verify (`0x100`) — are absent by
-/// construction, since nothing seeds them.
-pub fn tron_precompiles() -> Vec<(Address, DynPrecompile)> {
-    let mut set = vec![
+/// Installed once into a `OnceLock<Precompiles>` by [`tron_precompiles_static`]
+/// so every `create_evm` call borrows the table via [`PrecompilesMap::from_static`]
+/// with zero heap allocations.
+pub fn tron_precompiles() -> Vec<Precompile> {
+    vec![
         // Standard 0x01-0x08. Faithful cores reused from revm-precompile.
-        (ECRECOVER, pure(PrecompileId::EcRec, tron_ecrecover_run)),
-        (SHA256, pure(PrecompileId::Sha256, hash::sha256_run)),
-        (RIPEMD160_BROKEN, pure(custom("tron ripemd(sha256d)"), tron_double_sha256_run)),
-        (IDENTITY, pure(PrecompileId::Identity, identity::identity_run)),
-        (MODEXP, pure(PrecompileId::ModExp, tron_modexp_run)),
-        (BN128_ADD, pure(PrecompileId::Bn254Add, bn128_add_run)),
-        (BN128_MUL, pure(PrecompileId::Bn254Mul, bn128_mul_run)),
-        (BN128_PAIRING, pure(PrecompileId::Bn254Pairing, bn128_pairing_run)),
+        eth_entry(PrecompileId::EcRec, ECRECOVER, |i, g, r| wrap_eth(tron_ecrecover_run, i, g, r)),
+        eth_entry(PrecompileId::Sha256, SHA256, |i, g, r| wrap_eth(hash::sha256_run, i, g, r)),
+        eth_entry(custom("tron ripemd(sha256d)"), RIPEMD160_BROKEN, |i, g, r| {
+            wrap_eth(tron_double_sha256_run, i, g, r)
+        }),
+        eth_entry(PrecompileId::Identity, IDENTITY, |i, g, r| {
+            wrap_eth(identity::identity_run, i, g, r)
+        }),
+        eth_entry(PrecompileId::ModExp, MODEXP, |i, g, r| wrap_eth(tron_modexp_run, i, g, r)),
+        eth_entry(PrecompileId::Bn254Add, BN128_ADD, |i, g, r| wrap_eth(bn128_add_run, i, g, r)),
+        eth_entry(PrecompileId::Bn254Mul, BN128_MUL, |i, g, r| wrap_eth(bn128_mul_run, i, g, r)),
+        eth_entry(PrecompileId::Bn254Pairing, BN128_PAIRING, |i, g, r| {
+            wrap_eth(bn128_pairing_run, i, g, r)
+        }),
         // TIP-43 / TIP-60. Override blake2f / KZG at 0x09 / 0x0a.
-        (BATCH_VALIDATE_SIGN, pure(custom("tron batchvalidatesign"), tron_batch_validate_sign_run)),
-        (
-            VALIDATE_MULTISIGN,
-            stateful(custom("tron validatemultisign"), tron_validate_multisign_run),
-        ),
+        eth_entry(custom("tron batchvalidatesign"), BATCH_VALIDATE_SIGN, |i, g, r| {
+            wrap_eth(tron_batch_validate_sign_run, i, g, r)
+        }),
+        eth_entry(custom("tron validatemultisign"), VALIDATE_MULTISIGN, |i, g, r| {
+            wrap_eth(tron_validate_multisign_run, i, g, r)
+        }),
+        // TIP-7951 (TVM Osaka): secp256r1 signature verification at 0x100 (6900 energy).
+        eth_entry(PrecompileId::P256Verify, P256_VERIFY, |i, g, r| {
+            wrap_eth(secp256r1::p256_verify_osaka, i, g, r)
+        }),
         // allowTvmCompatibleEvm set: the real ripemd160 and blake2f.
-        (ETH_RIPEMD160, pure(PrecompileId::Ripemd160, hash::ripemd160_run)),
-        (BLAKE2F, pure(PrecompileId::Blake2F, revm::precompile::blake2::run)),
-    ];
-
-    // Shielded-TRC20 / vote / FreezeV2 precompiles need chain, account or
-    // zk-proof state that a bare local backend lacks. They are loud-fail stubs:
-    // they charge the correct fixed energy, then revert with an explanatory
-    // message (never a fatal `PrecompileError`), matching the 0xD0 CALLTOKEN
-    // precedent of failing loudly rather than faking output.
-    for &(address, name, energy) in STUBS {
-        set.push((address, stub(name, energy)));
-    }
-
-    set
+        eth_entry(PrecompileId::Ripemd160, ETH_RIPEMD160, |i, g, r| {
+            wrap_eth(hash::ripemd160_run, i, g, r)
+        }),
+        eth_entry(PrecompileId::Blake2F, BLAKE2F, |i, g, r| {
+            wrap_eth(revm::precompile::blake2::run, i, g, r)
+        }),
+        // Shielded-TRC20 / vote / FreezeV2 precompiles: loud-fail stubs that charge
+        // the exact java-tron `getEnergyForData` cost then revert cleanly.
+        tron_stub!(stub_verify_mint_proof, VERIFY_MINT_PROOF, "VerifyMintProof", 150_000),
+        tron_stub!(stub_verify_transfer_proof, VERIFY_TRANSFER_PROOF, "VerifyTransferProof", 200_000),
+        tron_stub!(stub_verify_burn_proof, VERIFY_BURN_PROOF, "VerifyBurnProof", 150_000),
+        tron_stub!(stub_merkle_hash, MERKLE_HASH, "MerkleHash", 500),
+        tron_stub!(stub_reward_balance, REWARD_BALANCE, "RewardBalance", 500),
+        tron_stub!(stub_is_sr_candidate, IS_SR_CANDIDATE, "IsSrCandidate", 20),
+        tron_stub!(stub_vote_count, VOTE_COUNT, "VoteCount", 500),
+        tron_stub!(stub_used_vote_count, USED_VOTE_COUNT, "UsedVoteCount", 20),
+        tron_stub!(stub_received_vote_count, RECEIVED_VOTE_COUNT, "ReceivedVoteCount", 20),
+        tron_stub!(stub_total_vote_count, TOTAL_VOTE_COUNT, "TotalVoteCount", 20),
+        tron_stub!(stub_get_chain_parameter, GET_CHAIN_PARAMETER, "GetChainParameter", 50),
+        tron_stub!(stub_available_unfreeze_v2_size, AVAILABLE_UNFREEZE_V2_SIZE, "AvailableUnfreezeV2Size", 50),
+        tron_stub!(stub_unfreezable_balance_v2, UNFREEZABLE_BALANCE_V2, "UnfreezableBalanceV2", 50),
+        tron_stub!(stub_expire_unfreeze_balance_v2, EXPIRE_UNFREEZE_BALANCE_V2, "ExpireUnfreezeBalanceV2", 50),
+        tron_stub!(stub_delegatable_resource, DELEGATABLE_RESOURCE, "DelegatableResource", 50),
+        tron_stub!(stub_resource_v2, RESOURCE_V2, "ResourceV2", 50),
+        tron_stub!(stub_check_un_delegate_resource, CHECK_UN_DELEGATE_RESOURCE, "CheckUnDelegateResource", 50),
+        tron_stub!(stub_resource_usage, RESOURCE_USAGE, "ResourceUsage", 50),
+        tron_stub!(stub_total_resource, TOTAL_RESOURCE, "TotalResource", 50),
+        tron_stub!(stub_total_delegated_resource, TOTAL_DELEGATED_RESOURCE, "TotalDelegatedResource", 50),
+        tron_stub!(stub_total_acquired_resource, TOTAL_ACQUIRED_RESOURCE, "TotalAcquiredResource", 50),
+    ]
 }
 
-/// Builds the java-tron precompile map as a **clamp**: it starts from an *empty*
-/// [`Precompiles`] and installs only [`tron_precompiles`], so the result is
-/// exactly the java-tron set. No Ethereum-only precompile (Osaka's BLS12-381
-/// `0x0b`-`0x11` or P256Verify `0x100`) can leak in for any config
-/// `evm_version`, because there is no spec-derived base to leak from.
-///
-/// `inject_tron_extensions` assigns this over revm's spec map wholesale, rather
-/// than extending it. Since the base is empty, `extend_precompiles` here only
-/// *inserts* the Tron set (it never sits on top of an Ethereum map).
+/// Lazily initialized static [`Precompiles`] table containing only the 34
+/// java-tron precompiles (cached once per process).
+pub fn tron_precompiles_static() -> &'static Precompiles {
+    static TRON_PRECOMPILES_STATIC: OnceLock<Precompiles> = OnceLock::new();
+    TRON_PRECOMPILES_STATIC.get_or_init(|| {
+        let mut precompiles = Precompiles::default();
+        precompiles.extend(tron_precompiles());
+        precompiles
+    })
+}
+
+/// Builds the java-tron precompile map as a zero-allocation **clamp**: it borrows
+/// [`tron_precompiles_static`] directly via [`PrecompilesMap::from_static`], so
+/// the result is always exactly the java-tron set and no Ethereum-only precompile
+/// (BLS12-381 `0x0b`-`0x11`) can leak in for any config `evm_version`.
 pub fn tron_precompiles_map() -> PrecompilesMap {
-    let mut map = PrecompilesMap::new(Cow::Owned(Precompiles::default()));
-    map.extend_precompiles(tron_precompiles());
-    map
+    PrecompilesMap::from_static(tron_precompiles_static())
 }
-
-/// Fixed-energy stub precompiles: `(address, trace name, energy)`. Energies are
-/// the `getEnergyForData` constants from `PrecompiledContracts.java`.
-const STUBS: &[(Address, &str, u64)] = &[
-    (VERIFY_MINT_PROOF, "VerifyMintProof", 150_000),
-    (VERIFY_TRANSFER_PROOF, "VerifyTransferProof", 200_000),
-    (VERIFY_BURN_PROOF, "VerifyBurnProof", 150_000),
-    (MERKLE_HASH, "MerkleHash", 500),
-    (REWARD_BALANCE, "RewardBalance", 500),
-    (IS_SR_CANDIDATE, "IsSrCandidate", 20),
-    (VOTE_COUNT, "VoteCount", 500),
-    (USED_VOTE_COUNT, "UsedVoteCount", 20),
-    (RECEIVED_VOTE_COUNT, "ReceivedVoteCount", 20),
-    (TOTAL_VOTE_COUNT, "TotalVoteCount", 20),
-    (GET_CHAIN_PARAMETER, "GetChainParameter", 50),
-    (AVAILABLE_UNFREEZE_V2_SIZE, "AvailableUnfreezeV2Size", 50),
-    (UNFREEZABLE_BALANCE_V2, "UnfreezableBalanceV2", 50),
-    (EXPIRE_UNFREEZE_BALANCE_V2, "ExpireUnfreezeBalanceV2", 50),
-    (DELEGATABLE_RESOURCE, "DelegatableResource", 50),
-    (RESOURCE_V2, "ResourceV2", 50),
-    (CHECK_UN_DELEGATE_RESOURCE, "CheckUnDelegateResource", 50),
-    (RESOURCE_USAGE, "ResourceUsage", 50),
-    (TOTAL_RESOURCE, "TotalResource", 50),
-    (TOTAL_DELEGATED_RESOURCE, "TotalDelegatedResource", 50),
-    (TOTAL_ACQUIRED_RESOURCE, "TotalAcquiredResource", 50),
-];
 
 /// A custom [`PrecompileId`] from a static label.
 const fn custom(label: &'static str) -> PrecompileId {
     PrecompileId::Custom(Cow::Borrowed(label))
 }
 
-/// Wraps a pure `(input, gas) -> EthPrecompileResult` core into a cacheable
-/// [`DynPrecompile`], mapping non-fatal halts through
-/// [`PrecompileOutput::from_eth_result`] (never a fatal `PrecompileError`).
-fn pure(id: PrecompileId, f: fn(&[u8], u64) -> EthPrecompileResult) -> DynPrecompile {
-    DynPrecompile::new(id, move |input: PrecompileInput<'_>| -> PrecompileResult {
-        Ok(PrecompileOutput::from_eth_result(f(input.data, input.gas), input.reservoir))
-    })
+const fn eth_entry(
+    id: PrecompileId,
+    address: Address,
+    f: revm::precompile::PrecompileFn,
+) -> Precompile {
+    Precompile::new(id, address, f)
 }
 
-/// Same as [`pure`] but marks the precompile non-cacheable
-/// ([`DynPrecompile::new_stateful`]), for cores whose result would depend on
-/// account/chain state once that state exists.
-fn stateful(id: PrecompileId, f: fn(&[u8], u64) -> EthPrecompileResult) -> DynPrecompile {
-    DynPrecompile::new_stateful(id, move |input: PrecompileInput<'_>| -> PrecompileResult {
-        Ok(PrecompileOutput::from_eth_result(f(input.data, input.gas), input.reservoir))
-    })
+#[inline]
+fn wrap_eth(
+    f: fn(&[u8], u64) -> EthPrecompileResult,
+    input: &[u8],
+    gas_limit: u64,
+    reservoir: u64,
+) -> PrecompileResult {
+    Ok(PrecompileOutput::from_eth_result(f(input, gas_limit), reservoir))
 }
 
-/// Builds a loud-fail stub that charges `energy` then reverts with a message.
-fn stub(name: &'static str, energy: u64) -> DynPrecompile {
-    DynPrecompile::new_stateful(
-        custom(name),
-        move |input: PrecompileInput<'_>| -> PrecompileResult {
-            if energy > input.gas {
-                return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, input.reservoir));
-            }
-            let msg = format!(
-                "tron precompile {name} is a stage-2 stub (needs chain/zk state; unavailable in local tests)"
-            );
-            Ok(PrecompileOutput::revert(energy, Bytes::from(msg.into_bytes()), input.reservoir))
-        },
-    )
+/// Executes a loud-fail stub that charges `energy` then reverts with a message.
+fn stub_precompile(
+    gas_limit: u64,
+    reservoir: u64,
+    name: &'static str,
+    energy: u64,
+) -> PrecompileResult {
+    if energy > gas_limit {
+        return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir));
+    }
+    let msg = format!(
+        "tron precompile {name} is a stub (needs chain/zk state; unavailable in local tests)"
+    );
+    Ok(PrecompileOutput::revert(energy, Bytes::from(msg.into_bytes()), reservoir))
 }
 
 /// `0x06` alt_bn128 addition with Istanbul pricing (150).
@@ -250,82 +243,65 @@ pub fn tron_double_sha256_run(input: &[u8], gas_limit: u64) -> EthPrecompileResu
     Ok(EthPrecompileOutput::new(cost, out.to_vec().into()))
 }
 
-/// `0x05` ModExp in java-tron form: EIP-198 pricing and math via revm's
-/// `byzantium_run`, but returning an **empty** output when the modulus is zero.
+/// `0x05` ModExp in java-tron TVM Osaka form:
+/// - TIP-7823: rejects `baseLen`, `expLen`, or `modLen` > 1024 bytes.
+/// - TIP-7883: repriced energy schedule with 500 minimum cost.
+/// - TIP-871: zero modulus returns `modLen` zero bytes (matching Ethereum/Osaka).
 ///
-/// java-tron `ModExp.execute` returns `EMPTY_BYTE_ARRAY` (0 bytes) for
-/// `isZero(mod)`, whereas revm left-pads the result to `mod_len` zero bytes, so
-/// `RETURNDATASIZE` would be `mod_len` instead of 0. The gas cost is unchanged
-/// (the modexp price does not depend on the modulus *value*), and the zero-value
-/// result of a *non-zero* modulus (e.g. `0^2 mod 5 = 0`) is left untouched — only
-/// a zero *modulus* collapses to empty, exactly as java-tron does.
+/// Identical to `revm::precompile::modexp::osaka_run`.
 pub fn tron_modexp_run(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
-    let out = modexp::byzantium_run(input, gas_limit)?;
-    if modexp_modulus_is_zero(input) {
-        return Ok(EthPrecompileOutput::new(out.gas_used, Bytes::new()));
-    }
-    Ok(out)
+    modexp::osaka_run(input, gas_limit)
 }
 
-/// Whether the ModExp modulus is zero, matching java-tron's `isZero(mod)` where
-/// `mod = parseArg(data, 96 + baseLen + expLen, modLen)`. The input layout is
-/// `baseLen | expLen | modLen` (three 32-byte big-endian words) followed by the
-/// base, exponent and modulus bytes; missing trailing bytes are implicitly zero
-/// (right-padding), matching revm's parsing.
-fn modexp_modulus_is_zero(input: &[u8]) -> bool {
-    // Reads the 32-byte big-endian word at word index `i`, right-padding with
-    // zeroes when `input` is short (as revm's `right_pad_with_offset` does).
-    let read_word = |i: usize| -> U256 {
-        let start = i * 32;
-        let mut buf = [0u8; 32];
-        if start < input.len() {
-            let end = (start + 32).min(input.len());
-            buf[..end - start].copy_from_slice(&input[start..end]);
-        }
-        U256::from_be_bytes(buf)
-    };
-    let base_len = read_word(0);
-    let exp_len = read_word(1);
-    let mod_len = read_word(2);
-    if mod_len.is_zero() {
-        return true;
+/// TIP-854 (`PrecompiledContracts.isValidAbiEncoding`): verifies that `data` is
+/// word-aligned (`len % 32 == 0`), has a non-empty tail after `header_words`,
+/// and that the tail is an exact multiple of `item_words` words.
+fn is_valid_abi_encoding(data: &[u8], header_words: usize, item_words: usize) -> bool {
+    if !data.len().is_multiple_of(32) {
+        return false;
     }
-    // Byte offset where the modulus starts: 96 + baseLen + expLen.
-    let start = U256::from(96u64).saturating_add(base_len).saturating_add(exp_len);
-    let Ok(start) = usize::try_from(start) else {
-        // Offset past addressable memory: every modulus byte is implicitly zero.
-        return true;
+    let Some(header_bytes) = header_words.checked_mul(32) else {
+        return false;
     };
-    let mod_len = usize::try_from(mod_len).unwrap_or(usize::MAX);
-    // Bytes present in `input`; anything past the end is an implicit zero.
-    input.get(start..).unwrap_or_default().iter().take(mod_len).all(|&b| b == 0)
+    let Some(item_bytes) = item_words.checked_mul(32) else {
+        return false;
+    };
+    match data.len().checked_sub(header_bytes) {
+        Some(tail) if tail > 0 => tail.is_multiple_of(item_bytes),
+        _ => false,
+    }
 }
 
-/// `0x09` BatchValidateSign (TIP-43): `res[i] = 1` iff the `i`-th recovered
-/// address matches `addresses[i]` (compared on the low 20 bytes), else 0.
+/// `0x09` BatchValidateSign (TIP-43 + TIP-854): `res[i] = 1` iff the `i`-th
+/// recovered address matches `addresses[i]` (compared on the low 20 bytes),
+/// else 0.
 ///
-/// Energy is `((len/32 - 5) / 6) * 1500` (`getEnergyForData`). We take the
-/// single-threaded `isConstantCall()` branch — behaviour is identical to the
-/// thread-pool path. Any malformed calldata is collapsed to a 32-byte zero
-/// result, matching java-tron's outer `try/catch`. `allowTvmOsaka` is off, so the
-/// `isValidAbiEncoding` reject path is not taken.
+/// Energy is `((len/32 - 5) / 6) * 1500` (`getEnergyForData`). Under TVM Osaka
+/// (TIP-854), calldata that fails `isValidAbiEncoding(data, 5, 6)` halts the
+/// precompile call (equivalent to `Pair.of(false, EMPTY_BYTE_ARRAY)`).
 pub fn tron_batch_validate_sign_run(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
     let cost = per_sign_energy(input.len(), 6);
     if cost > gas_limit {
         return Err(PrecompileHalt::OutOfGas);
     }
+    if !is_valid_abi_encoding(input, 5, 6) {
+        return Err(PrecompileHalt::Other("invalid ABI encoding".into()));
+    }
     Ok(EthPrecompileOutput::new(cost, batch_validate_sign_execute(input).to_vec().into()))
 }
 
-/// `0x0a` ValidateMultiSign (TIP-60). The local revm account model carries no
-/// Tron permission structures, so this always takes java-tron's `account == null`
-/// branch and returns `DATA_FALSE` (32 zero bytes). Energy is
-/// `((len/32 - 5) / 5) * 1500`. Multisig-dependent contracts require fork-mode
-/// account state to be golden-tested; that is a documented stage-2 limitation.
+/// `0x0a` ValidateMultiSign (TIP-60 + TIP-854). Under TVM Osaka (TIP-854),
+/// calldata that fails `isValidAbiEncoding(data, 5, 5)` halts the precompile
+/// call. Otherwise, the local revm account model carries no Tron permission
+/// structures, so this takes java-tron's `account == null` branch and returns
+/// `DATA_FALSE` (32 zero bytes). Energy is `((len/32 - 5) / 5) * 1500`.
 pub fn tron_validate_multisign_run(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
     let cost = per_sign_energy(input.len(), 5);
     if cost > gas_limit {
         return Err(PrecompileHalt::OutOfGas);
+    }
+    if !is_valid_abi_encoding(input, 5, 5) {
+        return Err(PrecompileHalt::Other("invalid ABI encoding".into()));
     }
     Ok(EthPrecompileOutput::new(cost, vec![0u8; 32].into()))
 }
@@ -523,52 +499,46 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // 0x05: EIP-198 pricing (divisor 20), not Berlin (divisor 3, 200 floor).
+    // 0x05: TVM Osaka ModExp (TIP-7823 upper bound, TIP-7883 pricing, TIP-871 zero mod).
     // ---------------------------------------------------------------------
 
     #[test]
-    fn modexp_uses_eip198_pricing_divisor_20() {
-        // 3^2 mod 5: base_len=exp_len=mod_len=1. Byzantium cost = mult_complexity(1)
-        // * adj_exp / 20 = 1 * 1 / 20 = 0 (no floor). Berlin floors it to 200.
-        let input = h(&format!("{:064x}{:064x}{:064x}0302 05", 1, 1, 1).replace(' ', ""));
-        let tron = modexp::byzantium_run(&input, 1_000_000).unwrap();
-        assert_eq!(tron.gas_used, 0, "EIP-198 has no 200 floor");
+    fn modexp_uses_osaka_tip7883_pricing_and_tip7823_bound() {
+        // 3^2 mod 5: base_len=exp_len=mod_len=1. Under TIP-7883 / Osaka,
+        // minimum energy is 500 (whereas pre-Osaka EIP-198 was 0 and Berlin was 200).
+        let input = h(&format!("{:064x}{:064x}{:064x}030205", 1, 1, 1));
+        let tron = tron_modexp_run(&input, 1_000_000).unwrap();
+        assert_eq!(tron.gas_used, 500, "TIP-7883 / Osaka has a 500 minimum energy floor");
         assert_eq!(tron.bytes.as_ref(), &[4u8], "3^2 mod 5 = 4");
 
-        let berlin = modexp::berlin_run(&input, 1_000_000).unwrap();
-        assert_eq!(berlin.gas_used, 200, "Berlin floors to 200");
-        assert_ne!(tron.gas_used, berlin.gas_used, "Tron modexp must reprice vs Berlin");
+        // TIP-7823: any length > 1024 halts.
+        let oversized = h(&format!("{:064x}{:064x}{:064x}", 1025, 1, 1));
+        assert!(
+            tron_modexp_run(&oversized, 100_000_000).is_err(),
+            "TIP-7823 must reject lengths > 1024"
+        );
     }
 
     #[test]
-    fn modexp_zero_modulus_returns_empty_output() {
-        // base_len=exp_len=mod_len=1, base=03, exp=02, mod=00. java-tron's
-        // ModExp.execute returns EMPTY_BYTE_ARRAY for a zero modulus, whereas
-        // revm's byzantium_run left-pads to mod_len zero bytes.
+    fn modexp_zero_modulus_returns_modlen_zeros_under_osaka() {
+        // TIP-871 / allowTvmOsaka: base_len=exp_len=mod_len=1, mod=00 returns
+        // `new byte[modLen]` (one zero byte), matching Ethereum Osaka.
         let input = h(&format!("{:064x}{:064x}{:064x}030200", 1, 1, 1));
         let tron = tron_modexp_run(&input, 1_000_000).unwrap();
-        assert!(tron.bytes.is_empty(), "zero modulus -> empty output (RETURNDATASIZE 0)");
-
-        let revm = modexp::byzantium_run(&input, 1_000_000).unwrap();
-        assert_eq!(
-            revm.bytes.as_ref(),
-            &[0u8],
-            "revm left-pads to one zero byte (RETURNDATASIZE 1)"
-        );
-        assert_eq!(tron.gas_used, revm.gas_used, "gas is identical (independent of modulus value)");
-        assert_ne!(tron.bytes, revm.bytes, "Tron modexp must reshape the zero-modulus output");
+        let revm = modexp::osaka_run(&input, 1_000_000).unwrap();
+        assert_eq!(tron.bytes.as_ref(), &[0u8], "TIP-871 zero modulus returns mod_len zero bytes");
+        assert_eq!(tron.bytes, revm.bytes);
+        assert_eq!(tron.gas_used, revm.gas_used);
     }
 
     #[test]
     fn modexp_zero_result_nonzero_modulus_keeps_modlen() {
-        // 0^2 mod 5 = 0: the result is zero but the *modulus* (5) is not, so the
-        // output must stay mod_len bytes and match revm exactly -- only a zero
-        // modulus collapses to empty, not a zero-valued result.
+        // 0^2 mod 5 = 0: output stays mod_len bytes.
         let input = h(&format!("{:064x}{:064x}{:064x}000205", 1, 1, 1));
         let tron = tron_modexp_run(&input, 1_000_000).unwrap();
-        let revm = modexp::byzantium_run(&input, 1_000_000).unwrap();
-        assert_eq!(tron.bytes, revm.bytes, "non-zero modulus is passed through unchanged");
-        assert_eq!(tron.bytes.len(), 1, "a non-zero modulus keeps the mod_len-byte output");
+        let revm = modexp::osaka_run(&input, 1_000_000).unwrap();
+        assert_eq!(tron.bytes, revm.bytes);
+        assert_eq!(tron.bytes.len(), 1);
     }
 
     // ---------------------------------------------------------------------
@@ -695,29 +665,59 @@ mod tests {
     }
 
     #[test]
-    fn batch_validate_sign_short_input_is_zero_word_and_free() {
-        // Fewer than five words: energy 0, all-zero result (java outer catch).
-        let out = tron_batch_validate_sign_run(&[0u8; 64], 1_000_000).unwrap();
-        assert_eq!(out.gas_used, 0);
-        assert_eq!(out.bytes.as_ref(), &[0u8; 32]);
+    fn batch_validate_sign_rejects_malformed_abi_under_tip854() {
+        // TIP-854 (allowTvmOsaka): calldata shorter than header (5 words) or whose
+        // tail is not a positive multiple of 6 words halts the precompile.
+        assert!(
+            matches!(
+                tron_batch_validate_sign_run(&[0u8; 64], 1_000_000),
+                Err(PrecompileHalt::Other(_))
+            ),
+            "short input must halt under TIP-854"
+        );
+        // 12 words: tail = 7 words, not divisible by 6.
+        assert!(
+            matches!(
+                tron_batch_validate_sign_run(&vec![0u8; 12 * 32], 1_000_000),
+                Err(PrecompileHalt::Other(_))
+            ),
+            "non-6-word tail must halt under TIP-854"
+        );
+        // Unaligned bytes (not a multiple of 32).
+        assert!(
+            matches!(
+                tron_batch_validate_sign_run(&vec![0u8; 11 * 32 + 1], 1_000_000),
+                Err(PrecompileHalt::Other(_))
+            ),
+            "unaligned calldata must halt under TIP-854"
+        );
     }
 
     // ---------------------------------------------------------------------
-    // 0x0a ValidateMultiSign.
+    // 0x0a ValidateMultiSign (TIP-60 + TIP-854).
     // ---------------------------------------------------------------------
 
     #[test]
     fn validate_multisign_returns_false_and_charges_energy() {
-        // 11 words -> ((11 - 5) / 5) * 1500 = 1500. No permission state locally,
+        // Valid TIP-854 ABI framing: 5 header words + 5 item words = 10 words (320 bytes).
+        // Energy: ((10 - 5) / 5) * 1500 = 1500. No permission state locally,
         // so the account==null branch returns DATA_FALSE (32 zero bytes).
-        let input = vec![0u8; 11 * 32];
+        let input = vec![0u8; 10 * 32];
         let out = tron_validate_multisign_run(&input, 1_000_000).unwrap();
         assert_eq!(out.bytes.as_ref(), &[0u8; 32]);
         assert_eq!(out.gas_used, 1500);
 
+        // TIP-854 rejects 11 words (tail = 6 words, not divisible by 5).
+        assert!(
+            matches!(
+                tron_validate_multisign_run(&vec![0u8; 11 * 32], 1_000_000),
+                Err(PrecompileHalt::Other(_))
+            ),
+            "11 words fails TIP-854 (tail 6 % 5 != 0)"
+        );
+
         // Contrast: Ethereum's 0x0a is KZG point-eval, which accepts exactly 192
-        // input bytes and rejects this 352-byte word-aligned calldata. Tron yields
-        // a 32-byte DATA_FALSE word; Ethereum errors, so the two never coincide.
+        // input bytes and rejects this 320-byte word-aligned calldata.
         assert!(
             revm::precompile::kzg_point_evaluation::run(&input, 1_000_000).is_err(),
             "eth KZG point-eval must reject the validatemultisign calldata"
@@ -887,30 +887,48 @@ mod tests {
     #[test]
     fn e2e_0x0a_overrides_kzg_in_tron_evm() {
         // Address 0x0a is KZG point-eval on Ethereum but ValidateMultiSign on Tron.
-        // The 352-byte all-zero calldata charges 1500 energy and, with no local
-        // permission state, returns DATA_FALSE (32 zero bytes) on Tron.
-        let input = vec![0u8; 11 * 32];
+        // The 320-byte (10-word, TIP-854 valid) all-zero calldata charges 1500 energy
+        // and, with no local permission state, returns DATA_FALSE (32 zero bytes).
+        let input = vec![0u8; 10 * 32];
         let tron = tron_precompile_output(VALIDATE_MULTISIGN, &input);
         assert_eq!(tron, [0u8; 32], "Tron 0x0a returns the DATA_FALSE word");
 
         // Ethereum's KZG point-eval requires exactly 192 input bytes, so it rejects
-        // this 352-byte input: the STATICCALL fails and returndata is empty. A
-        // 32-byte word vs empty returndata proves the clamped map installs
-        // ValidateMultiSign in place of revm's KZG at 0x0a.
+        // this 320-byte input: the STATICCALL fails and returndata is empty.
         let eth = eth_precompile_output(VALIDATE_MULTISIGN, &input);
         assert!(eth.is_empty(), "eth KZG point-eval rejects the input -> empty returndata");
         assert_ne!(tron, eth, "TronEvmFactory 0x0a must override revm KZG point-eval");
     }
 
+    #[test]
+    fn e2e_0x100_p256_verify_osaka_works_in_tron_evm() {
+        // Canonical secp256r1 vector (TIP-7951 / RIP-7212): 160 bytes -> 32-byte `1`.
+        let valid_input = h(
+            "4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4d\
+             a73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac\
+             36dbcd03009df8c59286b162af3bd7fcc0450c9aa81be5d10d312af6c66b1d60\
+             4aebd3099c618202fcfe16ae7770b0c49ab5eadf74b754204a3bb6060e44eff3\
+             7618b065f9832de4ca6ca971a7a1adc826d0f7c00181a5fb2ddf79ae00b4e10e",
+        );
+        let out = secp256r1::p256_verify_osaka(&valid_input, 6900).unwrap();
+        assert_eq!(out.gas_used, 6900, "TIP-7951 energy cost is 6900");
+
+        let mut expected = [0u8; 32];
+        expected[31] = 1;
+        let tron = tron_precompile_output(P256_VERIFY, &valid_input);
+        assert_eq!(tron, expected, "Tron 0x100 verifies valid secp256r1 signature");
+
+        // Invalid signature (corrupted first byte) yields empty output without reverting.
+        let mut bad_input = valid_input;
+        bad_input[0] ^= 0xff;
+        let tron_bad = tron_precompile_output(P256_VERIFY, &bad_input);
+        assert!(tron_bad.is_empty(), "invalid secp256r1 signature returns empty bytes");
+    }
+
     // ---------------------------------------------------------------------
     // Precompile clamp: the Tron map is exactly the java-tron set, so no
-    // Ethereum-only precompile leaks in for any config evm_version.
+    // Ethereum-only precompile (BLS12-381) leaks in for any config evm_version.
     // ---------------------------------------------------------------------
-
-    /// Address `0x100` (256), P256Verify on Osaka Ethereum.
-    fn p256_address() -> Address {
-        Address::left_padding_from(&[0x01, 0x00])
-    }
 
     #[test]
     fn tron_precompiles_map_is_exactly_the_java_tron_set() {
@@ -919,78 +937,54 @@ mod tests {
         let map = tron_precompiles_map();
         let got: BTreeSet<Address> = map.addresses().copied().collect();
 
-        // Expected = every address tron_precompiles() installs (the 0x01-0x0a
-        // core, the allowTvmCompatibleEvm 0x020003/0x020009, and the 21 stubs).
+        // Expected = every address tron_precompiles() installs (0x01-0x0a,
+        // 0x100 P256Verify, 0x020003/0x020009, and the 21 stubs).
         let expected: BTreeSet<Address> =
-            tron_precompiles().iter().map(|(address, _)| *address).collect();
+            tron_precompiles().iter().map(|p| *p.address()).collect();
         assert_eq!(got, expected, "clamped map must be exactly tron_precompiles()");
 
-        // It must also equal the trace label book (step 4): every label address
+        // It must also equal the trace label book: every label address
         // is in the map and the map carries no address the labels lack.
         let labels: BTreeSet<Address> = foundry_evm_networks::tron::TRON_PRECOMPILES
             .iter()
             .map(|(_, address)| *address)
             .collect();
         assert_eq!(got, labels, "map addresses must match the TRON_PRECOMPILES label set");
-        assert_eq!(got.len(), 33, "the java-tron set is 33 addresses");
+        assert_eq!(got.len(), 34, "the java-tron TVM Osaka set is 34 addresses");
 
-        // No Ethereum-only precompile may be present: Osaka's BLS12-381
-        // (0x0b-0x11) and P256Verify (0x100) must be absent by construction.
+        // P256Verify (0x100) is active under TVM Osaka (TIP-7951).
+        assert!(got.contains(&P256_VERIFY), "P256Verify 0x100 must be present under TVM Osaka");
+
+        // BLS12-381 (0x0b-0x11) remains absent on TRON by construction.
         for id in 0x0bu8..=0x11 {
             assert!(
                 !got.contains(&Address::with_last_byte(id)),
                 "BLS12-381 precompile 0x{id:02x} must be absent from the Tron map"
             );
         }
-        assert!(
-            !got.contains(&p256_address()),
-            "P256Verify 0x100 must be absent from the Tron map"
-        );
     }
 
     #[test]
-    fn tron_factory_omits_ethereum_only_precompiles() {
+    fn tron_factory_omits_bls12_381_precompiles() {
         let bls_g1add = Address::with_last_byte(0x0b);
-        let p256 = p256_address();
         // A definitely-non-precompile control address (an empty account on both
         // factories at every spec).
         let control = Address::with_last_byte(0x7f);
 
-        // Valid-for-Ethereum inputs: G1ADD wants 256 bytes (here the point at
-        // infinity added to itself), P256Verify wants 160.
+        // Valid-for-Ethereum input: G1ADD wants 256 bytes (point at infinity + itself).
         let bls_input = [0u8; 256];
-        let p256_input = [0u8; 160];
 
-        // On the Tron factory these addresses are not precompiles at ANY spec:
-        // a STATICCALL behaves exactly like a call to an empty account -- same
-        // (empty) output and the same gas as the control. Osaka is the default
-        // spec, so its base map would carry BLS12-381 and P256Verify if the clamp
-        // were an extension rather than a replacement.
+        // On the Tron factory BLS12-381 is not a precompile at ANY spec:
+        // a STATICCALL behaves exactly like a call to an empty account.
         for spec in [SpecId::CANCUN, SpecId::OSAKA] {
             let bls = tron_call(spec, bls_g1add, &bls_input);
             let ctrl_bls = tron_call(spec, control, &bls_input);
             assert!(bls.0.is_empty(), "tron 0x0b must return empty output at {spec:?}");
             assert_eq!(bls, ctrl_bls, "tron 0x0b must match an empty-account call at {spec:?}");
-
-            let p = tron_call(spec, p256, &p256_input);
-            let ctrl_p = tron_call(spec, control, &p256_input);
-            assert!(p.0.is_empty(), "tron 0x100 must return empty output at {spec:?}");
-            assert_eq!(p, ctrl_p, "tron 0x100 must match an empty-account call at {spec:?}");
         }
 
-        // Contrast on Ethereum-Osaka, where these ARE precompiles (the very leak
-        // the clamp prevents): 0x0b (BLS G1ADD) returns a 128-byte G1 point, and
-        // 0x100 (P256Verify) charges real precompile gas, diverging from the
-        // empty-account control. Without this contrast the Tron assertions above
-        // would pass even if the addresses were never precompiles anywhere.
+        // Contrast on Ethereum-Osaka, where 0x0b (BLS G1ADD) IS a precompile.
         let (eth_bls_out, _) = eth_call(SpecId::OSAKA, bls_g1add, &bls_input);
         assert_eq!(eth_bls_out.len(), 128, "eth-osaka 0x0b (BLS G1ADD) returns a 128-byte point");
-
-        let (_, eth_p256_gas) = eth_call(SpecId::OSAKA, p256, &p256_input);
-        let (_, eth_ctrl_gas) = eth_call(SpecId::OSAKA, control, &p256_input);
-        assert_ne!(
-            eth_p256_gas, eth_ctrl_gas,
-            "eth-osaka 0x100 (P256Verify) is a real precompile, unlike an empty account"
-        );
     }
 }
