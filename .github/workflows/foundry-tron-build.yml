@@ -106,17 +106,15 @@ jobs:
           # `runner`: GHA runner label
           # `target`: Rust build target triple (native to each runner)
           # `platform` / `arch`: used in the archive + asset names
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64-apple-darwin
             platform: darwin
             arch: arm64
-          # darwin-amd64 is cross-compiled on the arm64 macos-14 runner rather
-          # than built natively on macos-13: GitHub's free Intel (macos-13) pool
-          # is being deprecated and queues indefinitely (observed >2h with no
-          # runner assigned), while macos-14 is healthy. The Apple toolchain is
-          # universal, so `--target x86_64-apple-darwin` still yields a genuine
-          # amd64 macOS binary.
-          - runner: macos-14
+          # darwin-amd64 is cross-compiled on the arm64 macos-15 runner rather
+          # than built natively on an Intel macOS runner: Apple's toolchain is
+          # universal, so `--target x86_64-apple-darwin` yields a genuine amd64
+          # macOS binary without waiting on deprecated Intel runner pools.
+          - runner: macos-15
             target: x86_64-apple-darwin
             platform: darwin
             arch: amd64
@@ -211,8 +209,12 @@ jobs:
             tar -czvf "${ASSET_BASE}.tar.gz" -C "$OUT_DIR" forge-tron cast-tron anvil-tron chisel-tron
             asset_name="${ASSET_BASE}.tar.gz"
           elif [[ "$PLATFORM" == "darwin" ]]; then
-            # gtar avoids the macOS bsdtar archive-corruption issue.
-            gtar -czvf "${ASSET_BASE}.tar.gz" -C "$OUT_DIR" forge-tron cast-tron anvil-tron chisel-tron
+            # Prefer gtar (avoids macOS bsdtar quirks); fall back to bsdtar with COPYFILE_DISABLE=1.
+            if command -v gtar >/dev/null 2>&1; then
+              gtar -czvf "${ASSET_BASE}.tar.gz" -C "$OUT_DIR" forge-tron cast-tron anvil-tron chisel-tron
+            else
+              COPYFILE_DISABLE=1 tar -czvf "${ASSET_BASE}.tar.gz" -C "$OUT_DIR" forge-tron cast-tron anvil-tron chisel-tron
+            fi
             asset_name="${ASSET_BASE}.tar.gz"
           else
             ( cd "$OUT_DIR" && 7z a -tzip "${ASSET_BASE}.zip" forge-tron.exe cast-tron.exe anvil-tron.exe chisel-tron.exe )
