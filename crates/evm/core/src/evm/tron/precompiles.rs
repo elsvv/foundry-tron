@@ -256,7 +256,7 @@ pub fn tron_modexp_run(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
 /// TIP-854 (`PrecompiledContracts.isValidAbiEncoding`): verifies that `data` is
 /// word-aligned (`len % 32 == 0`), has a non-empty tail after `header_words`,
 /// and that the tail is an exact multiple of `item_words` words.
-fn is_valid_abi_encoding(data: &[u8], header_words: usize, item_words: usize) -> bool {
+const fn is_valid_abi_encoding(data: &[u8], header_words: usize, item_words: usize) -> bool {
     if !data.len().is_multiple_of(32) {
         return false;
     }
