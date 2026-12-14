@@ -16,14 +16,14 @@
 # Flags:
 #   --modify-path        Append the PATH export to your shell profile.
 #   --dir <path>         Install into <path> instead of ~/.foundry-tron.
-#   --tag <tag>          Pull from a different release tag.
+#   --tag <tag>          Pull from a different release tag (or set FOUNDRY_TRON_TAG).
 #   --require-checksum   Fail if the release has no checksum to verify against.
 #   -h, --help           Show this help.
 
 set -euo pipefail
 
 REPO="elsvv/foundry-tron"
-RELEASE_TAG="foundry-tron-latest"
+RELEASE_TAG="${FOUNDRY_TRON_TAG:-foundry-tron-latest}"
 BINARIES="forge-tron cast-tron anvil-tron chisel-tron"
 
 MODIFY_PATH=0

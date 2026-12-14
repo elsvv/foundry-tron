@@ -33,7 +33,7 @@ env:
   # Mirrors release.yml `RUST_FEATURES`. `jemalloc` is intentionally omitted here
   # and re-added per-target in the build step (it is not supported on MSVC or
   # aarch64 Linux), exactly as release.yml does.
-  RUST_FEATURES: aws-kms,gcp-kms,turnkey,cli,asm-keccak,js-tracer
+  RUST_FEATURES: aws-kms,gcp-kms,turnkey,cli,asm-keccak,js-tracer,base,monad,optimism
   # Fixed tag for the rolling prerelease used on non-tag runs.
   ROLLING_RELEASE_TAG: foundry-tron-latest
 
@@ -153,12 +153,16 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Apple M1 setup
-        if: matrix.target == 'aarch64-apple-darwin'
+      - name: macOS setup
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           printf 'SDKROOT=%s\n' "$(xcrun -sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
-          printf 'MACOSX_DEPLOYMENT_TARGET=%s\n' "$(xcrun -sdk macosx --show-sdk-platform-version)" >> "$GITHUB_ENV"
+          if [[ '${{ matrix.target }}' == 'aarch64-apple-darwin' ]]; then
+            printf 'MACOSX_DEPLOYMENT_TARGET=%s\n' "$(xcrun -sdk macosx --show-sdk-platform-version)" >> "$GITHUB_ENV"
+          fi
+          # Keep the release independent of Homebrew's libusb installation.
+          printf 'LIBUSB_STATIC=1\n' >> "$GITHUB_ENV"
 
       - name: Build tron CLIs
         env:
