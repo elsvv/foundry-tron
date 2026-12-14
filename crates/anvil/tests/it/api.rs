@@ -13,19 +13,19 @@ use alloy_network::{
     TxSignerSync,
 };
 use alloy_primitives::{
-    Address, B256, ChainId, U256, b256, bytes,
+    Address, B256, Bytes, ChainId, Keccak256, U256, bytes, keccak256,
     map::{AddressHashMap, B256HashMap, HashMap},
 };
 use alloy_provider::{PendingTransactionConfig, Provider};
 use alloy_rpc_types::{
-    BlockId, BlockNumberOrTag, BlockTransactions, erc4337::TransactionConditional,
-    request::TransactionRequest, state::AccountOverride,
+    BlockId, BlockNumberOrTag, BlockOverrides, BlockTransactions, debug::ExecutionWitness,
+    erc4337::TransactionConditional, request::TransactionRequest, state::AccountOverride,
 };
 use alloy_rpc_types_eth::{Bundle, EthCallResponse};
+use alloy_rpc_types_mev::{EthCallBundle, EthCallBundleResponse};
 use alloy_serde::WithOtherFields;
 use alloy_sol_types::SolCall;
 use anvil::{CHAIN_ID, EthereumHardfork, NodeConfig, eth::api::CLIENT_VERSION, spawn};
-use foundry_test_utils::rpc;
 use futures::join;
 use std::time::Duration;
 
@@ -34,7 +34,7 @@ async fn can_get_block_number() {
     let (api, handle) = spawn(NodeConfig::test()).await;
 
     let block_num = api.block_number().unwrap();
-    assert_eq!(block_num, U256::from(0));
+    assert_eq!(block_num, U256::ZERO);
 
     let provider = handle.http_provider();
 
@@ -43,8 +43,22 @@ async fn can_get_block_number() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn can_dev_get_balance() {
+async fn unknown_block_transaction_count_is_none() {
     let (_api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+
+    let count: Option<U256> = provider
+        .client()
+        .request("eth_getBlockTransactionCountByNumber", (BlockNumberOrTag::Number(1),))
+        .await
+        .unwrap();
+
+    assert!(count.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn can_dev_get_balance() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
     let provider = handle.http_provider();
 
     let genesis_balance = handle.genesis_balance();
@@ -52,6 +66,19 @@ async fn can_dev_get_balance() {
         let balance = provider.get_balance(acc).await.unwrap();
         assert_eq!(balance, genesis_balance);
     }
+
+    let address = handle.genesis_accounts().next().unwrap();
+    let db = api.backend.get_db().write().await;
+    let mut first = Box::pin(api.anvil_add_balance(address, U256::ONE));
+    let mut second = Box::pin(api.anvil_add_balance(address, U256::from(2)));
+    assert!(futures::poll!(first.as_mut()).is_pending());
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    drop(db);
+
+    let (first, second) = join!(first, second);
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(provider.get_balance(address).await.unwrap(), genesis_balance + U256::from(3));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -82,12 +109,19 @@ async fn can_get_base_fee() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn can_get_null_base_fee_before_london() {
-    let (_api, handle) =
+    let (api, handle) =
         spawn(NodeConfig::test().with_hardfork(Some(EthereumHardfork::Berlin.into()))).await;
     let provider = handle.http_provider();
 
     let base_fee: Option<U256> = provider.client().request("eth_baseFee", ()).await.unwrap();
     assert_eq!(base_fee, None);
+
+    api.anvil_reset(None).await.unwrap();
+
+    let base_fee: Option<U256> = provider.client().request("eth_baseFee", ()).await.unwrap();
+    assert_eq!(base_fee, None);
+    let genesis = provider.get_block(BlockId::number(0)).await.unwrap().unwrap();
+    assert_eq!(genesis.header.base_fee_per_gas, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -183,7 +217,7 @@ async fn can_get_header_by_number() {
 
     let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
 
-    let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::from(1));
+    let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::ONE);
     provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
 
     let block = provider.get_block(BlockId::number(1)).await.unwrap().unwrap();
@@ -210,7 +244,7 @@ async fn can_get_header_by_hash() {
 
     let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
 
-    let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::from(1));
+    let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::ONE);
     provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
 
     let block = provider.get_block(BlockId::number(1)).await.unwrap().unwrap();
@@ -236,14 +270,13 @@ async fn can_resolve_safe_and_finalized_block_tags_with_configured_epoch_slots()
     let latest = provider.get_block_number().await.unwrap();
     assert_eq!(latest, 8);
 
-    let safe = provider.get_block(BlockId::Number(BlockNumberOrTag::Safe)).await.unwrap().unwrap();
+    let safe = provider.get_block(BlockId::safe()).await.unwrap().unwrap();
     assert_eq!(safe.header.number, latest - slots_in_an_epoch);
 
-    let finalized =
-        provider.get_block(BlockId::Number(BlockNumberOrTag::Finalized)).await.unwrap().unwrap();
+    let finalized = provider.get_block(BlockId::finalized()).await.unwrap().unwrap();
     assert_eq!(finalized.header.number, latest - slots_in_an_epoch * 2);
 
-    let fee_history = api.fee_history(U256::from(1), BlockNumberOrTag::Safe, vec![]).await.unwrap();
+    let fee_history = api.fee_history(U256::ONE, BlockNumberOrTag::Safe, vec![]).await.unwrap();
     assert_eq!(fee_history.oldest_block, latest - slots_in_an_epoch);
 }
 
@@ -255,17 +288,16 @@ async fn can_resolve_safe_and_finalized_block_tags_to_genesis_before_configured_
     api.anvil_mine(Some(U256::from(2)), None).await.unwrap();
     let genesis = provider.get_block(BlockId::number(0)).await.unwrap().unwrap();
 
-    let safe = provider.get_block(BlockId::Number(BlockNumberOrTag::Safe)).await.unwrap().unwrap();
+    let safe = provider.get_block(BlockId::safe()).await.unwrap().unwrap();
     assert_eq!(safe.header.number, genesis.header.number);
     assert_eq!(safe.header.hash, genesis.header.hash);
 
-    let finalized =
-        provider.get_block(BlockId::Number(BlockNumberOrTag::Finalized)).await.unwrap().unwrap();
+    let finalized = provider.get_block(BlockId::finalized()).await.unwrap().unwrap();
     assert_eq!(finalized.header.number, genesis.header.number);
     assert_eq!(finalized.header.hash, genesis.header.hash);
 
     let fee_history =
-        api.fee_history(U256::from(1), BlockNumberOrTag::Finalized, vec![]).await.unwrap();
+        api.fee_history(U256::ONE, BlockNumberOrTag::Finalized, vec![]).await.unwrap();
     assert_eq!(fee_history.oldest_block, genesis.header.number);
 }
 
@@ -303,10 +335,16 @@ async fn can_get_pending_block() {
     let block = provider.get_block(BlockId::pending()).full().await.unwrap().unwrap();
     assert_eq!(block.header.number, 1);
     assert_eq!(block.transactions.len(), 1);
+
+    let receipts = provider.get_block_receipts(BlockId::pending()).await.unwrap().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].transaction_hash(), *pending.tx_hash());
+    assert_eq!(receipts[0].block_number(), Some(block.header.number));
+    assert_eq!(receipts[0].block_hash(), Some(block.header.hash));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn can_estimate_gas_with_undersized_max_fee_per_gas() {
+async fn rejects_estimate_gas_with_undersized_max_fee_per_gas() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let wallet = handle.dev_wallets().next().unwrap();
     let signer: EthereumWallet = wallet.clone().into();
@@ -327,15 +365,17 @@ async fn can_estimate_gas_with_undersized_max_fee_per_gas() {
 
     assert!(undersized_max_fee_per_gas < latest_block_base_fee_per_gas);
 
-    let estimated_gas = simple_storage_contract
+    let err = simple_storage_contract
         .setValue("new_value".to_string())
         .max_fee_per_gas(undersized_max_fee_per_gas.into())
         .from(wallet.address())
         .estimate_gas()
         .await
-        .unwrap();
-
-    assert!(estimated_gas > 0);
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "server returned an error response: error code -32003: max fee per gas less than block base fee"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -370,7 +410,7 @@ async fn can_call_on_pending_block() {
     // Ensure that we can get the block_number from the pending contract
     let Multicall::aggregateReturn { blockNumber: ret_block_number, .. } =
         contract.aggregate(vec![]).block(BlockId::pending()).call().await.unwrap();
-    assert_eq!(ret_block_number, U256::from(1));
+    assert_eq!(ret_block_number, U256::ONE);
 
     let accounts: Vec<Address> = handle.dev_wallets().map(|w| w.address()).collect();
 
@@ -378,7 +418,7 @@ async fn can_call_on_pending_block() {
         api.anvil_set_coinbase(accounts[i % accounts.len()]).await.unwrap();
         api.evm_set_block_gas_limit(U256::from(30_000_000 + i)).unwrap();
 
-        api.anvil_mine(Some(U256::from(1)), None).await.unwrap();
+        api.anvil_mine(Some(U256::ONE), None).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
@@ -414,7 +454,7 @@ async fn can_call_on_pending_block() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn can_call_with_undersized_max_fee_per_gas() {
+async fn rejects_call_with_undersized_max_fee_per_gas() {
     let (api, handle) = spawn(NodeConfig::test()).await;
     let wallet = handle.dev_wallets().next().unwrap();
     let signer: EthereumWallet = wallet.clone().into();
@@ -434,14 +474,17 @@ async fn can_call_with_undersized_max_fee_per_gas() {
 
     assert!(undersized_max_fee_per_gas < latest_block_base_fee_per_gas);
 
-    let last_sender = simple_storage_contract
+    let err = simple_storage_contract
         .lastSender()
         .max_fee_per_gas(undersized_max_fee_per_gas.into())
         .from(wallet.address())
         .call()
         .await
-        .unwrap();
-    assert_eq!(last_sender, Address::ZERO);
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "server returned an error response: error code -32003: max fee per gas less than block base fee"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -570,6 +613,142 @@ async fn can_call_many() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn call_many_progresses_block_context() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let probe = Address::repeat_byte(0x42);
+    // Return NUMBER followed by TIMESTAMP.
+    api.anvil_set_code(probe, bytes!("435f524260205260405ff3")).await.unwrap();
+
+    let request = || {
+        WithOtherFields::new(TransactionRequest::default().with_to(probe).with_gas_limit(100_000))
+    };
+    let bundles = vec![
+        Bundle {
+            transactions: vec![request()],
+            block_override: Some(BlockOverrides {
+                number: Some(U256::from(99)),
+                time: Some(1_234),
+                ..Default::default()
+            }),
+        },
+        Bundle { transactions: Vec::new(), block_override: None },
+        Bundle { transactions: vec![request()], block_override: None },
+    ];
+
+    let response: Vec<Vec<EthCallResponse>> =
+        provider.client().request("eth_callMany", (bundles,)).await.unwrap();
+    let first = response[0][0].clone().ensure_ok().unwrap();
+    let third = response[2][0].clone().ensure_ok().unwrap();
+
+    assert_eq!(U256::from_be_slice(&first[..32]), U256::from(99));
+    assert_eq!(U256::from_be_slice(&first[32..]), U256::from(1_234));
+    assert_eq!(U256::from_be_slice(&third[..32]), U256::from(101));
+    assert_eq!(U256::from_be_slice(&third[32..]), U256::from(1_236));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn can_call_bundle() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let provider = handle.http_provider();
+    let wallets = handle.dev_wallets().collect::<Vec<_>>();
+    let sender = wallets[1].address();
+    let coinbase = wallets[2].address();
+    let initial_coinbase_balance = provider.get_balance(coinbase).await.unwrap();
+    let fees = provider.estimate_eip1559_fees().await.unwrap();
+    let base_fee = api.base_fee().unwrap().unwrap().to::<u64>();
+
+    let mut raw_transactions = Vec::new();
+    let mut transaction_hashes = Vec::new();
+    let mut expected_gas_fees = U256::ZERO;
+    for (nonce, value) in [(0, 1), (1, 2)] {
+        let mut tx = TxEip1559 {
+            chain_id: CHAIN_ID,
+            nonce,
+            gas_limit: 21_000,
+            max_fee_per_gas: fees.max_fee_per_gas,
+            max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+            to: coinbase.into(),
+            value: U256::from(value),
+            ..Default::default()
+        };
+        let signature = wallets[1].sign_transaction_sync(&mut tx).unwrap();
+        let tx = tx.into_signed(signature);
+        let gas_price = tx.effective_tip_per_gas(base_fee).unwrap();
+        expected_gas_fees += U256::from(gas_price) * U256::from(21_000);
+        transaction_hashes.push(*tx.hash());
+
+        let mut encoded = Vec::new();
+        tx.eip2718_encode(&mut encoded);
+        raw_transactions.push(encoded.into());
+    }
+
+    let response: EthCallBundleResponse = provider
+        .client()
+        .request(
+            "eth_callBundle",
+            (EthCallBundle {
+                txs: raw_transactions.clone(),
+                block_number: 1,
+                state_block_number: BlockNumberOrTag::Latest,
+                coinbase: Some(coinbase),
+                ..Default::default()
+            },),
+        )
+        .await
+        .unwrap();
+
+    let mut expected_bundle_hash = Keccak256::new();
+    for hash in transaction_hashes {
+        expected_bundle_hash.update(hash);
+    }
+    assert_eq!(response.bundle_hash, expected_bundle_hash.finalize());
+    assert_eq!(response.state_block_number, 0);
+    assert_eq!(response.total_gas_used, 42_000);
+    assert_eq!(response.gas_fees, expected_gas_fees);
+    assert_eq!(response.eth_sent_to_coinbase, U256::from(3));
+    assert_eq!(response.coinbase_diff, expected_gas_fees + U256::from(3));
+    assert_eq!(
+        response.bundle_gas_price,
+        response.coinbase_diff / U256::from(response.total_gas_used)
+    );
+    assert_eq!(response.results.len(), 2);
+    assert_eq!(response.results[0].from_address, sender);
+    assert_eq!(response.results[0].to_address, Some(coinbase));
+    assert_eq!(response.results[0].eth_sent_to_coinbase, U256::ONE);
+    assert_eq!(response.results[1].eth_sent_to_coinbase, U256::from(2));
+    assert!(response.results.iter().all(|result| result.revert.is_none()));
+
+    assert_eq!(provider.get_balance(coinbase).await.unwrap(), initial_coinbase_balance);
+
+    let empty_bundle: Result<EthCallBundleResponse, _> = provider
+        .client()
+        .request(
+            "eth_callBundle",
+            (EthCallBundle {
+                block_number: 1,
+                state_block_number: BlockNumberOrTag::Latest,
+                ..Default::default()
+            },),
+        )
+        .await;
+    assert!(empty_bundle.unwrap_err().to_string().contains("bundle missing txs"));
+
+    let zero_block: Result<EthCallBundleResponse, _> = provider
+        .client()
+        .request(
+            "eth_callBundle",
+            (EthCallBundle {
+                txs: vec![raw_transactions[0].clone()],
+                state_block_number: BlockNumberOrTag::Latest,
+                ..Default::default()
+            },),
+        )
+        .await;
+    assert!(zero_block.unwrap_err().to_string().contains("bundle missing blockNumber"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn can_mine_while_mining() {
     let (api, _) = spawn(NodeConfig::test()).await;
 
@@ -653,6 +832,38 @@ async fn can_parse_raw_tx_sync_timeout() {
         .request("eth_sendRawTransactionSync", (alloy_primitives::Bytes::default(), 1u64))
         .await;
     assert!(timeout.unwrap_err().to_string().contains("Empty transaction data"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_tx_sync_timeout_returns_transaction_hash() {
+    let (_api, handle) = spawn(NodeConfig::test().with_no_mining(true)).await;
+    let provider = http_provider(&handle.http_endpoint());
+
+    let wallets = handle.dev_wallets().collect::<Vec<_>>();
+    let eip1559_est = provider.estimate_eip1559_fees().await.unwrap();
+    let mut tx = TxEip1559 {
+        max_fee_per_gas: eip1559_est.max_fee_per_gas,
+        max_priority_fee_per_gas: eip1559_est.max_priority_fee_per_gas,
+        gas_limit: 100000,
+        chain_id: 31337,
+        to: alloy_primitives::TxKind::Call(wallets[0].address()),
+        ..Default::default()
+    };
+    let signature = wallets[1].sign_transaction_sync(&mut tx).unwrap();
+    let tx = tx.into_signed(signature);
+    let expected_hash = *tx.hash();
+    let mut encoded = Vec::new();
+    tx.eip2718_encode(&mut encoded);
+
+    let response: Result<serde_json::Value, _> = provider
+        .client()
+        .request("eth_sendRawTransactionSync", (alloy_primitives::Bytes::from(encoded), 1u64))
+        .await;
+    let error = response.unwrap_err();
+    assert_eq!(error.tx_hash_data(), Some(expected_hash));
+    let error = error.as_error_resp().unwrap();
+    assert_eq!(error.code, 4);
+    assert_eq!(error.message, "Transaction confirmation timeout");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -741,17 +952,17 @@ async fn can_send_tx_sync() {
     assert_eq!(receipt.from(), wallets[0].address());
 }
 
+// A fork resolves code it has not loaded yet through the upstream's `debug_codeByHash`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "no debug_"]
-async fn can_get_code_by_hash() {
-    let (api, _) =
-        spawn(NodeConfig::test().with_eth_rpc_url(Some(rpc::next_http_archive_rpc_url()))).await;
+async fn can_get_code_by_hash_from_fork() {
+    let (origin_api, origin) = spawn(NodeConfig::test()).await;
+    let code = Bytes::from(B256::random());
+    let code_hash = keccak256(&code);
+    origin_api.anvil_set_code(Address::random(), code.clone()).await.unwrap();
+    assert_eq!(origin_api.debug_code_by_hash(code_hash, None).await.unwrap(), Some(code.clone()));
 
-    // The code hash for DEFAULT_CREATE2_DEPLOYER_RUNTIME_CODE
-    let code_hash = b256!("2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989");
-
-    let code = api.debug_code_by_hash(code_hash, None).await.unwrap();
-    assert_eq!(&code.unwrap(), foundry_evm::constants::DEFAULT_CREATE2_DEPLOYER_RUNTIME_CODE);
+    let (api, _) = spawn(NodeConfig::test().with_eth_rpc_url(Some(origin.http_endpoint()))).await;
+    assert_eq!(api.debug_code_by_hash(code_hash, None).await.unwrap(), Some(code));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -997,4 +1208,64 @@ async fn test_send_transaction_uses_valid_fallback_gas_on_osaka() {
 
     let receipt = api.send_transaction_sync(WithOtherFields::new(tx_req)).await.unwrap();
     assert!(!receipt.status(), "transaction should preserve send-path revert semantics");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn can_get_execution_witness() {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+
+    let accounts: Vec<_> = handle.dev_wallets().collect();
+    let signer: EthereumWallet = accounts[0].clone().into();
+    let from = accounts[0].address();
+    let to = accounts[1].address();
+
+    let provider = http_provider_with_signer(&handle.http_endpoint(), signer);
+
+    // Deploy a contract so the witness contains code and storage.
+    let contract = SimpleStorage::deploy(&provider, "initial".to_string()).await.unwrap();
+    let receipt = contract
+        .setValue("updated".to_string())
+        .from(from)
+        .send()
+        .await
+        .unwrap()
+        .get_receipt()
+        .await
+        .unwrap();
+    let number = receipt.block_number.unwrap();
+
+    // No witness exists for the genesis block since it has no parent state.
+    api.debug_execution_witness(BlockNumberOrTag::Number(0)).await.unwrap_err();
+
+    let witness: ExecutionWitness = provider
+        .client()
+        .request("debug_executionWitness", (BlockNumberOrTag::Number(number),))
+        .await
+        .unwrap();
+
+    // The witness contains the full parent state trie, so the parent state root must be among the
+    // collected nodes.
+    let parent = provider.get_block(BlockId::number(number - 1)).await.unwrap().unwrap();
+    assert!(witness.state.iter().any(|node| keccak256(node) == parent.header.state_root));
+
+    // Preimages of the touched account addresses and the deployed code are included.
+    assert!(witness.keys.iter().any(|key| key.as_ref() == from.as_slice()));
+    assert!(witness.keys.iter().any(|key| key.as_ref() == to.as_slice()));
+    assert!(witness.keys.iter().any(|key| key.len() == 32));
+    assert!(!witness.codes.is_empty());
+
+    // Ancestor headers start at the parent block.
+    assert_eq!(witness.headers.len(), number as usize);
+    assert_eq!(keccak256(&witness.headers[0]), parent.header.hash);
+
+    let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::ONE);
+    provider.send_transaction(WithOtherFields::new(tx)).await.unwrap().get_receipt().await.unwrap();
+
+    // Witnesses for older blocks are served from the state history.
+    let historical: ExecutionWitness = provider
+        .client()
+        .request("debug_executionWitness", (BlockNumberOrTag::Number(number),))
+        .await
+        .unwrap();
+    assert_eq!(historical, witness);
 }

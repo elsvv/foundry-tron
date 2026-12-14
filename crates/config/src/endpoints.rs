@@ -471,7 +471,7 @@ impl ResolvedRpcEndpoint {
     pub fn is_unresolved(&self) -> bool {
         let endpoint_err = self.endpoint.is_err();
         let extra_err = self.extra_endpoints.iter().any(|e| e.is_err());
-        let auth_err = self.auth.as_ref().map(|auth| auth.is_err()).unwrap_or(false);
+        let auth_err = self.auth.as_ref().is_some_and(|auth| auth.is_err());
         endpoint_err || extra_err || auth_err
     }
 
@@ -522,14 +522,20 @@ impl DerefMut for ResolvedRpcEndpoints {
     }
 }
 
+/// Tempo mainnet's MPP-enabled RPC endpoint.
+pub const TEMPO_RPC_URL: &str = "https://rpc.mpp.tempo.xyz";
+
+/// Tempo testnet's MPP-enabled RPC endpoint.
+pub const MODERATO_RPC_URL: &str = "https://rpc.mpp.moderato.tempo.xyz";
+
 /// Returns the URL for a built-in RPC alias, if one exists.
 ///
 /// Built-in aliases act as fallbacks: they are only used when the alias has **not** been
 /// defined by the user in `[rpc_endpoints]` or resolved via MESC.
 pub fn builtin_rpc_url(alias: &str) -> Option<&'static str> {
     match alias {
-        "tempo" => Some("https://rpc.mpp.tempo.xyz"),
-        "moderato" => Some("https://rpc.mpp.moderato.tempo.xyz"),
+        "tempo" => Some(TEMPO_RPC_URL),
+        "moderato" => Some(MODERATO_RPC_URL),
         // Tron networks resolve to their TronGrid HTTP hosts (`/wallet/*` + `/jsonrpc`).
         "tron" => Some("https://api.trongrid.io"),
         "nile" => Some("https://nile.trongrid.io"),
@@ -548,6 +554,14 @@ mod tests {
         assert_eq!(builtin_rpc_url("nile"), Some("https://nile.trongrid.io"));
         assert_eq!(builtin_rpc_url("shasta"), Some("https://api.shasta.trongrid.io"));
         assert_eq!(builtin_rpc_url("unknown"), None);
+    }
+
+    #[test]
+    fn builtin_tempo_aliases_use_mpp_endpoints() {
+        assert_eq!(builtin_rpc_url("tempo"), Some(TEMPO_RPC_URL));
+        assert_eq!(builtin_rpc_url("moderato"), Some(MODERATO_RPC_URL));
+        assert!(TEMPO_RPC_URL.contains(".mpp."));
+        assert!(MODERATO_RPC_URL.contains(".mpp."));
     }
 
     #[test]

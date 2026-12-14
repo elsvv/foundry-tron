@@ -1,16 +1,37 @@
 //! CLI tests for `cast keychain` subcommands.
 
+use crate::PRECOMPUTED_VADDR_SALT_FOR_ADDR1;
+use alloy_consensus::{TxEnvelope, transaction::SignerRecoverable};
+use alloy_eips::{Decodable2718, Encodable2718};
+use alloy_primitives::{Address, U256, hex};
+use alloy_rlp::{Header, PayloadView};
+use alloy_rpc_types::Authorization;
+use alloy_signer::SignerSync;
+use alloy_signer_local::PrivateKeySigner;
 use anvil::NodeConfig;
+use foundry_cli::utils::parse_json;
 use foundry_evm::core::tempo::PATH_USD_ADDRESS;
-use foundry_test_utils::{TestCommand, util::OutputExt};
+use foundry_test_utils::{TestCommand, str, util::OutputExt};
 use path_slash::PathExt;
-use std::{fs, path::Path};
+use serde_json::json;
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    path::Path,
+    thread,
+    time::Duration,
+};
+use tempo_alloy::accounts::TempoAccountsStore;
 use tempo_contracts::precompiles::TIP20_FACTORY_ADDRESS;
+use tempo_hardfork::TempoHardfork;
+use tempo_primitives::TempoTxEnvelope;
 
 /// Anvil test accounts (standard mnemonic).
 mod accounts {
     pub const PK1: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
     pub const PK2: &str = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+    pub const PK3: &str = "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a";
     pub const ADDR1: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
     pub const ADDR2: &str = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
     pub const ADDR3: &str = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC";
@@ -18,6 +39,147 @@ mod accounts {
 
 fn path_usd() -> String {
     PATH_USD_ADDRESS.to_string()
+}
+
+fn signed_eip7702_authorization() -> String {
+    let signer: PrivateKeySigner = accounts::PK2.parse().unwrap();
+    let authorization = Authorization {
+        chain_id: U256::from(31337),
+        address: accounts::ADDR3.parse().unwrap(),
+        nonce: 0,
+    };
+    let signature = signer.sign_hash_sync(&authorization.signature_hash()).unwrap();
+    hex::encode_prefixed(alloy_rlp::encode(authorization.into_signed(signature)))
+}
+
+fn write_accounts_store(tempo_home: &Path, chain_id: u64) {
+    let wallet = tempo_home.join("wallet");
+    fs::create_dir_all(&wallet).expect("create Tempo wallet dir");
+    let store = serde_json::json!({
+        "tempo-cli.store": {
+            "state": {
+                "activeAccount": 0,
+                "chainId": chain_id,
+                "accounts": [{"address": accounts::ADDR1}],
+                "accessKeys": [{
+                    "access": accounts::ADDR1,
+                    "address": accounts::ADDR2,
+                    "chainId": chain_id,
+                    "keyType": "secp256k1",
+                    "privateKey": accounts::PK2,
+                }],
+            },
+        },
+    });
+    fs::write(
+        wallet.join("store.json"),
+        serde_json::to_vec(&store).expect("serialize Tempo Accounts store"),
+    )
+    .expect("write Tempo Accounts store");
+}
+
+fn spawn_fee_payer_service(
+    fee_payer: PrivateKeySigner,
+    fee_token: Address,
+) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind fee payer service");
+    let address = listener.local_addr().expect("fee payer service address");
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept fee payer request");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set fee payer service timeout");
+
+        let mut request = Vec::new();
+        let (body_offset, content_length) = loop {
+            let mut chunk = [0u8; 4096];
+            let read = stream.read(&mut chunk).expect("read fee payer request");
+            assert_ne!(read, 0, "fee payer request ended before its body");
+            request.extend_from_slice(&chunk[..read]);
+
+            let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+            else {
+                continue;
+            };
+            let headers =
+                std::str::from_utf8(&request[..header_end]).expect("HTTP headers are UTF-8");
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().expect("valid content length"))
+                })
+                .expect("fee payer request has content length");
+            let body_offset = header_end + 4;
+            if request.len() >= body_offset + content_length {
+                break (body_offset, content_length);
+            }
+        };
+
+        let rpc: serde_json::Value =
+            serde_json::from_slice(&request[body_offset..body_offset + content_length])
+                .expect("valid fee payer JSON-RPC request");
+        assert_eq!(rpc["method"], "eth_signRawTransaction");
+        let raw = rpc["params"][0].as_str().expect("raw transaction parameter");
+        let bytes = hex::decode(raw).expect("decode fee payer transaction");
+        assert_eq!(bytes.first(), Some(&0x76), "fee payer request is a Tempo AA transaction");
+        let mut encoded_fields = &bytes[1..];
+        let PayloadView::List(fields) =
+            Header::decode_raw(&mut encoded_fields).expect("decode fee payer transaction fields")
+        else {
+            panic!("fee payer request must contain an RLP list")
+        };
+        assert!(encoded_fields.is_empty(), "fee payer request has trailing bytes");
+        assert_eq!(fields[11], [0x00], "fee payer request has the signature placeholder");
+
+        // The fee-payer service encoding uses 0x00 as a signature marker. Normalize that
+        // sponsor-owned field to an empty value so the standard envelope decoder can recover the
+        // user signature before the mock sponsor fills it.
+        let mut payload = Vec::new();
+        for (index, field) in fields.into_iter().enumerate() {
+            if index == 11 {
+                payload.push(0x80);
+            } else {
+                payload.extend_from_slice(field);
+            }
+        }
+        let mut normalized = vec![0x76];
+        Header { list: true, payload_length: payload.len() }.encode(&mut normalized);
+        normalized.extend_from_slice(&payload);
+        let TempoTxEnvelope::AA(unsigned) =
+            TempoTxEnvelope::decode_2718(&mut normalized.as_slice())
+                .expect("decode Tempo transaction")
+        else {
+            panic!("fee payer request must contain a Tempo AA transaction")
+        };
+        let user = unsigned.recover_signer().expect("recover transaction signer");
+        let (mut tx, user_signature, _) = unsigned.into_parts();
+        tx.fee_token = Some(fee_token);
+        tx.fee_payer_signature = Some(
+            fee_payer
+                .sign_hash_sync(&tx.fee_payer_signature_hash(user))
+                .expect("sign fee payer authorization"),
+        );
+
+        let signed = TempoTxEnvelope::AA(tx.into_signed(user_signature));
+        let mut encoded = Vec::new();
+        signed.encode_2718(&mut encoded);
+        let response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": rpc["id"],
+            "result": hex::encode_prefixed(encoded),
+        })
+        .to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            response.len(),
+            response,
+        )
+        .expect("write fee payer response");
+    });
+    (format!("http://{address}"), handle)
 }
 
 const ADDRESS_REGISTRY: &str = "0xFDC0000000000000000000000000000000000000";
@@ -33,9 +195,6 @@ fn batch_send_transfer_call(path_usd: &str) -> String {
     format!("{path_usd}::transfer(address,uint256):{},0", accounts::ADDR3)
 }
 
-const PRECOMPUTED_VADDR_SALT_FOR_ADDR1: &str =
-    "0x00000000000000000000000000000000000000000000000000000000abf52baf";
-
 fn assert_wrong_chain_error(stderr: &str) {
     assert!(stderr.contains("is for chain 31338"), "unexpected stderr:\n{stderr}");
     assert!(stderr.contains("command is using chain 31337"), "unexpected stderr:\n{stderr}");
@@ -46,7 +205,9 @@ fn cast_send_session_script(path_usd: &str) -> String {
         r#"#!/bin/sh
 set -eu
 test -n "${{TEMPO_SESSION_ID:-}}"
-"${{CAST_BIN}}" send "{path_usd}" 'transfer(address,uint256)' "{recipient}" 0 --rpc-url "${{RPC_URL}}" --tempo.fee-token "{path_usd}" --async
+tx_hash=$("${{CAST_BIN}}" send "{path_usd}" 'transfer(address,uint256)' "{recipient}" 0 --rpc-url "${{RPC_URL}}" --tempo.fee-token "{path_usd}" --async)
+"${{CAST_BIN}}" receipt "$tx_hash" --rpc-url "${{RPC_URL}}" >/dev/null
+printf '%s\n' "$tx_hash"
 "#,
         recipient = accounts::ADDR3,
     )
@@ -78,6 +239,10 @@ fn create_session_with_scope(
             "10m",
             "--scope",
             scope,
+            "--spend-limit",
+            "PathUSD=1000000",
+            "--spend-limit",
+            "AlphaUSD=1000000",
             "--private-key",
             accounts::PK1,
         ])
@@ -92,30 +257,30 @@ fn create_session_with_scope(
     (session_id, key_address)
 }
 
-fn assert_session_file_status_without_key(tempo_home: &Path, status: &str) {
-    let session_file = tempo_home.join("wallet/sessions.toml");
-    let contents = fs::read_to_string(&session_file).expect("sessions.toml exists");
+fn assert_accounts_store_key_retired(tempo_home: &Path, context: &str) {
+    let store_file = tempo_home.join("wallet/store.json");
+    let contents = fs::read_to_string(&store_file).expect("store.json exists");
+    let store: serde_json::Value = serde_json::from_str(&contents).expect("valid store.json");
+    let keys =
+        store["tempo-cli.store"]["state"]["accessKeys"].as_array().expect("accessKeys array");
     assert!(
-        contents.contains(&format!("status = \"{status}\"")),
-        "unexpected sessions.toml:\n{contents}"
+        keys.iter().all(|key| key.get("privateKey").is_none()),
+        "{context} managed key must not retain private key material:\n{contents}"
     );
-    assert!(
-        !contents.contains("key = \"0x"),
-        "{status} session must not retain private key material:\n{contents}"
-    );
+    assert!(!tempo_home.join("wallet/sessions.toml").exists());
 }
 
-fn assert_session_file_status_with_key(tempo_home: &Path, status: &str) {
-    let session_file = tempo_home.join("wallet/sessions.toml");
-    let contents = fs::read_to_string(&session_file).expect("sessions.toml exists");
+fn assert_accounts_store_key_signable(tempo_home: &Path, context: &str) {
+    let store_file = tempo_home.join("wallet/store.json");
+    let contents = fs::read_to_string(&store_file).expect("store.json exists");
+    let store: serde_json::Value = serde_json::from_str(&contents).expect("valid store.json");
+    let keys =
+        store["tempo-cli.store"]["state"]["accessKeys"].as_array().expect("accessKeys array");
     assert!(
-        contents.contains(&format!("status = \"{status}\"")),
-        "unexpected sessions.toml:\n{contents}"
+        keys.iter().any(|key| key.get("privateKey").is_some()),
+        "{context} managed key should retain private key material:\n{contents}"
     );
-    assert!(
-        contents.contains("key = \"0x"),
-        "{status} session should retain private key material:\n{contents}"
-    );
+    assert!(!tempo_home.join("wallet/sessions.toml").exists());
 }
 
 fn assert_async_tx_hash(stdout: &str, command: &str) {
@@ -149,7 +314,8 @@ fn assert_session_cleanup_failure(stderr: &str) {
 }
 
 // `cast keychain rl --json` must emit `{"remaining":"<value>"}`, not a bare string.
-casttest!(keychain_rl_json_is_object, async |_prj, cmd| {
+#[casttest]
+async fn keychain_rl_json_is_object(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let path_usd = path_usd();
@@ -163,14 +329,16 @@ casttest!(keychain_rl_json_is_object, async |_prj, cmd| {
             &path_usd,
             "--rpc-url",
             &rpc,
+            "--rpc-timeout",
+            "5",
             "--json",
         ])
         .assert_success()
         .get_output()
         .stdout_lossy();
 
-    let parsed: serde_json::Value = serde_json::from_str(output.trim())
-        .expect("cast keychain rl --json should emit valid JSON");
+    let parsed: serde_json::Value =
+        parse_json(output.trim()).expect("cast keychain rl --json should emit valid JSON");
     assert!(parsed.is_object(), "expected JSON object, got: {output}");
     assert!(
         parsed.get("remaining").is_some(),
@@ -178,11 +346,12 @@ casttest!(keychain_rl_json_is_object, async |_prj, cmd| {
     );
     // Must not be a bare string (old bug: `"0"`)
     assert!(!parsed.is_string(), "JSON output must not be a bare string, got: {output}");
-});
+}
 
 // `cast keychain authorize --tempo.print-sponsor-hash --json` must emit
 // `{"sponsor_hash":"0x..."}`, not a raw hex string.
-casttest!(keychain_authorize_sponsor_hash_json_is_object, async |_prj, cmd| {
+#[casttest]
+async fn keychain_authorize_sponsor_hash_json_is_object(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
 
@@ -202,7 +371,7 @@ casttest!(keychain_authorize_sponsor_hash_json_is_object, async |_prj, cmd| {
         .get_output()
         .stdout_lossy();
 
-    let parsed: serde_json::Value = serde_json::from_str(output.trim())
+    let parsed: serde_json::Value = parse_json(output.trim())
         .expect("cast keychain authorize --tempo.print-sponsor-hash --json should emit valid JSON");
     assert!(parsed.is_object(), "expected JSON object, got: {output}");
     let hash = parsed
@@ -211,10 +380,36 @@ casttest!(keychain_authorize_sponsor_hash_json_is_object, async |_prj, cmd| {
         .unwrap_or_else(|| panic!("expected 'sponsor_hash' key in JSON output, got: {output}"));
     assert!(hash.starts_with("0x"), "sponsor_hash should be 0x-prefixed, got: {hash}");
     assert_eq!(hash.len(), 66, "sponsor_hash should be 32-byte hex (66 chars), got: {hash}");
-});
+}
+
+#[casttest]
+async fn keychain_rejects_remote_sponsor_instead_of_ignoring_it(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+
+    let stderr = cmd
+        .cast_fuse()
+        .args([
+            "keychain",
+            "authorize",
+            accounts::ADDR2,
+            "--private-key",
+            accounts::PK1,
+            "--rpc-url",
+            &rpc,
+            "--sponsor-url",
+            "http://localhost:1",
+        ])
+        .assert_failure()
+        .get_output()
+        .stderr_lossy();
+
+    assert!(stderr.contains("--sponsor-url is not supported by cast keychain"), "{stderr}");
+}
 
 // TODO: remove this check once browser supports T5/T6 KeyAuthorization fields
-casttest!(key_authorization_sign_rejects_browser_witness_before_browser_run, |_prj, cmd| {
+#[casttest]
+fn key_authorization_sign_rejects_browser_witness_before_browser_run(cmd: _) {
     let stderr = cmd
         .args([
             "key-authorization",
@@ -241,10 +436,11 @@ casttest!(key_authorization_sign_rejects_browser_witness_before_browser_run, |_p
         !stderr.contains("Waiting for browser wallet connection"),
         "browser flow should not start before rejecting --browser --witness:\n{stderr}"
     );
-});
+}
 
 // Offline: signing an admin key authorization round-trips `is_admin`/`account` into the JSON.
-casttest!(key_authorization_sign_admin_emits_admin_json, |_prj, cmd| {
+#[casttest]
+fn key_authorization_sign_admin_emits_admin_json(cmd: _) {
     // `sign --admin` derives the bound account from the signer (it has no auth-level --account),
     // so signing with PK1 binds the authorization to ADDR1.
     let output = cmd
@@ -263,7 +459,7 @@ casttest!(key_authorization_sign_admin_emits_admin_json, |_prj, cmd| {
         .get_output()
         .stdout_lossy();
 
-    let parsed: serde_json::Value = serde_json::from_str(output.trim())
+    let parsed: serde_json::Value = parse_json(output.trim())
         .expect("cast key-authorization sign --admin --json should emit valid JSON");
     assert_eq!(parsed["is_admin"], serde_json::Value::Bool(true), "got: {output}");
     // The bound account equals the signer (ADDR1), not the authorized key (ADDR2).
@@ -276,10 +472,11 @@ casttest!(key_authorization_sign_admin_emits_admin_json, |_prj, cmd| {
         parsed["signed_key_authorization"].as_str().is_some_and(|s| s.starts_with("0x")),
         "got: {output}"
     );
-});
+}
 
 // Offline: `--admin` without `--account` is rejected before any signing happens.
-casttest!(key_authorization_encode_admin_requires_account, |_prj, cmd| {
+#[casttest]
+fn key_authorization_encode_admin_requires_account(cmd: _) {
     let stderr = cmd
         .args(["key-authorization", "encode", accounts::ADDR2, "--chain-id", "31337", "--admin"])
         .assert_failure()
@@ -287,10 +484,11 @@ casttest!(key_authorization_encode_admin_requires_account, |_prj, cmd| {
         .stderr_lossy();
 
     assert!(stderr.contains("--admin requires --account"), "unexpected stderr:\n{stderr}");
-});
+}
 
 // Offline: an admin key authorization cannot carry an expiry.
-casttest!(key_authorization_encode_admin_rejects_expiry, |_prj, cmd| {
+#[casttest]
+fn key_authorization_encode_admin_rejects_expiry(cmd: _) {
     let stderr = cmd
         .args([
             "key-authorization",
@@ -309,10 +507,11 @@ casttest!(key_authorization_encode_admin_rejects_expiry, |_prj, cmd| {
         .stderr_lossy();
 
     assert!(stderr.contains("--expiry"), "unexpected stderr:\n{stderr}");
-});
+}
 
 // Offline: `key-authorization inspect` decodes a signed admin authorization and exposes T6 fields.
-casttest!(key_authorization_inspect_signed_admin_json, |_prj, cmd| {
+#[casttest]
+fn key_authorization_inspect_signed_admin_json(cmd: _) {
     let signed = cmd
         .args([
             "key-authorization",
@@ -336,7 +535,7 @@ casttest!(key_authorization_inspect_signed_admin_json, |_prj, cmd| {
         .get_output()
         .stdout_lossy();
 
-    let parsed: serde_json::Value = serde_json::from_str(output.trim())
+    let parsed: serde_json::Value = parse_json(output.trim())
         .expect("cast key-authorization inspect --json should emit valid JSON");
     assert_eq!(parsed["signed"], serde_json::Value::Bool(true), "got: {output}");
     assert_eq!(parsed["is_admin"], serde_json::Value::Bool(true), "got: {output}");
@@ -350,10 +549,11 @@ casttest!(key_authorization_inspect_signed_admin_json, |_prj, cmd| {
         Some(accounts::ADDR1.to_lowercase()),
         "got: {output}"
     );
-});
+}
 
 // Offline: inspecting with a mismatched `--account` rejects a replayed admin authorization.
-casttest!(key_authorization_inspect_account_mismatch_rejected, |_prj, cmd| {
+#[casttest]
+fn key_authorization_inspect_account_mismatch_rejected(cmd: _) {
     let signed = cmd
         .args([
             "key-authorization",
@@ -378,10 +578,11 @@ casttest!(key_authorization_inspect_account_mismatch_rejected, |_prj, cmd| {
         .stderr_lossy();
 
     assert!(stderr.contains("is bound to account"), "unexpected stderr:\n{stderr}");
-});
+}
 
 // On-chain (T6): authorize an admin key, then confirm it via `keychain is-admin --json`.
-casttest!(keychain_authorize_admin_then_is_admin, async |_prj, cmd| {
+#[casttest]
+async fn keychain_authorize_admin_then_is_admin(cmd: _) {
     use tempo_hardfork::TempoHardfork;
     let (_, handle) =
         anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T6.into()))).await;
@@ -415,14 +616,481 @@ casttest!(keychain_authorize_admin_then_is_admin, async |_prj, cmd| {
         .get_output()
         .stdout_lossy();
 
-    let parsed: serde_json::Value = serde_json::from_str(output.trim())
-        .expect("cast keychain is-admin --json should emit valid JSON");
+    let parsed: serde_json::Value =
+        parse_json(output.trim()).expect("cast keychain is-admin --json should emit valid JSON");
     assert!(parsed.is_object(), "expected JSON object, got: {output}");
     assert_eq!(parsed["is_admin"], serde_json::Value::Bool(true), "got: {output}");
-});
+}
+
+// On-chain: authorize a regular access key, then use the real `cast send` binary to sign,
+// broadcast, and mine an account transaction with it.
+#[casttest]
+async fn send_with_authorized_access_key_succeeds(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let path_usd = path_usd();
+
+    cmd.cast_fuse()
+        .args([
+            "keychain",
+            "authorize",
+            accounts::ADDR2,
+            "--private-key",
+            accounts::PK1,
+            "--rpc-url",
+            &rpc,
+        ])
+        .assert_success();
+
+    let output = cmd
+        .cast_fuse()
+        .args([
+            "send",
+            &path_usd,
+            "approve(address,uint256)",
+            accounts::ADDR3,
+            "0",
+            "--tempo.access-key",
+            accounts::PK2,
+            "--tempo.root-account",
+            accounts::ADDR1,
+            "--tempo.fee-token",
+            &path_usd,
+            "--rpc-url",
+            &rpc,
+            "--json",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+
+    let receipt: serde_json::Value =
+        parse_json(output.trim()).expect("cast send emits a JSON receipt");
+    assert!(receipt["transactionHash"].is_string(), "unexpected receipt: {output}");
+    assert_eq!(receipt["status"], "0x1", "unexpected receipt: {output}");
+}
+
+// On-chain: key authorization and `keychain set-scope` keep the tuple ABI through T14.
+#[casttest]
+async fn keychain_set_scope_succeeds_through_t14(cmd: _) {
+    for hardfork in [
+        TempoHardfork::T10,
+        TempoHardfork::T11,
+        TempoHardfork::T12,
+        TempoHardfork::T13,
+        TempoHardfork::T14,
+    ] {
+        let (_, handle) =
+            anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(hardfork.into()))).await;
+        let rpc = handle.http_endpoint();
+
+        cmd.cast_fuse()
+            .args([
+                "keychain",
+                "authorize",
+                accounts::ADDR2,
+                "--private-key",
+                accounts::PK1,
+                "--rpc-url",
+                &rpc,
+            ])
+            .assert_success();
+
+        cmd.cast_fuse()
+            .args([
+                "keychain",
+                "set-scope",
+                accounts::ADDR2,
+                "--scope",
+                accounts::ADDR3,
+                "--private-key",
+                accounts::PK1,
+                "--rpc-url",
+                &rpc,
+            ])
+            .assert_success();
+
+        let output = cmd
+            .cast_fuse()
+            .args([
+                "keychain",
+                "inspect",
+                accounts::ADDR2,
+                "--root-account",
+                accounts::ADDR1,
+                "--rpc-url",
+                &rpc,
+                "--json",
+            ])
+            .assert_success()
+            .get_output()
+            .stdout_lossy();
+        let parsed: serde_json::Value = parse_json(output.trim()).unwrap();
+        assert_eq!(
+            parsed["data"]["allowed_calls"]["scopes"][0]["target"].as_str().map(str::to_lowercase),
+            Some(accounts::ADDR3.to_lowercase()),
+            "unexpected {hardfork:?} key info: {output}"
+        );
+    }
+}
+
+// Scope presence is preserved by both ordinary and witness-based authorization.
+#[casttest]
+async fn keychain_authorize_preserves_empty_scopes(cmd: _) {
+    for (hardfork, witness) in [(TempoHardfork::T3, false), (TempoHardfork::T5, true)] {
+        for (scope_args, mode) in [(&[][..], "any"), (&["--scopes", "[]"][..], "none")] {
+            let (_, handle) =
+                anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(hardfork.into()))).await;
+            let rpc = handle.http_endpoint();
+            let authorize = cmd.cast_fuse();
+            authorize
+                .args([
+                    "keychain",
+                    "authorize",
+                    accounts::ADDR2,
+                    "--private-key",
+                    accounts::PK1,
+                    "--rpc-url",
+                    &rpc,
+                ])
+                .args(scope_args);
+            if witness {
+                authorize.args([
+                    "--witness",
+                    "0x0000000000000000000000000000000000000000000000000000000000000000",
+                ]);
+            }
+            authorize.assert_success();
+
+            cmd.cast_fuse()
+                .args([
+                    "keychain",
+                    "inspect",
+                    accounts::ADDR2,
+                    "--root-account",
+                    accounts::ADDR1,
+                    "--rpc-url",
+                    &rpc,
+                    "--json",
+                ])
+                .assert_json_stdout(
+                    json!({
+                        "schema_version": 1,
+                        "success": true,
+                        "data": {
+                            "root_account": accounts::ADDR1.to_lowercase(),
+                            "key_id": accounts::ADDR2.to_lowercase(),
+                            "provisioned": true,
+                            "type": "secp256k1",
+                            "role": "limited",
+                            "is_admin": false,
+                            "expiry": u64::MAX,
+                            "expiry_human": "never",
+                            "enforce_limits": false,
+                            "is_revoked": false,
+                            "limits": [],
+                            "allowed_calls": { "mode": mode, "scopes": [] }
+                        },
+                        "errors": [],
+                        "warnings": []
+                    })
+                    .to_string(),
+                );
+        }
+    }
+}
+
+#[casttest]
+async fn keychain_authorize_rejects_scopes_before_t3(cmd: _) {
+    let (_, handle) =
+        anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T2.into()))).await;
+    let rpc = handle.http_endpoint();
+    for scope_args in [["--scopes", "[]"], ["--scope", accounts::ADDR3]] {
+        cmd.cast_fuse()
+            .args(["keychain", "authorize", accounts::ADDR2, "--rpc-url", &rpc])
+            .args(scope_args)
+            .assert_failure()
+            .stderr_eq(str![[r#"
+Error: call scopes (--scope / --scopes) require a Tempo T3-capable chain
+
+"#]])
+            .stdout_eq(str![""]);
+    }
+}
+
+#[casttest]
+async fn send_with_local_sponsor_reports_sponsor_as_fee_payer(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let path_usd = path_usd();
+
+    let output = cmd
+        .cast_fuse()
+        .args([
+            "send",
+            &path_usd,
+            "approve(address,uint256)",
+            accounts::ADDR3,
+            "0",
+            "--private-key",
+            accounts::PK1,
+            "--tempo.fee-token",
+            &path_usd,
+            "--tempo.sponsor",
+            accounts::ADDR2,
+            "--tempo.sponsor-signer",
+            &format!("private-key://{}", accounts::PK2),
+            "--rpc-url",
+            &rpc,
+            "--json",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+
+    let receipt: serde_json::Value =
+        parse_json(output.trim()).expect("cast send emits a JSON receipt");
+    let fee_payer: alloy_primitives::Address =
+        receipt["feePayer"].as_str().expect("feePayer").parse().expect("valid feePayer");
+    assert_eq!(
+        fee_payer,
+        accounts::ADDR2.parse::<alloy_primitives::Address>().unwrap(),
+        "unexpected receipt: {output}"
+    );
+    let fee_token: alloy_primitives::Address =
+        receipt["feeToken"].as_str().expect("feeToken").parse().expect("valid feeToken");
+    assert_eq!(
+        fee_token,
+        path_usd.parse::<alloy_primitives::Address>().unwrap(),
+        "unexpected receipt: {output}"
+    );
+}
+
+#[casttest]
+async fn send_uses_access_key_from_accounts_store(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let path_usd = path_usd();
+
+    cmd.cast_fuse()
+        .args([
+            "keychain",
+            "authorize",
+            accounts::ADDR2,
+            "--private-key",
+            accounts::PK1,
+            "--rpc-url",
+            &rpc,
+        ])
+        .assert_success();
+
+    let tempo_home = tempfile::tempdir().unwrap();
+    write_accounts_store(tempo_home.path(), 31337);
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    let output = cmd
+        .args([
+            "send",
+            &path_usd,
+            "approve(address,uint256)",
+            accounts::ADDR3,
+            "0",
+            "--from",
+            accounts::ADDR1,
+            "--tempo.fee-token",
+            &path_usd,
+            "--rpc-url",
+            &rpc,
+            "--json",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+
+    let receipt: serde_json::Value =
+        parse_json(output.trim()).expect("cast send emits a JSON receipt");
+    assert_eq!(receipt["status"], "0x1", "unexpected receipt: {output}");
+}
+
+#[casttest]
+async fn send_with_accounts_store_and_remote_sponsor_sync_succeeds(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let path_usd = path_usd();
+
+    cmd.cast_fuse()
+        .args([
+            "keychain",
+            "authorize",
+            accounts::ADDR2,
+            "--private-key",
+            accounts::PK1,
+            "--rpc-url",
+            &rpc,
+        ])
+        .assert_success();
+
+    let fee_payer: PrivateKeySigner = accounts::PK3.parse().unwrap();
+    let (sponsor_url, sponsor) = spawn_fee_payer_service(fee_payer.clone(), PATH_USD_ADDRESS);
+    let tempo_home = tempfile::tempdir().unwrap();
+    write_accounts_store(tempo_home.path(), 31337);
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    let output = cmd
+        .args([
+            "send",
+            &path_usd,
+            "approve(address,uint256)",
+            accounts::ADDR3,
+            "0",
+            "--from",
+            accounts::ADDR1,
+            "--rpc-url",
+            &rpc,
+            "--sponsor-url",
+            &sponsor_url,
+            "--sync",
+            "--json",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    sponsor.join().expect("fee payer service completed");
+
+    let receipt: serde_json::Value =
+        parse_json(output.trim()).expect("cast send emits a JSON receipt");
+    assert_eq!(receipt["status"], "0x1", "unexpected receipt: {output}");
+    assert_eq!(
+        receipt["feePayer"].as_str().map(str::to_lowercase),
+        Some(fee_payer.address().to_string().to_lowercase()),
+        "unexpected receipt: {output}"
+    );
+    assert_eq!(
+        receipt["feeToken"].as_str().map(str::to_lowercase),
+        Some(path_usd.to_lowercase()),
+        "unexpected receipt: {output}"
+    );
+}
+
+#[casttest]
+async fn tempo_unlocked_send_does_not_require_accounts_store_entry(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let path_usd = path_usd();
+    let tempo_home = tempfile::tempdir().unwrap();
+    write_accounts_store(tempo_home.path(), 31337);
+
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    let output = cmd
+        .args([
+            "send",
+            &path_usd,
+            "approve(address,uint256)",
+            accounts::ADDR3,
+            "0",
+            "--from",
+            accounts::ADDR2,
+            "--unlocked",
+            "--tempo.fee-token",
+            &path_usd,
+            "--rpc-url",
+            &rpc,
+            "--json",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+
+    let receipt: serde_json::Value =
+        parse_json(output.trim()).expect("cast send emits a JSON receipt");
+    assert_eq!(receipt["status"], "0x1", "unexpected receipt: {output}");
+}
+
+#[casttest]
+async fn tempo_accounts_store_does_not_change_ethereum_send_or_mktx(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    let tempo_home = tempfile::tempdir().unwrap();
+    write_accounts_store(tempo_home.path(), 31337);
+
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    let output = cmd
+        .args([
+            "send",
+            accounts::ADDR3,
+            "--value",
+            "1",
+            "--from",
+            accounts::ADDR1,
+            "--unlocked",
+            "--rpc-url",
+            &rpc,
+            "--json",
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let receipt: serde_json::Value =
+        parse_json(output.trim()).expect("cast send emits a JSON receipt");
+    assert_eq!(receipt["status"], "0x1", "unexpected receipt: {output}");
+
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    let output = cmd
+        .args([
+            "mktx",
+            accounts::ADDR3,
+            "--value",
+            "1",
+            "--from",
+            accounts::ADDR1,
+            "--ethsign",
+            "--rpc-url",
+            &rpc,
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let raw = alloy_primitives::hex::decode(output.trim()).expect("decode raw transaction");
+    TxEnvelope::decode_2718(&mut raw.as_slice()).expect("decode Ethereum transaction");
+}
+
+#[casttest]
+async fn corrupt_tempo_store_does_not_break_ethereum_unlocked_send(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test()).await;
+    let rpc = handle.http_endpoint();
+    let tempo_home = tempfile::tempdir().unwrap();
+    let wallet_dir = tempo_home.path().join("wallet");
+    fs::create_dir_all(&wallet_dir).unwrap();
+    fs::write(wallet_dir.join("store.json"), b"not json").unwrap();
+
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    cmd.args([
+        "send",
+        accounts::ADDR3,
+        "--value",
+        "1",
+        "--from",
+        accounts::ADDR1,
+        "--unlocked",
+        "--rpc-url",
+        &rpc,
+    ])
+    .assert_success();
+
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    cmd.args(["call", accounts::ADDR3, "--from", accounts::ADDR1, "--rpc-url", &rpc])
+        .assert_success()
+        .stdout_eq("0x\n");
+}
 
 // On-chain (T6): a keychain signature from an authorized admin key passes `verify-admin`.
-casttest!(keychain_verify_admin_accepts_admin_signature, async |_prj, cmd| {
+#[casttest]
+async fn keychain_verify_admin_accepts_admin_signature(cmd: _) {
     use alloy_primitives::{Address, B256, hex};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
@@ -476,13 +1144,14 @@ casttest!(keychain_verify_admin_accepts_admin_signature, async |_prj, cmd| {
         .get_output()
         .stdout_lossy();
 
-    let parsed: serde_json::Value = serde_json::from_str(output.trim())
+    let parsed: serde_json::Value = parse_json(output.trim())
         .expect("cast keychain verify-admin --json should emit valid JSON");
     assert_eq!(parsed["valid"], serde_json::Value::Bool(true), "got: {output}");
-});
+}
 
 // On-chain (T6): `keychain authorize --admin` rejects spending limits before submitting.
-casttest!(keychain_authorize_admin_rejects_limits, async |_prj, cmd| {
+#[casttest]
+async fn keychain_authorize_admin_rejects_limits(cmd: _) {
     use tempo_hardfork::TempoHardfork;
     let (_, handle) =
         anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T6.into()))).await;
@@ -505,12 +1174,13 @@ casttest!(keychain_authorize_admin_rejects_limits, async |_prj, cmd| {
         .stderr_lossy();
 
     assert!(stderr.contains("spending limits"), "unexpected stderr:\n{stderr}");
-});
+}
 
 // An access-key signer is rejected for admin-gated keychain mutators even when it is an active
 // admin key, because submitting the mutator as access-key-signed calldata reverts on-chain with
 // `UnauthorizedCaller()` on the pinned Tempo build.
-casttest!(keychain_access_key_cannot_submit_admin_mutator, async |_prj, cmd| {
+#[casttest]
+async fn keychain_access_key_cannot_submit_admin_mutator(cmd: _) {
     use tempo_hardfork::TempoHardfork;
     let (_, handle) =
         anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(TempoHardfork::T6.into()))).await;
@@ -552,12 +1222,13 @@ casttest!(keychain_access_key_cannot_submit_admin_mutator, async |_prj, cmd| {
         stderr.contains("currently reverts on-chain with UnauthorizedCaller()"),
         "unexpected stderr:\n{stderr}"
     );
-});
+}
 
 // Offline (T6): an admin access key signing a child authorization binds the authorization to the
 // root account it manages, not to the signing admin key. This covers the delegated admin-signing
 // path in `run_key_auth_sign`.
-casttest!(key_authorization_sign_admin_access_key_binds_root_account, |_prj, cmd| {
+#[casttest]
+fn key_authorization_sign_admin_access_key_binds_root_account(cmd: _) {
     let output = cmd
         .args([
             "key-authorization",
@@ -576,7 +1247,7 @@ casttest!(key_authorization_sign_admin_access_key_binds_root_account, |_prj, cmd
         .get_output()
         .stdout_lossy();
 
-    let parsed: serde_json::Value = serde_json::from_str(output.trim())
+    let parsed: serde_json::Value = parse_json(output.trim())
         .expect("cast key-authorization sign --json should emit valid JSON");
     assert_eq!(parsed["is_admin"], serde_json::Value::Bool(true), "got: {output}");
     // The signer is the admin key (ADDR2)...
@@ -591,9 +1262,56 @@ casttest!(key_authorization_sign_admin_access_key_binds_root_account, |_prj, cmd
         Some(accounts::ADDR1.to_lowercase()),
         "got: {output}"
     );
-});
+}
 
-casttest!(keychain_doctor_json_keeps_report_schema_version, async |_prj, cmd| {
+#[casttest]
+fn tempo_import_access_key_writes_accounts_store(prj: _, cmd: _) {
+    let tempo_home = prj.root().join("tempo-home");
+    let authorization = cmd
+        .args([
+            "key-authorization",
+            "sign",
+            accounts::ADDR2,
+            "--chain-id",
+            "42431",
+            "--private-key",
+            accounts::PK1,
+            "--bind-account",
+            accounts::ADDR1,
+        ])
+        .assert_success()
+        .get_output()
+        .stdout_lossy()
+        .trim()
+        .to_owned();
+
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", &tempo_home);
+    cmd.args([
+        "tempo",
+        "import-access-key",
+        "--account",
+        accounts::ADDR1,
+        "--access-key",
+        accounts::PK2,
+        "--authorization",
+        &authorization,
+    ])
+    .assert_success();
+
+    let store = TempoAccountsStore::open(tempo_home.join("wallet/store.json"))
+        .expect("open Accounts store");
+    assert_eq!(store.active_account().unwrap().to_string(), accounts::ADDR1);
+    let keys = store.access_keys().expect("read imported access key");
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].address().to_string(), accounts::ADDR2);
+    assert_eq!(keys[0].chain_id(), 42431);
+    assert!(keys[0].key_authorization().is_some());
+    assert!(keys[0].is_locally_signable());
+}
+
+#[casttest]
+async fn keychain_doctor_json_keeps_report_schema_version(cmd: _) {
     let output = cmd
         .args([
             "keychain",
@@ -612,12 +1330,27 @@ casttest!(keychain_doctor_json_keeps_report_schema_version, async |_prj, cmd| {
     let parsed: serde_json::Value = serde_json::from_str(output.trim())
         .expect("cast keychain doctor --json should emit valid JSON");
     assert_eq!(parsed["schema_version"], 1);
-});
+}
 
-casttest!(keychain_show_json_no_match_returns_empty_array, |prj, cmd| {
+#[casttest]
+fn keychain_show_json_no_match_returns_empty_array(prj: _, cmd: _) {
     let tempo_home = prj.root().join("tempo-home");
     fs::create_dir_all(tempo_home.join("wallet")).expect("create Tempo wallet dir");
-    fs::write(tempo_home.join("wallet/keys.toml"), "keys = []\n").expect("write keys.toml");
+    let store = serde_json::json!({
+        "tempo-cli.store": {
+            "state": {
+                "activeAccount": 0,
+                "chainId": 4217,
+                "accounts": [{"address": accounts::ADDR2}],
+                "accessKeys": [],
+            },
+        },
+    });
+    fs::write(
+        tempo_home.join("wallet/store.json"),
+        serde_json::to_vec(&store).expect("serialize store"),
+    )
+    .expect("write store.json");
 
     cmd.env("TEMPO_HOME", &tempo_home);
 
@@ -634,9 +1367,75 @@ casttest!(keychain_show_json_no_match_returns_empty_array, |prj, cmd| {
         parsed["data"].as_array().expect("keychain show --json data should be an array").len(),
         0
     );
-});
+}
 
-casttest!(wallet_session_revoke_revokes_provisioned_key_on_chain, async |_prj, cmd| {
+#[casttest]
+fn keychain_eip7702_auth_disclosure(cmd: _) {
+    let authorization = signed_eip7702_authorization();
+    let args = [
+        "keychain",
+        "revoke",
+        accounts::ADDR2,
+        "--auth",
+        &authorization,
+        "--private-key",
+        accounts::PK1,
+        "--chain",
+        "31337",
+        "--rpc-url",
+        "http://127.0.0.1:1",
+    ];
+
+    cmd.args(args)
+        .stdin("n\n")
+        .assert_success()
+        .stdout_eq(str![""])
+        .stderr_eq(str![[r#"
+Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
+
+Continue anyway? [y/N] Aborted.
+
+"#]]);
+
+    let stderr =
+        cmd.cast_fuse().args(args).arg("--force").assert_failure().get_output().stderr_lossy();
+    assert!(!stderr.contains("Continue anyway?"), "unexpected stderr:\n{stderr}");
+    assert!(stderr.contains("error sending request"), "unexpected stderr:\n{stderr}");
+}
+
+#[casttest]
+async fn keychain_eip7702_address_auth_uses_wallet_signer(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+
+    cmd.cast_fuse()
+        .args([
+            "keychain",
+            "authorize",
+            accounts::ADDR2,
+            "--auth",
+            accounts::ADDR3,
+            "--private-key",
+            accounts::PK1,
+            "--rpc-url",
+            &rpc,
+            "--force",
+        ])
+        .assert_success();
+
+    let output = cmd
+        .cast_fuse()
+        .args(["keychain", "check", accounts::ADDR1, accounts::ADDR2, "--rpc-url", &rpc, "--json"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    let checked: serde_json::Value =
+        serde_json::from_str(output.trim()).expect("keychain check emits JSON");
+    assert_eq!(checked["data"]["provisioned"], true);
+}
+
+#[casttest]
+async fn wallet_session_revoke_revokes_provisioned_key_on_chain(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -653,6 +1452,32 @@ casttest!(wallet_session_revoke_revokes_provisioned_key_on_chain, async |_prj, c
             &rpc,
         ])
         .assert_success();
+
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    let authorization = signed_eip7702_authorization();
+    cmd.args([
+        "wallet",
+        "session",
+        "revoke",
+        &session_id,
+        "--auth",
+        &authorization,
+        "--private-key",
+        accounts::PK1,
+        "--rpc-url",
+        &rpc,
+    ])
+        .stdin("n\n")
+        .assert_success()
+        .stdout_eq(str![""])
+        .stderr_eq(str![[r#"
+Warning: This command will send a signed EIP-7702 authorization to the RPC endpoint. The authorization can be submitted on-chain by anyone once its nonce is valid.
+
+Continue anyway? [y/N] Aborted.
+
+"#]]);
+    assert_accounts_store_key_signable(tempo_home.path(), "aborted revoke");
 
     cmd.cast_fuse();
     cmd.env("TEMPO_HOME", tempo_home.path());
@@ -680,10 +1505,11 @@ casttest!(wallet_session_revoke_revokes_provisioned_key_on_chain, async |_prj, c
     assert_eq!(checked["provisioned"], false);
     assert_eq!(checked["is_revoked"], true);
 
-    assert_session_file_status_without_key(tempo_home.path(), "revoked");
-});
+    assert_accounts_store_key_retired(tempo_home.path(), "revoked");
+}
 
-casttest!(wallet_session_revoke_sponsor_hash_does_not_mark_revoked, async |_prj, cmd| {
+#[casttest]
+async fn wallet_session_revoke_sponsor_hash_does_not_mark_revoked(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -735,10 +1561,11 @@ casttest!(wallet_session_revoke_sponsor_hash_does_not_mark_revoked, async |_prj,
     assert_eq!(checked["provisioned"], true);
     assert_eq!(checked["is_revoked"], false);
 
-    assert_session_file_status_with_key(tempo_home.path(), "active");
-});
+    assert_accounts_store_key_signable(tempo_home.path(), "active");
+}
 
-casttest!(wallet_session_revoke_marks_unprovisioned_key_revoked_locally, async |_prj, cmd| {
+#[casttest]
+async fn wallet_session_revoke_marks_unprovisioned_key_revoked_locally(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -778,10 +1605,11 @@ casttest!(wallet_session_revoke_marks_unprovisioned_key_revoked_locally, async |
     assert_eq!(checked["provisioned"], false);
     assert_eq!(checked["is_revoked"], false);
 
-    assert_session_file_status_without_key(tempo_home.path(), "revoked");
-});
+    assert_accounts_store_key_retired(tempo_home.path(), "revoked");
+}
 
-casttest!(wallet_session_revoke_local_cleans_key_without_rpc, async |_prj, cmd| {
+#[casttest]
+async fn wallet_session_revoke_local_cleans_key_without_rpc(cmd: _) {
     let tempo_home = tempfile::tempdir().unwrap();
     let (session_id, _) = create_session(&mut cmd, tempo_home.path(), "31337");
 
@@ -797,10 +1625,51 @@ casttest!(wallet_session_revoke_local_cleans_key_without_rpc, async |_prj, cmd| 
     assert_eq!(revoked["status"], "revoked");
     assert_eq!(revoked["reason"], "local");
 
-    assert_session_file_status_without_key(tempo_home.path(), "revoked");
-});
+    assert_accounts_store_key_retired(tempo_home.path(), "revoked");
+}
 
-casttest!(wallet_session_revoke_wrong_chain_preserves_local_key, async |_prj, cmd| {
+#[casttest]
+async fn wallet_session_store_preserves_existing_access_keys(prj: _, cmd: _) {
+    let tempo_home = prj.root().join("tempo-home");
+    write_accounts_store(&tempo_home, 31337);
+    let before = fs::read_to_string(tempo_home.join("wallet/store.json")).unwrap();
+    let before: serde_json::Value = serde_json::from_str(&before).unwrap();
+    let existing = before["tempo-cli.store"]["state"]["accessKeys"][0].clone();
+
+    let (session_id, key_address) = create_session(&mut cmd, &tempo_home, "31337");
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", &tempo_home);
+    cmd.args(["--json", "wallet", "session", "revoke", &session_id, "--local"]).assert_success();
+
+    let after = fs::read_to_string(tempo_home.join("wallet/store.json")).unwrap();
+    let after: serde_json::Value = serde_json::from_str(&after).unwrap();
+    let keys = after["tempo-cli.store"]["state"]["accessKeys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(
+        keys.iter()
+            .find(|key| {
+                key["address"]
+                    .as_str()
+                    .is_some_and(|address| address.eq_ignore_ascii_case(accounts::ADDR2))
+            })
+            .unwrap(),
+        &existing
+    );
+    let retired = keys
+        .iter()
+        .find(|key| {
+            key["address"]
+                .as_str()
+                .is_some_and(|address| address.eq_ignore_ascii_case(&key_address))
+        })
+        .unwrap();
+    assert!(retired.get("privateKey").is_none());
+    assert!(retired.get("keyAuthorization").is_some());
+    assert!(!tempo_home.join("wallet/sessions.toml").exists());
+}
+
+#[casttest]
+async fn wallet_session_revoke_wrong_chain_preserves_local_key(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -820,75 +1689,74 @@ casttest!(wallet_session_revoke_wrong_chain_preserves_local_key, async |_prj, cm
     ])
     .assert_failure();
 
-    assert_session_file_status_with_key(tempo_home.path(), "active");
-});
+    assert_accounts_store_key_signable(tempo_home.path(), "active");
+}
 
-casttest!(
-    wallet_session_run_for_without_key_use_fails_closed_and_cleans_key_material,
-    async |_prj, cmd| {
-        let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
-        let rpc = handle.http_endpoint();
-        let tempo_home = tempfile::tempdir().unwrap();
-        let path_usd = path_usd();
-        let child_dir = tempfile::tempdir().unwrap();
-        let child_script = child_dir.path().join("session-child.sh");
-        let child_session_out = child_dir.path().join("child-session-id.txt");
-        fs::write(
-            &child_script,
-            r#"#!/bin/sh
+#[casttest]
+async fn wallet_session_run_for_without_key_use_fails_closed_and_cleans_key_material(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let tempo_home = tempfile::tempdir().unwrap();
+    let path_usd = path_usd();
+    let child_dir = tempfile::tempdir().unwrap();
+    let child_script = child_dir.path().join("session-child.sh");
+    let child_session_out = child_dir.path().join("child-session-id.txt");
+    fs::write(
+        &child_script,
+        r#"#!/bin/sh
 set -eu
 test -n "${TEMPO_SESSION_ID:-}"
-session_file="${TEMPO_HOME}/wallet/sessions.toml"
-grep -q 'status = "active"' "${session_file}"
-grep -q 'key = "0x' "${session_file}"
-grep -q 'key_authorization = "0x' "${session_file}"
+store_file="${TEMPO_HOME}/wallet/store.json"
+test ! -e "${TEMPO_HOME}/wallet/sessions.toml"
+grep -q '"privateKey":' "${store_file}"
+grep -q '"keyAuthorization":' "${store_file}"
 printf '%s\n' "${TEMPO_SESSION_ID}" > "$1"
 "#,
-        )
-        .expect("write child script");
+    )
+    .expect("write child script");
 
-        // Git Bash (the `sh` on Windows) treats backslashes as escapes, so embed the script
-        // paths with forward slashes; `to_slash_lossy` is a no-op on Unix.
-        let for_command =
-            format!("sh {} {}", child_script.to_slash_lossy(), child_session_out.to_slash_lossy());
+    // Git Bash (the `sh` on Windows) treats backslashes as escapes, so embed the script
+    // paths with forward slashes; `to_slash_lossy` is a no-op on Unix.
+    let for_command =
+        format!("sh {} {}", child_script.to_slash_lossy(), child_session_out.to_slash_lossy());
 
-        cmd.cast_fuse();
-        cmd.env("TEMPO_HOME", tempo_home.path());
-        let stderr = cmd
-            .args([
-                "wallet",
-                "session",
-                "--root",
-                accounts::ADDR1,
-                "--expires",
-                "10m",
-                "--scope",
-                &path_usd,
-                "--spend-limit",
-                "PathUSD=0",
-                "--for",
-                &for_command,
-                "--private-key",
-                accounts::PK1,
-                "--rpc-url",
-                &rpc,
-            ])
-            .assert_failure()
-            .get_output()
-            .stderr_lossy();
-        assert_session_cleanup_failure(&stderr);
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    let stderr = cmd
+        .args([
+            "wallet",
+            "session",
+            "--root",
+            accounts::ADDR1,
+            "--expires",
+            "10m",
+            "--scope",
+            &path_usd,
+            "--spend-limit",
+            "PathUSD=0",
+            "--for",
+            &for_command,
+            "--private-key",
+            accounts::PK1,
+            "--rpc-url",
+            &rpc,
+        ])
+        .assert_failure()
+        .get_output()
+        .stderr_lossy();
+    assert_session_cleanup_failure(&stderr);
 
-        let child_session_id =
-            fs::read_to_string(&child_session_out).expect("child wrote TEMPO_SESSION_ID");
-        assert!(
-            child_session_id.trim().starts_with("0x"),
-            "unexpected child session id: {child_session_id}"
-        );
-        assert_session_file_status_without_key(tempo_home.path(), "revoking");
-    }
-);
+    let child_session_id =
+        fs::read_to_string(&child_session_out).expect("child wrote TEMPO_SESSION_ID");
+    assert!(
+        child_session_id.trim().starts_with("0x"),
+        "unexpected child session id: {child_session_id}"
+    );
+    assert_accounts_store_key_retired(tempo_home.path(), "revoking");
+}
 
-casttest!(wallet_session_run_for_cast_send_submits_with_session_key, async |prj, cmd| {
+#[casttest]
+async fn wallet_session_run_for_cast_send_submits_with_session_key(prj: _, cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -922,16 +1790,15 @@ casttest!(wallet_session_run_for_cast_send_submits_with_session_key, async |prj,
             "--rpc-url",
             &rpc,
         ])
-        .assert_failure();
+        .assert_success();
     let stdout = assertion.get_output().stdout_lossy();
-    let stderr = assertion.get_output().stderr_lossy();
 
-    assert_async_tx_hash(&stdout, "child cast send");
-    assert_session_cleanup_failure(&stderr);
-    assert_session_file_status_without_key(tempo_home.path(), "revoking");
-});
+    assert_contains_tx_hash(&stdout, "child cast send");
+    assert_accounts_store_key_retired(tempo_home.path(), "revoked");
+}
 
-casttest!(wallet_session_run_for_batch_send_submits_with_session_key, async |prj, cmd| {
+#[casttest]
+async fn wallet_session_run_for_batch_send_submits_with_session_key(prj: _, cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -945,7 +1812,9 @@ casttest!(wallet_session_run_for_batch_send_submits_with_session_key, async |prj
             r#"#!/bin/sh
 set -eu
 test -n "${{TEMPO_SESSION_ID:-}}"
-"${{CAST_BIN}}" batch-send --call "{call}" --rpc-url "${{RPC_URL}}" --tempo.fee-token "{path_usd}" --async
+tx_hash=$("${{CAST_BIN}}" batch-send --call "{call}" --rpc-url "${{RPC_URL}}" --tempo.fee-token "{path_usd}" --async)
+"${{CAST_BIN}}" receipt "$tx_hash" --rpc-url "${{RPC_URL}}" >/dev/null
+printf '%s\n' "$tx_hash"
 "#,
         ),
     )
@@ -976,16 +1845,15 @@ test -n "${{TEMPO_SESSION_ID:-}}"
             "--rpc-url",
             &rpc,
         ])
-        .assert_failure();
+        .assert_success();
     let stdout = assertion.get_output().stdout_lossy();
-    let stderr = assertion.get_output().stderr_lossy();
 
-    assert_async_tx_hash(&stdout, "child cast batch-send");
-    assert_session_cleanup_failure(&stderr);
-    assert_session_file_status_without_key(tempo_home.path(), "revoking");
-});
+    assert_contains_tx_hash(&stdout, "child cast batch-send");
+    assert_accounts_store_key_retired(tempo_home.path(), "revoked");
+}
 
-casttest!(wallet_session_run_for_forge_script_submits_with_session_key, async |prj, cmd| {
+#[casttest]
+async fn wallet_session_run_for_forge_script_submits_with_session_key(prj: _, cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -1037,7 +1905,9 @@ contract SessionForgeScript is Script {{
             "--selector",
             "transfer(address,uint256)",
             "--spend-limit",
-            "PathUSD=0",
+            "PathUSD=1000000",
+            "--spend-limit",
+            "AlphaUSD=1000000",
             "--for",
             &for_command,
             "--private-key",
@@ -1045,7 +1915,7 @@ contract SessionForgeScript is Script {{
             "--rpc-url",
             &rpc,
         ])
-        .assert_failure();
+        .assert_success();
     let stdout = assertion.get_output().stdout_lossy();
     let stderr = assertion.get_output().stderr_lossy();
 
@@ -1067,6 +1937,10 @@ contract SessionForgeScript is Script {{
     assert_eq!(tx["transactionType"], "CALL", "unexpected forge broadcast tx: {tx}");
     assert_eq!(tx["function"], "transfer(address,uint256)", "unexpected forge broadcast tx: {tx}");
     assert_eq!(
+        tx["functionAbi"], "function transfer(address to, uint256 amount) returns (bool)",
+        "unexpected forge broadcast tx: {tx}"
+    );
+    assert_eq!(
         tx["contractAddress"].as_str().map(str::to_ascii_lowercase),
         Some(path_usd.to_ascii_lowercase()),
         "unexpected forge broadcast tx: {tx}"
@@ -1075,11 +1949,62 @@ contract SessionForgeScript is Script {{
         tx["hash"].as_str().is_some_and(|hash| hash.starts_with("0x")),
         "forge broadcast tx should have a submitted hash: {tx}"
     );
-    assert_session_cleanup_failure(&stderr);
-    assert_session_file_status_without_key(tempo_home.path(), "revoking");
-});
+    assert_accounts_store_key_retired(tempo_home.path(), "revoked");
+}
 
-casttest!(batch_send_uses_tempo_session_id_env, async |_prj, cmd| {
+#[casttest]
+async fn batch_commands_validate_tempo_sender(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let call = batch_send_transfer_call(&path_usd());
+    cmd.args([
+        "keychain",
+        "authorize",
+        accounts::ADDR2,
+        "--private-key",
+        accounts::PK1,
+        "--rpc-url",
+        &rpc,
+    ])
+    .assert_success();
+
+    let tempo_home = tempfile::tempdir().unwrap();
+    write_accounts_store(tempo_home.path(), 31337);
+    let store_path = tempo_home.path().join("wallet/store.json");
+    let mut store =
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&store_path).unwrap()).unwrap();
+    store["tempo-cli.store"]["state"]["accounts"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({ "address": accounts::ADDR3 }));
+    fs::write(&store_path, serde_json::to_vec(&store).unwrap()).unwrap();
+
+    for wallet_args in [
+        &[][..],
+        &["--tempo.access-key", accounts::PK2, "--tempo.root-account", accounts::ADDR1][..],
+    ] {
+        for command in ["batch-send", "batch-mktx"] {
+            for from in [accounts::ADDR3, accounts::ADDR1] {
+                let batch = cmd.cast_fuse();
+                batch.env("TEMPO_HOME", tempo_home.path());
+                batch
+                    .args([command, "--call", &call, "--from", from, "--rpc-url", &rpc])
+                    .args(wallet_args);
+                if from == accounts::ADDR3 {
+                    batch.assert_failure().stdout_eq(str![""]).stderr_eq(str![[r#"
+Error: sender 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC does not match Tempo account 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+
+"#]]);
+                } else {
+                    batch.assert_success();
+                }
+            }
+        }
+    }
+}
+
+#[casttest]
+async fn batch_send_uses_tempo_session_id_env(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -1106,9 +2031,10 @@ casttest!(batch_send_uses_tempo_session_id_env, async |_prj, cmd| {
         .stdout_lossy();
 
     assert_async_tx_hash(&stdout, "cast batch-send");
-});
+}
 
-casttest!(batch_mktx_uses_tempo_session_id_env, async |_prj, cmd| {
+#[casttest]
+async fn batch_mktx_uses_tempo_session_id_env(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -1129,9 +2055,10 @@ casttest!(batch_mktx_uses_tempo_session_id_env, async |_prj, cmd| {
         stdout.trim().starts_with("0x"),
         "expected cast batch-mktx to print raw tx hex, got:\n{stdout}"
     );
-});
+}
 
-casttest!(batch_mktx_raw_unsigned_resolves_tempo_access_key_metadata, async |_prj, cmd| {
+#[casttest]
+async fn batch_mktx_raw_unsigned_resolves_tempo_access_key_metadata(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let path_usd = path_usd();
@@ -1165,9 +2092,45 @@ casttest!(batch_mktx_raw_unsigned_resolves_tempo_access_key_metadata, async |_pr
         stderr.contains("--tempo.root-account is required when --tempo.access-key is set"),
         "raw unsigned must still resolve Tempo access-key metadata, got:\n{stderr}"
     );
-});
+}
 
-casttest!(vaddr_create_uses_tempo_session_id_env, async |_prj, cmd| {
+#[casttest]
+async fn virtual_master_registration_requires_t3(cmd: _) {
+    for hardfork in [TempoHardfork::T2, TempoHardfork::T3] {
+        for command in [
+            ["vaddr", "create", "--owner", accounts::ADDR1],
+            ["tip20", "mine", accounts::ADDR1, "--register"],
+        ] {
+            let (_, handle) =
+                anvil::spawn(NodeConfig::test_tempo().with_hardfork(Some(hardfork.into()))).await;
+            let rpc = handle.http_endpoint();
+            let register = cmd.cast_fuse();
+            register.args(command).args([
+                "--salt",
+                PRECOMPUTED_VADDR_SALT_FOR_ADDR1,
+                "--private-key",
+                accounts::PK1,
+                "--rpc-url",
+                &rpc,
+            ]);
+            if hardfork == TempoHardfork::T2 {
+                register.assert_failure().stderr_eq(str![[r#"
+Error: virtual master registration requires a Tempo T3-capable AddressRegistry RPC
+
+"#]]);
+            } else {
+                register.assert_success();
+            }
+            cmd.cast_fuse()
+                .args(["nonce", accounts::ADDR1, "--rpc-url", &rpc])
+                .assert_success()
+                .stdout_eq(if hardfork == TempoHardfork::T2 { "0\n" } else { "1\n" });
+        }
+    }
+}
+
+#[casttest]
+async fn vaddr_create_sync_json_uses_tempo_session_id_env(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -1188,23 +2151,23 @@ casttest!(vaddr_create_uses_tempo_session_id_env, async |_prj, cmd| {
             PRECOMPUTED_VADDR_SALT_FOR_ADDR1,
             "--rpc-url",
             &rpc,
-            "--async",
+            "--sync",
         ])
         .assert_success()
         .get_output()
         .stdout_lossy();
 
-    let envelope: serde_json::Value =
-        serde_json::from_str(stdout.trim()).expect("vaddr create emits JSON");
+    let envelope: serde_json::Value = parse_json(stdout.trim()).expect("vaddr create emits JSON");
     assert!(
         envelope["data"]["registration_tx_hash"]
             .as_str()
             .is_some_and(|hash| hash.starts_with("0x")),
         "expected vaddr create --json to include registration tx hash, got:\n{stdout}"
     );
-});
+}
 
-casttest!(tip20_create_uses_tempo_session_id_env, async |_prj, cmd| {
+#[casttest]
+async fn tip20_create_uses_tempo_session_id_env(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -1236,9 +2199,10 @@ casttest!(tip20_create_uses_tempo_session_id_env, async |_prj, cmd| {
         .stdout_lossy();
 
     assert_async_tx_hash(&stdout, "cast tip20 create");
-});
+}
 
-casttest!(tip20_mine_register_uses_tempo_session_id_env, async |_prj, cmd| {
+#[casttest]
+async fn tip20_mine_register_uses_tempo_session_id_env(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -1265,9 +2229,10 @@ casttest!(tip20_mine_register_uses_tempo_session_id_env, async |_prj, cmd| {
         .stdout_lossy();
 
     assert_contains_tx_hash(&stdout, "cast tip20 mine --register");
-});
+}
 
-casttest!(erc20_transfer_uses_tempo_session_id_env, async |_prj, cmd| {
+#[casttest]
+async fn erc20_transfer_uses_tempo_session_id_env(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -1295,9 +2260,10 @@ casttest!(erc20_transfer_uses_tempo_session_id_env, async |_prj, cmd| {
         .stdout_lossy();
 
     assert_async_tx_hash(&stdout, "cast erc20 transfer");
-});
+}
 
-casttest!(batch_mktx_rejects_session_with_explicit_signer, async |_prj, cmd| {
+#[casttest]
+async fn batch_mktx_rejects_session_with_explicit_signer(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let path_usd = path_usd();
@@ -1323,9 +2289,10 @@ casttest!(batch_mktx_rejects_session_with_explicit_signer, async |_prj, cmd| {
         .stderr_lossy();
 
     assert!(stderr.contains("explicit wallet signer"), "unexpected stderr:\n{stderr}");
-});
+}
 
-casttest!(erc20_rejects_session_with_explicit_signer, async |_prj, cmd| {
+#[casttest]
+async fn erc20_rejects_session_with_explicit_signer(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let path_usd = path_usd();
@@ -1352,9 +2319,10 @@ casttest!(erc20_rejects_session_with_explicit_signer, async |_prj, cmd| {
         .stderr_lossy();
 
     assert!(stderr.contains("explicit wallet signer"), "unexpected stderr:\n{stderr}");
-});
+}
 
-casttest!(batch_mktx_rejects_session_with_ethsign, |_prj, cmd| {
+#[casttest]
+fn batch_mktx_rejects_session_with_ethsign(cmd: _) {
     let path_usd = path_usd();
     let call = batch_send_transfer_call(&path_usd);
 
@@ -1375,9 +2343,10 @@ casttest!(batch_mktx_rejects_session_with_ethsign, |_prj, cmd| {
         .stderr_lossy();
 
     assert!(stderr.contains("cannot be combined with --ethsign"), "unexpected stderr:\n{stderr}");
-});
+}
 
-casttest!(batch_mktx_rejects_session_with_raw_unsigned, |_prj, cmd| {
+#[casttest]
+fn batch_mktx_rejects_session_with_raw_unsigned(cmd: _) {
     let path_usd = path_usd();
     let call = batch_send_transfer_call(&path_usd);
 
@@ -1399,9 +2368,10 @@ casttest!(batch_mktx_rejects_session_with_raw_unsigned, |_prj, cmd| {
         stderr.contains("cannot be combined with --raw-unsigned"),
         "unexpected stderr:\n{stderr}"
     );
-});
+}
 
-casttest!(batch_mktx_rejects_session_on_wrong_chain, async |_prj, cmd| {
+#[casttest]
+async fn batch_mktx_rejects_session_on_wrong_chain(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -1428,9 +2398,10 @@ casttest!(batch_mktx_rejects_session_on_wrong_chain, async |_prj, cmd| {
         .stderr_lossy();
 
     assert_wrong_chain_error(&stderr);
-});
+}
 
-casttest!(vaddr_create_rejects_session_with_explicit_signer, async |_prj, cmd| {
+#[casttest]
+async fn vaddr_create_rejects_session_with_explicit_signer(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
 
@@ -1455,9 +2426,10 @@ casttest!(vaddr_create_rejects_session_with_explicit_signer, async |_prj, cmd| {
         .stderr_lossy();
 
     assert!(stderr.contains("explicit wallet signer"), "unexpected stderr:\n{stderr}");
-});
+}
 
-casttest!(vaddr_create_rejects_session_with_browser, async |_prj, cmd| {
+#[casttest]
+async fn vaddr_create_rejects_session_with_browser(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
 
@@ -1481,9 +2453,10 @@ casttest!(vaddr_create_rejects_session_with_browser, async |_prj, cmd| {
         .stderr_lossy();
 
     assert!(stderr.contains("cannot be combined with --browser"), "unexpected stderr:\n{stderr}");
-});
+}
 
-casttest!(vaddr_create_rejects_session_on_wrong_chain, async |_prj, cmd| {
+#[casttest]
+async fn vaddr_create_rejects_session_on_wrong_chain(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -1510,9 +2483,10 @@ casttest!(vaddr_create_rejects_session_on_wrong_chain, async |_prj, cmd| {
         .stderr_lossy();
 
     assert_wrong_chain_error(&stderr);
-});
+}
 
-casttest!(tip20_create_rejects_session_with_explicit_signer, async |_prj, cmd| {
+#[casttest]
+async fn tip20_create_rejects_session_with_explicit_signer(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let path_usd = path_usd();
@@ -1542,9 +2516,10 @@ casttest!(tip20_create_rejects_session_with_explicit_signer, async |_prj, cmd| {
         .stderr_lossy();
 
     assert!(stderr.contains("explicit wallet signer"), "unexpected stderr:\n{stderr}");
-});
+}
 
-casttest!(tip20_create_rejects_session_with_browser, async |_prj, cmd| {
+#[casttest]
+async fn tip20_create_rejects_session_with_browser(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let path_usd = path_usd();
@@ -1573,9 +2548,10 @@ casttest!(tip20_create_rejects_session_with_browser, async |_prj, cmd| {
         .stderr_lossy();
 
     assert!(stderr.contains("cannot be combined with --browser"), "unexpected stderr:\n{stderr}");
-});
+}
 
-casttest!(tip20_create_rejects_session_on_wrong_chain, async |_prj, cmd| {
+#[casttest]
+async fn tip20_create_rejects_session_on_wrong_chain(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -1607,9 +2583,10 @@ casttest!(tip20_create_rejects_session_on_wrong_chain, async |_prj, cmd| {
         .stderr_lossy();
 
     assert_wrong_chain_error(&stderr);
-});
+}
 
-casttest!(tip20_mine_register_rejects_session_with_explicit_signer, async |_prj, cmd| {
+#[casttest]
+async fn tip20_mine_register_rejects_session_with_explicit_signer(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
 
@@ -1634,9 +2611,10 @@ casttest!(tip20_mine_register_rejects_session_with_explicit_signer, async |_prj,
         .stderr_lossy();
 
     assert!(stderr.contains("explicit wallet signer"), "unexpected stderr:\n{stderr}");
-});
+}
 
-casttest!(tip20_mine_register_rejects_session_with_browser, async |_prj, cmd| {
+#[casttest]
+async fn tip20_mine_register_rejects_session_with_browser(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
 
@@ -1660,9 +2638,10 @@ casttest!(tip20_mine_register_rejects_session_with_browser, async |_prj, cmd| {
         .stderr_lossy();
 
     assert!(stderr.contains("cannot be combined with --browser"), "unexpected stderr:\n{stderr}");
-});
+}
 
-casttest!(tip20_mine_register_rejects_session_on_wrong_chain, async |_prj, cmd| {
+#[casttest]
+async fn tip20_mine_register_rejects_session_on_wrong_chain(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -1689,9 +2668,10 @@ casttest!(tip20_mine_register_rejects_session_on_wrong_chain, async |_prj, cmd| 
         .stderr_lossy();
 
     assert_wrong_chain_error(&stderr);
-});
+}
 
-casttest!(erc20_rejects_session_with_browser, async |_prj, cmd| {
+#[casttest]
+async fn erc20_rejects_session_with_browser(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let path_usd = path_usd();
@@ -1717,9 +2697,10 @@ casttest!(erc20_rejects_session_with_browser, async |_prj, cmd| {
         .stderr_lossy();
 
     assert!(stderr.contains("cannot be combined with --browser"), "unexpected stderr:\n{stderr}");
-});
+}
 
-casttest!(erc20_rejects_session_on_wrong_chain, async |_prj, cmd| {
+#[casttest]
+async fn erc20_rejects_session_on_wrong_chain(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -1747,9 +2728,10 @@ casttest!(erc20_rejects_session_on_wrong_chain, async |_prj, cmd| {
         .stderr_lossy();
 
     assert_wrong_chain_error(&stderr);
-});
+}
 
-casttest!(wallet_session_run_for_grandchild_cast_send_inherits_session_key, async |prj, cmd| {
+#[casttest]
+async fn wallet_session_run_for_grandchild_cast_send_inherits_session_key(prj: _, cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -1797,16 +2779,15 @@ sh "$1"
             "--rpc-url",
             &rpc,
         ])
-        .assert_failure();
+        .assert_success();
     let stdout = assertion.get_output().stdout_lossy();
-    let stderr = assertion.get_output().stderr_lossy();
 
-    assert_async_tx_hash(&stdout, "grandchild cast send");
-    assert_session_cleanup_failure(&stderr);
-    assert_session_file_status_without_key(tempo_home.path(), "revoking");
-});
+    assert_contains_tx_hash(&stdout, "grandchild cast send");
+    assert_accounts_store_key_retired(tempo_home.path(), "revoked");
+}
 
-casttest!(cast_send_rejects_session_with_explicit_signer, async |_prj, cmd| {
+#[casttest]
+async fn cast_send_rejects_session_with_explicit_signer(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
 
@@ -1829,9 +2810,10 @@ casttest!(cast_send_rejects_session_with_explicit_signer, async |_prj, cmd| {
         .stderr_lossy();
 
     assert!(stderr.contains("explicit wallet signer"), "unexpected stderr:\n{stderr}");
-});
+}
 
-casttest!(batch_send_rejects_session_with_explicit_signer, async |_prj, cmd| {
+#[casttest]
+async fn batch_send_rejects_session_with_explicit_signer(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let path_usd = path_usd();
@@ -1857,9 +2839,10 @@ casttest!(batch_send_rejects_session_with_explicit_signer, async |_prj, cmd| {
         .stderr_lossy();
 
     assert!(stderr.contains("explicit wallet signer"), "unexpected stderr:\n{stderr}");
-});
+}
 
-casttest!(batch_send_rejects_session_with_unlocked, async |_prj, cmd| {
+#[casttest]
+async fn batch_send_rejects_session_with_unlocked(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let path_usd = path_usd();
@@ -1886,9 +2869,10 @@ casttest!(batch_send_rejects_session_with_unlocked, async |_prj, cmd| {
         .stderr_lossy();
 
     assert!(stderr.contains("cannot be combined with --unlocked"), "unexpected stderr:\n{stderr}");
-});
+}
 
-casttest!(batch_send_rejects_session_on_wrong_chain, async |_prj, cmd| {
+#[casttest]
+async fn batch_send_rejects_session_on_wrong_chain(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -1916,9 +2900,10 @@ casttest!(batch_send_rejects_session_on_wrong_chain, async |_prj, cmd| {
 
     assert!(stderr.contains("is for chain 31338"), "unexpected stderr:\n{stderr}");
     assert!(stderr.contains("command is using chain 31337"), "unexpected stderr:\n{stderr}");
-});
+}
 
-casttest!(wallet_session_run_for_cleans_key_material_when_child_fails, async |_prj, cmd| {
+#[casttest]
+async fn wallet_session_run_for_cleans_key_material_when_child_fails(cmd: _) {
     let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
     let rpc = handle.http_endpoint();
     let tempo_home = tempfile::tempdir().unwrap();
@@ -1930,9 +2915,9 @@ casttest!(wallet_session_run_for_cleans_key_material_when_child_fails, async |_p
         r#"#!/bin/sh
 set -eu
 test -n "${TEMPO_SESSION_ID:-}"
-session_file="${TEMPO_HOME}/wallet/sessions.toml"
-grep -q 'status = "active"' "${session_file}"
-grep -q 'key = "0x' "${session_file}"
+store_file="${TEMPO_HOME}/wallet/store.json"
+test ! -e "${TEMPO_HOME}/wallet/sessions.toml"
+grep -q '"privateKey":' "${store_file}"
 exit 7
 "#,
     )
@@ -1963,55 +2948,53 @@ exit 7
         .get_output()
         .stderr_lossy();
     assert!(stderr.contains("exited with code 7"), "unexpected stderr:\n{stderr}");
-    assert_session_file_status_without_key(tempo_home.path(), "failed");
-});
+    assert_accounts_store_key_retired(tempo_home.path(), "failed");
+}
 
-casttest!(
-    wallet_session_run_for_retires_local_key_when_revoke_preflight_fails,
-    async |_prj, cmd| {
-        let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
-        let rpc = handle.http_endpoint();
-        let tempo_home = tempfile::tempdir().unwrap();
-        let path_usd = path_usd();
-        let child_dir = tempfile::tempdir().unwrap();
-        let child_script = child_dir.path().join("session-child.sh");
-        fs::write(
-            &child_script,
-            r#"#!/bin/sh
+#[casttest]
+async fn wallet_session_run_for_retires_local_key_when_revoke_preflight_fails(cmd: _) {
+    let (_, handle) = anvil::spawn(NodeConfig::test_tempo()).await;
+    let rpc = handle.http_endpoint();
+    let tempo_home = tempfile::tempdir().unwrap();
+    let path_usd = path_usd();
+    let child_dir = tempfile::tempdir().unwrap();
+    let child_script = child_dir.path().join("session-child.sh");
+    fs::write(
+        &child_script,
+        r#"#!/bin/sh
 set -eu
 test -n "${TEMPO_SESSION_ID:-}"
 "#,
-        )
-        .expect("write child script");
+    )
+    .expect("write child script");
 
-        let for_command = format!("sh {}", child_script.to_slash_lossy());
+    let for_command = format!("sh {}", child_script.to_slash_lossy());
 
-        cmd.cast_fuse();
-        cmd.env("TEMPO_HOME", tempo_home.path());
-        let stderr = cmd
-            .args([
-                "wallet",
-                "session",
-                "--root",
-                accounts::ADDR1,
-                "--chain-id",
-                "31338",
-                "--expires",
-                "10m",
-                "--scope",
-                &path_usd,
-                "--for",
-                &for_command,
-                "--private-key",
-                accounts::PK1,
-                "--rpc-url",
-                &rpc,
-            ])
-            .assert_failure()
-            .get_output()
-            .stderr_lossy();
+    cmd.cast_fuse();
+    cmd.env("TEMPO_HOME", tempo_home.path());
+    let stderr = cmd
+        .args([
+            "wallet",
+            "session",
+            "--root",
+            accounts::ADDR1,
+            "--chain-id",
+            "31338",
+            "--expires",
+            "10m",
+            "--scope",
+            &path_usd,
+            "--for",
+            &for_command,
+            "--private-key",
+            accounts::PK1,
+            "--rpc-url",
+            &rpc,
+        ])
+        .assert_failure()
+        .get_output()
+        .stderr_lossy();
 
-        assert!(stderr.contains("created for chain 31338"), "unexpected stderr:\n{stderr}");
-        assert_session_file_status_without_key(tempo_home.path(), "revoking");
-    }
-);
+    assert!(stderr.contains("created for chain 31338"), "unexpected stderr:\n{stderr}");
+    assert_accounts_store_key_retired(tempo_home.path(), "revoking");
+}

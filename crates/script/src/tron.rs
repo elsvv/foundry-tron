@@ -94,6 +94,7 @@ impl BundledState<TronEvmNetwork> {
             browser_wallet: _,
             build_data,
             mut sequence,
+            resume_script_error: _,
         } = self;
 
         // Library predeploys become their own `Create` transactions with an EVM-scheme address the

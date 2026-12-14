@@ -15,24 +15,83 @@ use foundry_common::{
     contracts::{ContractsByAddress, ContractsByArtifact},
     shell,
 };
+use foundry_config::{Chain, Config};
+use foundry_evm_hardforks::{FoundryHardfork, TempoHardfork};
+use foundry_evm_networks::NetworkConfigs;
 use revm::bytecode::opcode::OpCode;
-use revm_inspectors::tracing::{OpcodeFilter, types::DecodedTraceStep};
+use revm_inspectors::tracing::OpcodeFilter;
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    fmt,
     ops::{Deref, DerefMut},
 };
 
-use alloy_primitives::{U256, map::HashMap};
+use alloy_primitives::{Address, U256, map::HashMap};
 use tempo_contracts::precompiles::TIP20_CHANNEL_RESERVE_ADDRESS;
+
+/// Network context used to identify and decode execution traces.
+#[derive(Clone, Copy, Debug)]
+pub struct TraceContext {
+    chain: Chain,
+    networks: NetworkConfigs,
+    hardfork: Option<FoundryHardfork>,
+}
+
+impl TraceContext {
+    pub const fn new(
+        chain: Chain,
+        networks: NetworkConfigs,
+        hardfork: Option<FoundryHardfork>,
+    ) -> Self {
+        Self { chain, networks, hardfork }
+    }
+
+    pub const fn chain(self) -> Chain {
+        self.chain
+    }
+
+    pub const fn networks(self) -> NetworkConfigs {
+        self.networks
+    }
+
+    pub const fn hardfork(self) -> Option<FoundryHardfork> {
+        self.hardfork
+    }
+
+    pub const fn with_hardfork(mut self, hardfork: Option<FoundryHardfork>) -> Self {
+        self.hardfork = hardfork;
+        self
+    }
+
+    /// Completes metadata for a remotely executed trace before decoding.
+    /// Locally executed traces must use [`Self::hardfork`] directly, including `None`, so a
+    /// configured hardfork cannot replace an explicit execution-spec override.
+    pub fn decoding_hardfork(self, config: &Config) -> Option<FoundryHardfork> {
+        let execution_network = self.networks.execution_network();
+        let mut hardfork = self
+            .hardfork
+            .or(config.hardfork)
+            .filter(|hardfork| hardfork.namespace() == execution_network.hardfork_namespace());
+        if hardfork.is_none() && execution_network.is_tempo() {
+            hardfork = Some(config.evm_spec_id::<TempoHardfork>().into());
+        }
+        #[cfg(feature = "monad")]
+        if hardfork.is_none() && execution_network.is_monad() {
+            hardfork = Some(config.evm_spec_id::<foundry_evm_hardforks::MonadHardfork>().into());
+        }
+        hardfork
+    }
+}
 
 pub use revm_inspectors::tracing::{
     CallTraceArena, FourByteInspector, GethTraceBuilder, ParityTraceBuilder, StackSnapshotType,
     TraceWriter, TracingInspector, TracingInspectorConfig,
     types::{
-        CallKind, CallLog, CallTrace, CallTraceNode, DecodedCallData, DecodedCallLog,
-        DecodedCallTrace, TraceMemberOrder,
+        CallKind, CallLog, CallTrace, CallTraceNode, CallTraceStep, DecodedCallData,
+        DecodedCallLog, DecodedCallTrace, DecodedInternalCall, DecodedTraceStep, RecordedMemory,
+        StorageChange, StorageChangeReason, TraceMemberOrder,
     },
 };
 
@@ -43,7 +102,7 @@ pub mod identifier;
 use identifier::LocalTraceIdentifier;
 
 mod decoder;
-pub use decoder::{CallTraceDecoder, CallTraceDecoderBuilder};
+pub use decoder::{CallTraceDecoder, CallTraceDecoderBuilder, DecodedEvent};
 
 pub mod debug;
 pub use debug::DebugTraceIdentifier;
@@ -53,10 +112,33 @@ pub mod folded_stack_trace;
 pub mod backtrace;
 pub mod speedscope;
 
+pub mod erc8021;
+
 pub type Traces = Vec<(TraceKind, SparsedTraceArena)>;
 
+/// Presentation-only detail for an otherwise empty EVM revert.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum RevertDiagnostic {
+    /// A call targeted an address without code.
+    CallToNonContract(Address),
+    /// A delegate call targeted an address without code.
+    DelegateCallToNonContract(Address),
+}
+
+impl fmt::Display for RevertDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CallToNonContract(addr) => write!(f, "call to non-contract address {addr}"),
+            Self::DelegateCallToNonContract(addr) => write!(
+                f,
+                "delegatecall to non-contract address {addr} (usually an unliked library)"
+            ),
+        }
+    }
+}
+
 /// Trace arena keeping track of ignored trace items.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SparsedTraceArena {
     /// Full trace arena.
     #[serde(flatten)]
@@ -65,13 +147,58 @@ pub struct SparsedTraceArena {
     /// See `foundry_cheatcodes::utils::IgnoredTraces` for more information.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub ignored: HashMap<(usize, usize), (usize, usize)>,
+    /// Presentation-only revert diagnostics, keyed by trace node index.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub diagnostics: HashMap<usize, RevertDiagnostic>,
+    /// The opcode steps recorded for the debugger, if a debug recorder ran.
+    #[serde(skip)]
+    pub debug_steps: Option<debug::DebugRecording>,
+}
+
+impl Serialize for SparsedTraceArena {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        struct ResolvedArena<'a> {
+            #[serde(flatten)]
+            arena: &'a CallTraceArena,
+            #[serde(skip_serializing_if = "HashMap::is_empty")]
+            ignored: &'a HashMap<(usize, usize), (usize, usize)>,
+        }
+
+        ResolvedArena { arena: &self.resolve_diagnostics(), ignored: &self.ignored }
+            .serialize(serializer)
+    }
 }
 
 impl SparsedTraceArena {
+    /// Applies presentation-only diagnostics to the provided arena.
+    fn apply_diagnostics(&self, arena: &mut CallTraceArena) {
+        for (&node_idx, diagnostic) in &self.diagnostics {
+            if let Some(node) = arena.nodes_mut().get_mut(node_idx) {
+                node.trace.decoded.get_or_insert_default().return_data =
+                    Some(diagnostic.to_string());
+            }
+        }
+    }
+
+    /// Applies presentation-only diagnostics without consuming ignored trace ranges.
+    fn resolve_diagnostics(&self) -> Cow<'_, CallTraceArena> {
+        if self.diagnostics.is_empty() {
+            Cow::Borrowed(&self.arena)
+        } else {
+            let mut arena = self.arena.clone();
+            self.apply_diagnostics(&mut arena);
+            Cow::Owned(arena)
+        }
+    }
+
     /// Goes over entire trace arena and removes ignored trace items.
     fn resolve_arena(&self) -> Cow<'_, CallTraceArena> {
         if self.ignored.is_empty() {
-            Cow::Borrowed(&self.arena)
+            self.resolve_diagnostics()
         } else {
             let mut arena = self.arena.clone();
 
@@ -154,6 +281,8 @@ impl SparsedTraceArena {
 
             clear_node(arena.nodes_mut(), 0, &self.ignored, &mut None);
 
+            self.apply_diagnostics(&mut arena);
+
             Cow::Owned(arena)
         }
     }
@@ -186,12 +315,77 @@ pub fn render_trace_arena(arena: &SparsedTraceArena) -> String {
     render_trace_arena_inner(arena, false, false)
 }
 
-/// Prunes trace depth if depth is provided as an argument
+/// Prunes trace depth if depth is provided as an argument.
 pub fn prune_trace_depth(arena: &mut CallTraceArena, depth: usize) {
     for node in arena.nodes_mut() {
         if node.trace.depth >= depth {
             node.ordering.clear();
         }
+    }
+}
+
+/// Returns a serializable trace arena containing only nodes visible at `depth`.
+pub fn trace_arena_at_depth(arena: &SparsedTraceArena, depth: usize) -> SparsedTraceArena {
+    let mut arena = arena.resolve_arena().into_owned();
+    let nodes = arena.nodes_mut();
+    let mut reachable = vec![false; nodes.len()];
+    let mut pending = vec![0];
+    while let Some(node_idx) = pending.pop() {
+        if reachable[node_idx] {
+            continue;
+        }
+        reachable[node_idx] = true;
+        let node = &nodes[node_idx];
+        if node.trace.depth < depth {
+            pending.extend(node.ordering.iter().filter_map(|item| match item {
+                TraceMemberOrder::Call(child_idx) => Some(node.children[*child_idx]),
+                _ => None,
+            }));
+        }
+    }
+
+    let mut remapped = vec![None; nodes.len()];
+    for (next_idx, node) in nodes.iter_mut().filter(|node| reachable[node.idx]).enumerate() {
+        remapped[node.idx] = Some(next_idx);
+        if node.trace.depth >= depth {
+            node.ordering.clear();
+            node.children.clear();
+        } else {
+            let mut child_positions = vec![None; node.children.len()];
+            let mut children = Vec::with_capacity(node.children.len());
+            for (old_position, child) in node.children.iter().copied().enumerate() {
+                if reachable[child] {
+                    child_positions[old_position] = Some(children.len());
+                    children.push(child);
+                }
+            }
+            node.children = children;
+            node.ordering = std::mem::take(&mut node.ordering)
+                .into_iter()
+                .filter_map(|item| match item {
+                    TraceMemberOrder::Call(child_idx) => {
+                        Some(TraceMemberOrder::Call(child_positions[child_idx]?))
+                    }
+                    item => Some(item),
+                })
+                .collect();
+        }
+    }
+
+    nodes.retain(|node| reachable[node.idx]);
+    for node in nodes {
+        node.idx = remapped[node.idx].expect("retained trace node has a remapped index");
+        node.parent = node.parent.and_then(|parent| remapped[parent]);
+        for child in &mut node.children {
+            *child = remapped[*child].expect("retained trace child has a remapped index");
+        }
+    }
+
+    SparsedTraceArena {
+        arena,
+        ignored: Default::default(),
+        diagnostics: Default::default(),
+        debug_steps: None,
     }
 }
 
@@ -302,8 +496,8 @@ fn format_channel_state(value: U256) -> String {
 }
 
 fn decode_channel_state(value: U256) -> (U256, U256, u32) {
-    let mask96 = (U256::from(1) << 96) - U256::from(1);
-    let mask32 = (U256::from(1) << 32) - U256::from(1);
+    let mask96 = (U256::ONE << 96) - U256::ONE;
+    let mask32 = (U256::ONE << 32) - U256::ONE;
     let settled: U256 = value & mask96;
     let deposit: U256 = (value >> 96usize) & mask96;
     let close_requested_at_word: U256 = (value >> 192usize) & mask32;
@@ -418,6 +612,8 @@ pub struct TraceRequirements {
     returndata_snapshots: bool,
     immediate_bytes: bool,
     state_diff: bool,
+    bytecode: bool,
+    debug_recording: bool,
 }
 
 impl TraceRequirements {
@@ -430,6 +626,8 @@ impl TraceRequirements {
             returndata_snapshots: false,
             immediate_bytes: false,
             state_diff: false,
+            bytecode: false,
+            debug_recording: false,
         }
     }
 
@@ -446,6 +644,8 @@ impl TraceRequirements {
         self.returndata_snapshots |= other.returndata_snapshots;
         self.immediate_bytes |= other.immediate_bytes;
         self.state_diff |= other.state_diff;
+        self.bytecode |= other.bytecode;
+        self.debug_recording |= other.debug_recording;
         self
     }
 
@@ -473,8 +673,27 @@ impl TraceRequirements {
             self.returndata_snapshots = true;
             self.immediate_bytes = true;
             self.state_diff = true;
+            self.bytecode = true;
         }
         self
+    }
+
+    /// Records the debugger's opcode steps with a debug recorder instead of the tracer.
+    ///
+    /// The tracer keeps the call trace and the bytecode of each call; the steps go straight into
+    /// one step table, see [`debug::DebugRecording`].
+    pub const fn with_debug_recording(mut self, yes: bool) -> Self {
+        if yes {
+            self.calls = true;
+            self.bytecode = true;
+            self.debug_recording = true;
+        }
+        self
+    }
+
+    /// Whether a debug recorder records the opcode steps.
+    pub const fn debug_recording(&self) -> bool {
+        self.debug_recording
     }
 
     pub const fn with_decode_internal(self, mode: InternalTraceMode) -> Self {
@@ -507,7 +726,9 @@ impl TraceRequirements {
         match verbosity {
             0..3 => self,
             3..=4 => self.with_calls(true),
-            _ if matches!(self.steps, StepRecording::All) => self.with_calls(true),
+            _ if matches!(self.steps, StepRecording::All) || self.debug_recording => {
+                self.with_calls(true)
+            }
             _ => self.with_state_changes(true),
         }
     }
@@ -520,6 +741,9 @@ impl TraceRequirements {
         let steps = if self.state_diff { StepRecording::All } else { self.steps };
         TracingInspectorConfig {
             record_steps: steps != StepRecording::None,
+            record_inputs: true,
+            record_bytecode: self.bytecode,
+            step_limit: None,
             record_memory_snapshots: self.memory_snapshots,
             record_stack_snapshots: if self.stack_snapshots {
                 StackSnapshotType::Full
@@ -537,6 +761,7 @@ impl TraceRequirements {
             },
             exclude_precompile_calls: false,
             record_immediate_bytes: self.immediate_bytes,
+            record_step_deltas: false,
         }
         .into()
     }
@@ -547,7 +772,66 @@ mod tests {
     use super::*;
     use alloy_primitives::Bytes;
     use revm::interpreter::InstructionResult;
-    use revm_inspectors::tracing::types::{CallTraceStep, StorageChange, StorageChangeReason};
+
+    #[test]
+    fn trace_context_uses_the_execution_network_hardfork_namespace() {
+        let config = Config {
+            hardfork: Some(FoundryHardfork::Ethereum(
+                foundry_evm_hardforks::EthereumHardfork::Cancun,
+            )),
+            ..Default::default()
+        };
+        let context = TraceContext::new(Chain::tempo_mainnet(), NetworkConfigs::with_tempo(), None);
+
+        assert!(matches!(context.decoding_hardfork(&config), Some(FoundryHardfork::Tempo(_))));
+    }
+
+    #[test]
+    fn trace_depth_projection_removes_and_reindexes_nodes() {
+        let mut arena = CallTraceArena::default();
+        arena.nodes_mut().extend([
+            CallTraceNode {
+                parent: Some(0),
+                children: vec![2],
+                idx: 1,
+                trace: CallTrace { depth: 1, ..Default::default() },
+                ordering: vec![TraceMemberOrder::Call(0)],
+                ..Default::default()
+            },
+            CallTraceNode {
+                parent: Some(1),
+                idx: 2,
+                trace: CallTrace { depth: 2, ..Default::default() },
+                ..Default::default()
+            },
+            CallTraceNode {
+                parent: Some(0),
+                idx: 3,
+                trace: CallTrace { depth: 1, ..Default::default() },
+                ..Default::default()
+            },
+        ]);
+        let root = &mut arena.nodes_mut()[0];
+        root.children = vec![1, 3];
+        root.ordering = vec![TraceMemberOrder::Call(0), TraceMemberOrder::Call(1)];
+        let arena = SparsedTraceArena {
+            arena,
+            ignored: Default::default(),
+            diagnostics: Default::default(),
+            debug_steps: None,
+        };
+
+        let arena = trace_arena_at_depth(&arena, 1);
+
+        assert_eq!(arena.nodes().len(), 3);
+        assert_eq!(arena.nodes()[0].children, [1, 2]);
+        assert_eq!(arena.nodes()[1].idx, 1);
+        assert!(arena.nodes()[1].children.is_empty());
+        assert!(arena.nodes()[1].ordering.is_empty());
+        assert_eq!(arena.nodes()[2].idx, 2);
+        assert_eq!(arena.nodes()[2].parent, Some(0));
+        assert!(arena.ignored.is_empty());
+    }
 
     #[test]
     fn decodes_tip1034_packed_channel_state() {
@@ -582,10 +866,13 @@ mod tests {
                 gas_refund_counter: 0,
                 gas_used: 0,
                 gas_cost: 0,
+                state_gas_cost: None,
+                state_gas_reservoir: None,
+                state_gas_spent: 0,
                 storage_change: Some(Box::new(StorageChange {
-                    key: U256::from(1),
+                    key: U256::ONE,
                     value: U256::from(2),
-                    had_value: Some(U256::from(1)),
+                    had_value: Some(U256::ONE),
                     reason: StorageChangeReason::SSTORE,
                 })),
                 status: Some(InstructionResult::Stop),
@@ -596,13 +883,81 @@ mod tests {
         };
 
         let rendered = render_trace_arena_inner(
-            &SparsedTraceArena { arena, ignored: Default::default() },
+            &SparsedTraceArena {
+                arena,
+                ignored: Default::default(),
+                diagnostics: Default::default(),
+                debug_steps: None,
+            },
             false,
             true,
         );
 
         assert!(rendered.contains("\nDecoded TIP20ChannelReserve storage:\n"));
         assert!(!rendered.contains("\n\nDecoded TIP20ChannelReserve storage:\n"));
+    }
+
+    #[test]
+    fn revert_diagnostic_only_changes_resolved_trace() {
+        let traces = SparsedTraceArena {
+            arena: CallTraceArena::default(),
+            ignored: Default::default(),
+            diagnostics: HashMap::from_iter([(
+                0,
+                RevertDiagnostic::CallToNonContract(alloy_primitives::Address::ZERO),
+            )]),
+            debug_steps: None,
+        };
+
+        let resolved = traces.resolve_arena();
+        assert_eq!(
+            resolved.nodes()[0].trace.decoded.as_ref().unwrap().return_data.as_deref(),
+            Some("call to non-contract address 0x0000000000000000000000000000000000000000")
+        );
+        assert!(resolved.nodes()[0].trace.output.is_empty());
+        assert!(traces.arena.nodes()[0].trace.decoded.is_none());
+        assert!(traces.arena.nodes()[0].trace.output.is_empty());
+    }
+
+    #[test]
+    fn serialization_resolves_diagnostics_without_consuming_ignored_ranges() {
+        let mut arena = CallTraceArena::default();
+        let root = &mut arena.nodes_mut()[0];
+        root.logs = vec![CallLog::default(), CallLog::default(), CallLog::default()];
+        root.ordering =
+            vec![TraceMemberOrder::Log(0), TraceMemberOrder::Log(1), TraceMemberOrder::Log(2)];
+
+        let traces = SparsedTraceArena {
+            arena,
+            ignored: HashMap::from_iter([((0, 1), (0, 2))]),
+            diagnostics: HashMap::from_iter([(
+                0,
+                RevertDiagnostic::CallToNonContract(alloy_primitives::Address::ZERO),
+            )]),
+            debug_steps: None,
+        };
+
+        let serialized = ron::to_string(&traces).unwrap();
+        let deserialized: SparsedTraceArena = ron::from_str(&serialized).unwrap();
+        assert_eq!(
+            deserialized.arena.nodes()[0].ordering,
+            [TraceMemberOrder::Log(0), TraceMemberOrder::Log(1), TraceMemberOrder::Log(2)]
+        );
+        assert_eq!(deserialized.ignored, traces.ignored);
+        assert!(deserialized.diagnostics.is_empty());
+        assert_eq!(
+            deserialized.arena.nodes()[0].trace.decoded.as_ref().unwrap().return_data.as_deref(),
+            Some("call to non-contract address 0x0000000000000000000000000000000000000000")
+        );
+        assert!(deserialized.arena.nodes()[0].trace.output.is_empty());
+
+        let resolved = deserialized.resolve_arena();
+        assert_eq!(resolved.nodes()[0].ordering, [TraceMemberOrder::Log(2)]);
+        assert_eq!(
+            resolved.nodes()[0].trace.decoded.as_ref().unwrap().return_data.as_deref(),
+            Some("call to non-contract address 0x0000000000000000000000000000000000000000")
+        );
+        assert!(render_trace_arena(&deserialized).contains("call to non-contract address"));
     }
 
     #[test]

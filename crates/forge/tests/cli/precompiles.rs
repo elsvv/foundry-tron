@@ -1,9 +1,11 @@
 //! Contains various tests for `forge test` with precompiles.
 
+use alloy_chains::NamedChain;
 use foundry_evm_networks::NetworkConfigs;
-use foundry_test_utils::{str, util::OutputExt};
+use foundry_test_utils::{rpc::next_rpc_endpoint, str, util::OutputExt};
 
-forgetest_init!(precompile_trace_decoding, |prj, cmd| {
+#[forgetest_init]
+fn precompile_trace_decoding(prj: _, cmd: _) {
     prj.add_test(
         "PrecompileTrace.t.sol",
         r#"
@@ -114,9 +116,61 @@ contract PrecompileCaller {
     }
 }
 
+contract OrdinaryCode {
+    function ordinaryCode() external pure returns (bool) {
+        return true;
+    }
+}
+
 contract PrecompileTraceTest is Test {
     function test_precompile_traces() public {
         new PrecompileCaller();
+    }
+
+    function test_inactive_p256_address() public {
+        OrdinaryCode implementation = new OrdinaryCode();
+        vm.etch(address(0x100), address(implementation).code);
+        assertTrue(OrdinaryCode(address(0x100)).ordinaryCode());
+    }
+
+    function test_mocked_p256_address() public {
+        OrdinaryCode implementation = new OrdinaryCode();
+        vm.mockFunction(
+            address(0x100),
+            address(implementation),
+            abi.encodeCall(OrdinaryCode.ordinaryCode, ())
+        );
+        assertTrue(OrdinaryCode(address(0x100)).ordinaryCode());
+    }
+
+    function test_p256_redirected_to_other_precompile() public {
+        bytes memory callData = abi.encodeCall(OrdinaryCode.ordinaryCode, ());
+        vm.mockFunction(address(0x100), address(0x02), callData);
+        (bool success, bytes memory result) = address(0x100).call(callData);
+        assertTrue(success);
+        assertEq(result, abi.encodePacked(sha256(callData)));
+    }
+
+    function test_mocked_p256_call() public {
+        bytes memory callData = abi.encodeCall(OrdinaryCode.ordinaryCode, ());
+        vm.mockCall(address(0x100), callData, abi.encode(true));
+        (bool success, bytes memory result) = address(0x100).call(callData);
+        assertTrue(success);
+        assertTrue(abi.decode(result, (bool)));
+    }
+
+    function test_isolated_p256_call() public {
+        (bool success,) = address(0x100).call(new bytes(160));
+        assertTrue(success);
+    }
+
+    function test_isolated_inactive_p256_address() public {
+        OrdinaryCode implementation = new OrdinaryCode();
+        vm.etch(address(0x100), address(implementation).code);
+        (bool success, bytes memory result) =
+            address(0x100).call(abi.encodeCall(OrdinaryCode.ordinaryCode, ()));
+        assertTrue(success);
+        assertTrue(abi.decode(result, (bool)));
     }
 }
    "#,
@@ -163,8 +217,8 @@ Traces:
     │   │   └─ ← [Return] 0x0000000000000000000000000000000011a9a0372b8f332d5c30de9ad14e50372a73fa4c45d5f2fa5097f2d6fb93bcac592f2e1711ac43db0519870c7d0ea41500000000000000000000000000000000092c0f994164a0719f51c24ba3788de240ff926b55f58c445116e8bc6a47cd63392fd4e8e22bdf9feaa96ee773222133
     │   ├─ [..] PRECOMPILES::bls12MapFp2ToG2(0x0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000) [staticcall]
     │   │   └─ ← [Return] 0x00000000000000000000000000000000018320896ec9eef9d5e619848dc29ce266f413d02dd31d9b9d44ec0c79cd61f18b075ddba6d7bd20b7ff27a4b324bfce000000000000000000000000000000000a67d12118b5a35bb02d2e86b3ebfa7e23410db93de39fb06d7025fa95e96ffa428a7a27c3ae4dd4b40bd251ac658892000000000000000000000000000000000260e03644d1a2c321256b3246bad2b895cad13890cbe6f85df55106a0d334604fb143c7a042d878006271865bc359410000000000000000000000000000000004c69777a43f0bda07679d5805e63f18cf4e0e7c6112ac7f70266d199b4f76ae27c6269a3ceebdae30806e9a76aadf5c
-    │   ├─ [..] P256VERIFY::fulfillBasicOrder_efficient_6GL6yc() [staticcall]
-    │   │   └─ ← [Return]
+    │   ├─ [..] PRECOMPILES::p256Verify(0x0000000000000000000000000000000000000000000000000000000000000000, 0, 0, 0, 0) [staticcall]
+    │   │   └─ ← [Return] 0x
     │   └─ ← [Return] 62 bytes of code
     └─ ← [Stop]
 
@@ -173,9 +227,113 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
 "#]]);
-});
 
-forgetest_init!(precompile_cheatcode_load_is_read_only, |prj, cmd| {
+    cmd.forge_fuse()
+        .args(["test", "--mt", "test_inactive_p256_address", "-vvvv", "--evm-version", "prague"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Traces:
+  [..] PrecompileTraceTest::test_inactive_p256_address()
+    ├─ [..] → new OrdinaryCode@[..]
+    │   └─ ← [Return] 177 bytes of code
+    ├─ [0] VM::etch(0x0000000000000000000000000000000000000100, 0x[..])
+    │   └─ ← [Return]
+    ├─ [..] 0x0000000000000000000000000000000000000100::ordinaryCode() [staticcall]
+    │   └─ ← [Return] true
+    └─ ← [Stop]
+
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["test", "--mt", "test_mocked_p256_address", "-vvvv", "--evm-version", "osaka"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Traces:
+  [..] PrecompileTraceTest::test_mocked_p256_address()
+    ├─ [..] → new OrdinaryCode@[..]
+    │   └─ ← [Return] 177 bytes of code
+    ├─ [0] VM::mockFunction(0x0000000000000000000000000000000000000100, OrdinaryCode: [0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f], 0xf4eb3bbd)
+    │   └─ ← [Return]
+    ├─ [..] 0x0000000000000000000000000000000000000100::ordinaryCode() [staticcall]
+    │   └─ ← [Return] true
+    └─ ← [Stop]
+
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--mt",
+            "test_p256_redirected_to_other_precompile",
+            "-vvvv",
+            "--evm-version",
+            "osaka",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+    ├─ [..] 0x0000000000000000000000000000000000000100::ordinaryCode()
+    │   └─ ← [Return] true
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["test", "--mt", "test_mocked_p256_call", "-vvvv", "--evm-version", "osaka"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+    ├─ [..] 0x0000000000000000000000000000000000000100::ordinaryCode()
+    │   └─ ← [Return] true
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--mt",
+            "test_isolated_p256_call",
+            "-vvvv",
+            "--evm-version",
+            "osaka",
+            "--isolate",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Traces:
+  [..] PrecompileTraceTest::test_isolated_p256_call()
+    ├─ [..] PRECOMPILES::p256Verify(0x0000000000000000000000000000000000000000000000000000000000000000, 0, 0, 0, 0)
+    │   └─ ← [Return] 0x
+    └─ ← [Stop]
+
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--mt",
+            "test_isolated_inactive_p256_address",
+            "-vvvv",
+            "--evm-version",
+            "prague",
+            "--isolate",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+    ├─ [..] 0x0000000000000000000000000000000000000100::ordinaryCode()
+    │   └─ ← [Return] true
+...
+"#]]);
+}
+
+#[forgetest_init]
+fn precompile_cheatcode_load_is_read_only(prj: _, cmd: _) {
     prj.add_test(
         "PrecompileCheatcodeLoad.t.sol",
         r#"
@@ -211,10 +369,20 @@ contract PrecompileCheatcodeLoadTest is Test {
    "#,
     );
 
-    cmd.args(["test", "--match-contract", "PrecompileCheatcodeLoadTest"]).assert_success();
-});
+    cmd.args(["test", "--match-contract", "PrecompileCheatcodeLoadTest"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/PrecompileCheatcodeLoad.t.sol:PrecompileCheatcodeLoadTest
+[PASS] test_load_allows_precompile_target() ([GAS])
+[PASS] test_mutation_cheatcodes_reject_precompile_target() ([GAS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
 
-forgetest_init!(tempo_t5_hardfork_precompile_smoke, |prj, cmd| {
+#[forgetest_init]
+fn tempo_t5_hardfork_precompile_smoke(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.networks = NetworkConfigs::with_tempo();
         config.hardfork = Some("tempo:T5".parse::<foundry_config::FoundryHardfork>().unwrap());
@@ -264,9 +432,10 @@ contract TempoT5PrecompileSmokeTest is Test {
         .stdout_lossy();
     assert!(stdout.contains("AddressRegistry::isImplicitlyApproved"), "{stdout}");
     assert!(stdout.contains("TIP20ChannelReserve::domainSeparator"), "{stdout}");
-});
+}
 
-forgetest_init!(tempo_t6_keychain_helpers_and_decoding, |prj, cmd| {
+#[forgetest_init]
+fn tempo_t6_keychain_helpers_and_decoding(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.networks = NetworkConfigs::with_tempo();
         config.hardfork = Some("tempo:T6".parse::<foundry_config::FoundryHardfork>().unwrap());
@@ -422,11 +591,70 @@ contract TempoT6KeychainHelpersTest is Test {
     assert!(stdout.contains("SignatureVerifier::verifyKeychainAdmin"), "{stdout}");
     assert!(stdout.contains("TIP403Registry::validateReceivePolicy"), "{stdout}");
     assert!(stdout.contains("ReceivePolicyGuard::balanceOf"), "{stdout}");
-});
+}
+
+#[forgetest_init]
+fn tempo_t8_current_committee_decoding(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.networks = NetworkConfigs::with_tempo();
+        config.hardfork = Some("tempo:T8".parse::<foundry_config::FoundryHardfork>().unwrap());
+    });
+
+    prj.add_test(
+        "TempoT8CurrentCommittee.t.sol",
+        r#"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "forge-std/Test.sol";
+
+interface ICurrentCommittee {
+    error Unauthorized();
+
+    function getCommitteeMembers()
+        external
+        view
+        returns (uint64 epoch, bytes32[] memory publicKeys);
+
+    function setCommitteeMembers(uint64 epoch, bytes32[] calldata publicKeys) external;
+}
+
+contract TempoT8CurrentCommitteeTest is Test {
+    ICurrentCommittee constant committee =
+        ICurrentCommittee(0xC077e00000000000000000000000000000000000);
+
+    function test_get_current_committee() public view {
+        (uint64 epoch, bytes32[] memory publicKeys) = committee.getCommitteeMembers();
+        assertEq(epoch, 0);
+        assertEq(publicKeys.length, 0);
+    }
+
+    function test_set_current_committee_is_system_only() public {
+        bytes32[] memory publicKeys = new bytes32[](1);
+        publicKeys[0] = bytes32(uint256(0x11));
+
+        vm.expectRevert(ICurrentCommittee.Unauthorized.selector);
+        committee.setCommitteeMembers(1, publicKeys);
+    }
+}
+   "#,
+    );
+
+    let stdout = cmd
+        .args(["test", "--mc", "TempoT8CurrentCommitteeTest", "-vvvv"])
+        .assert_success()
+        .get_output()
+        .stdout_lossy();
+    assert!(stdout.contains("CurrentCommittee::getCommitteeMembers"), "{stdout}");
+    assert!(stdout.contains("← [Return] 0, []"), "{stdout}");
+    assert!(stdout.contains("CurrentCommittee::setCommitteeMembers(1"), "{stdout}");
+    assert!(stdout.contains("← [Revert] Unauthorized()"), "{stdout}");
+}
 
 // tests transfer using celo precompile.
 // <https://github.com/foundry-rs/foundry/issues/11622>
-forgetest_init!(celo_transfer, |prj, cmd| {
+#[forgetest_init]
+fn celo_transfer(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.networks = NetworkConfigs::with_celo();
     });
@@ -480,15 +708,13 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
 "#]]);
-});
+}
 
-forgetest_init!(
-    #[ignore]
-    arbitrum_fork_arbsys_arb_block_number,
-    |prj, cmd| {
-        prj.add_test(
-            "ArbitrumArbSys.t.sol",
-            r#"
+#[forgetest_init]
+fn flaky_arbitrum_fork_arbsys_arb_block_number(prj: _, cmd: _) {
+    prj.add_test(
+        "ArbitrumArbSys.t.sol",
+        &r#"
 import "forge-std/Test.sol";
 
 interface ArbSys {
@@ -497,7 +723,7 @@ interface ArbSys {
 
 contract ArbitrumArbSysTest is Test {
     function test_arbitrum_fork_arbsys_arb_block_number() public {
-        vm.createSelectFork("https://arbitrum-one.public.blastapi.io", 75219831);
+        vm.createSelectFork("<rpc>", 75219831);
 
         assertEq(ArbSys(address(0x64)).arbBlockNumber(), 75219831);
         assertLt(block.number, 75219831);
@@ -511,9 +737,106 @@ contract ArbitrumArbSysTest is Test {
         assertEq(ArbSys(address(0x64)).arbBlockNumber(), 75219832);
     }
 }
-   "#,
-        );
+   "#
+        .replace("<rpc>", &next_rpc_endpoint(NamedChain::Arbitrum)),
+    );
 
-        cmd.args(["test", "--mt", "test_arbitrum_fork_arbsys_arb_block_number"]).assert_success();
+    cmd.args(["test", "--mt", "test_arbitrum_fork_arbsys_arb_block_number"]).assert_success();
+}
+
+// Nitro serves ArbSys as a precompile, so calls to it pay the warm account access cost, and
+// `arbBlockNumber()` charges 803 gas: 800 to open the ArbOS state and 3 to copy the result.
+// Without a fork it reports the current block, following `vm.roll`.
+#[forgetest_init]
+fn arbitrum_arbsys_arb_block_number_gas(prj: _, cmd: _) {
+    prj.add_test(
+        "ArbSysGas.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+function callArbBlockNumber() view returns (uint256 blockNumber, uint256 gasUsed) {
+    assembly {
+        mstore(0, shl(224, 0xa3b1b31d))
+        let before := gas()
+        let success := staticcall(gas(), 0x64, 0, 4, 0, 32)
+        gasUsed := sub(before, gas())
+        if iszero(success) { revert(0, 0) }
+        blockNumber := mload(0)
     }
-);
+}
+
+contract ArbSysCaller {
+    uint256 calls;
+
+    function arbBlockNumber() external returns (uint256 blockNumber, uint256 gasUsed) {
+        calls++;
+        return callArbBlockNumber();
+    }
+}
+
+contract ArbSysConstructor {
+    uint256 public blockNumber;
+    uint256 public gasUsed;
+
+    constructor() {
+        (blockNumber, gasUsed) = callArbBlockNumber();
+    }
+}
+
+contract ArbSysGasTest is Test {
+    function test_arbsys_arb_block_number_gas() public {
+        (uint256 blockNumber, uint256 gasUsed) = callArbBlockNumber();
+        assertEq(blockNumber, block.number);
+        // 100 for the warm access and 803 inside ArbSys, plus the surrounding stack operations. A
+        // cold access alone would cost 2600.
+        assertGe(gasUsed, 903);
+        assertLt(gasUsed, 1000);
+
+        vm.roll(1234);
+        (blockNumber,) = callArbBlockNumber();
+        assertEq(blockNumber, 1234);
+    }
+
+    function test_arbsys_isolated_call_gas() public {
+        ArbSysCaller caller = new ArbSysCaller();
+        (uint256 blockNumber, uint256 gasUsed) = caller.arbBlockNumber();
+
+        assertEq(blockNumber, block.number);
+        assertGe(gasUsed, 903);
+        assertLt(gasUsed, 1000);
+    }
+
+    function test_arbsys_isolated_create_gas() public {
+        ArbSysConstructor created = new ArbSysConstructor();
+
+        assertEq(created.blockNumber(), block.number);
+        assertGe(created.gasUsed(), 903);
+        assertLt(created.gasUsed(), 1000);
+    }
+
+    function test_arbsys_other_selector_uses_code() public {
+        vm.etch(address(0x64), hex"602a60005260206000f3");
+
+        (bool success, bytes memory output) = address(0x64).staticcall(hex"deadbeef");
+        assertTrue(success);
+        assertEq(abi.decode(output, (uint256)), 42);
+
+        (uint256 blockNumber,) = callArbBlockNumber();
+        assertEq(blockNumber, block.number);
+    }
+}
+"#,
+    );
+
+    cmd.env("FOUNDRY_CHAIN_ID", "42161");
+    cmd.args(["test", "--mt", "test_arbsys_", "--isolate"]).assert_success().stdout_eq(str![[r#"
+...
+Ran 4 tests for test/ArbSysGas.t.sol:ArbSysGasTest
+[PASS] test_arbsys_arb_block_number_gas() ([GAS])
+[PASS] test_arbsys_isolated_call_gas() ([GAS])
+[PASS] test_arbsys_isolated_create_gas() ([GAS])
+[PASS] test_arbsys_other_selector_uses_code() ([GAS])
+Suite result: ok. 4 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}

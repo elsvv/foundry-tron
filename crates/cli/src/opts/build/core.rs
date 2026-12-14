@@ -16,6 +16,7 @@ use foundry_config::{
         value::{Dict, Map, Value},
     },
     filter::SkipBuildFilter,
+    providers::relative_remapping_preserving_context_boundary,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -37,6 +38,14 @@ pub struct BuildOpts {
     #[arg(long, conflicts_with = "no_cache")]
     #[serde(skip)]
     pub no_dynamic_test_linking: bool,
+
+    /// Reject contracts that depend on externally linked Solidity libraries.
+    ///
+    /// Internal libraries and dynamic test linking remain available. Overrides
+    /// `allow_linked_libraries` in configuration and environment variables.
+    #[arg(long, help_heading = "Linker options")]
+    #[serde(skip)]
+    pub disallow_linked_libraries: bool,
 
     /// Set pre-linked libraries.
     #[arg(long, help_heading = "Linker options", env = "DAPP_LIBRARIES")]
@@ -75,9 +84,9 @@ pub struct BuildOpts {
     #[serde(skip)]
     pub no_auto_detect: bool,
 
-    /// Specify the solc version, or a path to a local solc, to build with.
+    /// Specify the solc version, path, or executable name on `PATH` to build with.
     ///
-    /// Valid values are in the format `x.y.z`, `solc:x.y.z` or `path/to/solc`.
+    /// Valid values are in the format `x.y.z`, `solc:x.y.z`, `path/to/solc`, or `solc`.
     #[arg(
         long = "use",
         alias = "compiler-version",
@@ -178,29 +187,34 @@ impl BuildOpts {
 // Loads project's figment and merges the build cli arguments into it
 impl<'a> From<&'a BuildOpts> for Figment {
     fn from(args: &'a BuildOpts) -> Self {
-        let root = if let Some(config_path) = &args.project_paths.config_path {
-            assert!(
-                config_path.exists(),
-                "error: config-path `{}` does not exist",
-                config_path.display()
-            );
-            assert!(
-                config_path.ends_with(Config::FILE_NAME),
-                "error: the config-path must be a path to a foundry.toml file"
-            );
-            let config_path = canonicalized(config_path);
-            config_path.parent().unwrap().to_path_buf()
-        } else {
-            args.project_paths.project_root()
-        };
-        let mut figment = Config::figment_with_root(root);
+        let root = args.project_paths.project_root();
+        let mut figment = Config::figment_with_root(&root);
 
         // remappings should stack
-        let mut remappings = Remappings::new_with_remappings(args.project_paths.get_remappings())
-            .with_figment(&figment);
-        remappings
-            .extend(figment.extract_inner::<Vec<Remapping>>("remappings").unwrap_or_default());
-        figment = figment.merge(("remappings", remappings.into_inner())).merge(args);
+        let remappings_root = canonicalized(&root);
+        let cli_remappings = args
+            .project_paths
+            .get_remappings()
+            .into_iter()
+            .map(|remapping| {
+                let remapping = relative_remapping_preserving_context_boundary(remapping, &root)
+                    .to_relative_remapping();
+                relative_remapping_preserving_context_boundary(remapping, &remappings_root)
+                    .to_relative_remapping()
+            })
+            .collect();
+        let mut remappings = Remappings::new_with_remappings(cli_remappings).with_figment(&figment);
+        let generated_remappings = Remappings::generated_from_figment(&figment);
+        remappings.extend_with_config_remappings(
+            figment.extract_inner::<Vec<Remapping>>("remappings").unwrap_or_default(),
+            &generated_remappings,
+        );
+        let remappings = remappings
+            .into_inner()
+            .into_iter()
+            .map(|remapping| relative_remapping_preserving_context_boundary(remapping, &root))
+            .collect::<Vec<_>>();
+        figment = figment.merge(("remappings", remappings)).merge(args);
 
         if let Some(skip) = &args.skip {
             let mut skip = skip.iter().map(|s| s.file_pattern().to_string()).collect::<Vec<_>>();
@@ -303,6 +317,13 @@ impl Provider for BuildOpts {
             dict.insert("revert_strings".to_string(), revert.to_string().into());
         }
 
-        Ok(Map::from([(Config::selected_profile(), dict)]))
+        let mut data = Map::from([(Config::selected_profile(), dict)]);
+        if self.disallow_linked_libraries {
+            // Environment variables use the global profile, which wins over named profiles.
+            data.entry(Profile::Global)
+                .or_default()
+                .insert("allow_linked_libraries".to_string(), false.into());
+        }
+        Ok(data)
     }
 }

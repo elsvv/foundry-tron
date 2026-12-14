@@ -1,8 +1,7 @@
-use crate::cmd::install;
 use alloy_chains::Chain;
 use alloy_consensus::{SignableTransaction, Signed};
-use alloy_dyn_abi::{DynSolValue, JsonAbiExt, Specifier};
-use alloy_json_abi::{Constructor, JsonAbi};
+use alloy_dyn_abi::{DynSolValue, JsonAbiExt};
+use alloy_json_abi::JsonAbi;
 use alloy_network::{Ethereum, EthereumWallet, Network, ReceiptResponse, TransactionBuilder};
 use alloy_primitives::{Address, Bytes, U256, hex};
 use alloy_provider::{PendingTransactionError, Provider, ProviderBuilder as AlloyProviderBuilder};
@@ -14,20 +13,19 @@ use forge_verify::{RetryArgs, VerifierArgs, VerifyArgs, parse_etherscan_license_
 use foundry_cli::{
     opts::{BuildOpts, EthereumOpts, EtherscanOpts, TransactionOpts, TronOpts},
     utils::{
-        LoadConfig, ResolvedLane, find_contract_artifacts, maybe_print_resolved_lane,
-        read_constructor_args_file, resolve_lane,
+        LoadConfig, ResolvedLane, apply_gas_estimate_multiplier, find_contract_artifacts,
+        maybe_print_resolved_lane, parse_constructor_args, read_constructor_args_file,
+        resolve_lane,
     },
 };
 use foundry_common::{
-    FoundryTransactionBuilder,
-    compile::{self},
-    fmt::parse_tokens,
+    FoundryTransactionBuilder, compile,
     provider::{
         ProviderBuilder,
         fee::{estimate_eip1559_fees, resolve_broadcast_eip1559_fees},
     },
     shell,
-    tempo::{TEMPO_BROWSER_GAS_BUFFER, maybe_print_fee_token, resolve_and_set_fee_token},
+    tempo::{maybe_print_fee_token, resolve_and_set_fee_token},
 };
 use foundry_compilers::{
     ArtifactId, artifacts::BytecodeObject, info::ContractInfo, utils::canonicalize,
@@ -43,7 +41,7 @@ use foundry_config::{
 use foundry_tron_primitives::{to_base58, to_hex41, units::format_sun_as_trx};
 use foundry_tron_provider::{TronProvider, TxOptions, check_fee_limit};
 use foundry_wallets::{
-    BrowserWalletOpts, TempoAccessKeyConfig, WalletSigner, wallet_browser::signer::BrowserSigner,
+    BrowserWalletOpts, TempoAccountsWallet, WalletSigner, wallet_browser::signer::BrowserSigner,
 };
 use serde_json::json;
 use std::{borrow::Borrow, marker::PhantomData, path::PathBuf, sync::Arc, time::Duration};
@@ -59,6 +57,7 @@ merge_impl_figment_convert!(CreateArgs, build, eth);
 
 /// CLI arguments for `forge create`.
 #[derive(Clone, Debug, Parser)]
+#[command(mut_arg("auth", |arg| arg.hide(true)))]
 pub struct CreateArgs {
     /// The contract identifier in the form `<path>:<contractname>`.
     contract: ContractInfo,
@@ -118,6 +117,10 @@ pub struct CreateArgs {
     #[arg(long, env = "ETH_TIMEOUT")]
     pub timeout: Option<u64>,
 
+    /// Relative percentage to multiply the gas estimate by.
+    #[arg(long, value_name = "PERCENT", help_heading = "Transaction options")]
+    gas_estimate_multiplier: Option<u64>,
+
     #[command(flatten)]
     build: BuildOpts,
 
@@ -155,20 +158,51 @@ impl CreateArgs {
             return self.run_tron(config).await;
         }
 
-        let (signer, tempo_access_key) = self.eth.wallet.maybe_signer().await?;
+        if self.tx.tempo.sponsor_url.is_some() {
+            eyre::bail!(
+                "--sponsor-url is not supported by forge create; use --tempo.sponsor with \
+                 --tempo.sponsor-signer or --tempo.sponsor-sig"
+            );
+        }
 
         // Resolve chain early so we can dispatch to the correct network type.
-        if self.chain_id().is_none() {
+        let chain = if let Some(chain) = self.chain_id() {
+            chain
+        } else {
             let config = self.load_config()?;
             let provider = ProviderBuilder::<Ethereum>::from_config(&config)?.build()?;
             let chain_id = provider.get_chain_id().await?;
-            self.eth.etherscan.chain = Some(chain_id.into());
+            let chain = Chain::from(chain_id);
+            self.eth.etherscan.chain = Some(chain);
+            chain
+        };
+        let mut wallet = self.eth.wallet.clone();
+        if !chain.is_tempo() && !self.tx.tempo.is_tempo() {
+            // Do not let a matching entry in the Tempo Accounts store change an ordinary Ethereum
+            // deployment into a Tempo transaction.
+            wallet.from = None;
+        }
+        let (signer, tempo_access_key) = wallet.maybe_signer_for_chain(chain.id()).await?;
+
+        // Never deploy from an account other than the one explicitly selected by the user. Unlocked
+        // and browser deployments do not use the resolved signer.
+        let deployer = signer
+            .as_ref()
+            .map(|signer| signer.address())
+            .or_else(|| tempo_access_key.as_ref().map(|ak| ak.account()));
+        if !self.unlocked
+            && !self.browser.browser
+            && let Some(from) = self.eth.wallet.from
+            && let Some(deployer) = deployer
+            && from != deployer
+        {
+            eyre::bail!(
+                "the sender specified via `--from`/`ETH_FROM` ({from}) does not match the \
+                 signer address ({deployer})"
+            );
         }
 
-        if tempo_access_key.is_some()
-            || self.tx.tempo.is_tempo()
-            || self.chain_id().is_some_and(|c| c.is_tempo())
-        {
+        if tempo_access_key.is_some() || self.tx.tempo.is_tempo() || chain.is_tempo() {
             self.run_generic::<TempoNetwork>(signer, tempo_access_key).await
         } else {
             self.run_generic::<Ethereum>(signer, None).await
@@ -195,10 +229,7 @@ impl CreateArgs {
         }
 
         // Install missing dependencies (mirrors `run_generic`).
-        if install::install_missing_dependencies(&mut config).await && config.auto_detect_remappings
-        {
-            config = self.load_config()?;
-        }
+        self.install_missing_dependencies(&mut config)?;
 
         // Find project & compile.
         let project = config.project()?;
@@ -236,7 +267,7 @@ impl CreateArgs {
         let params = if let Some(constructor) = &abi.constructor {
             let constructor_args =
                 self.constructor_args_path.clone().map(read_constructor_args_file).transpose()?;
-            self.parse_constructor_args(
+            parse_constructor_args(
                 constructor,
                 constructor_args.as_deref().unwrap_or(&self.constructor_args),
             )?
@@ -391,7 +422,7 @@ impl CreateArgs {
     async fn run_generic<N: Network>(
         mut self,
         pre_resolved_signer: Option<WalletSigner>,
-        access_key: Option<TempoAccessKeyConfig>,
+        access_key: Option<TempoAccountsWallet>,
     ) -> Result<()>
     where
         N::TxEnvelope: From<Signed<N::UnsignedTx>>,
@@ -403,11 +434,7 @@ impl CreateArgs {
         let resolve_unknown_fee_token_symbol = !config.eth_rpc_curl;
 
         // Install missing dependencies.
-        if install::install_missing_dependencies(&mut config).await && config.auto_detect_remappings
-        {
-            // need to re-configure here to also catch additional remappings
-            config = self.load_config()?;
-        }
+        self.install_missing_dependencies(&mut config)?;
 
         // Find Project & Compile
         let project = config.project()?;
@@ -418,7 +445,12 @@ impl CreateArgs {
             project.find_contract_path(&self.contract.name)?
         };
 
-        let output = compile::compile_target(&target_path, &project, shell::is_json())?;
+        let compiler = compile::ProjectCompiler::new()
+            .allow_linked_libraries(config.allow_linked_libraries)
+            .external_compilers(&config)
+            .quiet(shell::is_json())
+            .target_files([target_path.clone()]);
+        let output = compiler.compile(&project)?;
 
         let (abi, bin, id) = find_contract_artifacts(output, &target_path, &self.contract.name)?;
 
@@ -436,7 +468,7 @@ impl CreateArgs {
                 eyre::bail!(
                     "Dynamic linking not supported in `create` command - deploy the following library contracts first, then provide the address to link at compile time\n{}",
                     link_refs
-                )
+                );
             }
         };
 
@@ -444,7 +476,7 @@ impl CreateArgs {
         let params = if let Some(constructor) = &abi.constructor {
             let constructor_args =
                 self.constructor_args_path.clone().map(read_constructor_args_file).transpose()?;
-            self.parse_constructor_args(
+            parse_constructor_args(
                 constructor,
                 constructor_args.as_deref().unwrap_or(&self.constructor_args),
             )?
@@ -462,7 +494,7 @@ impl CreateArgs {
 
         // Inject access key ID into TempoOpts so it's set before gas estimation.
         if let Some(ref ak) = access_key {
-            self.tx.tempo.key_id = Some(ak.key_address);
+            self.tx.tempo.key_id = Some(ak.key_id()?);
         }
 
         // Resolve `--tempo.lane <name>` against the lanes file (default
@@ -518,12 +550,7 @@ impl CreateArgs {
             )
             .await
         } else if let Some(ak) = access_key {
-            // Tempo keychain mode: sign with access key and send raw
-            let signer = match pre_resolved_signer {
-                Some(s) => s,
-                None => self.eth.wallet.signer().await?,
-            };
-            let deployer_address = ak.wallet_address;
+            let deployer_address = ak.account();
             self.deploy(
                 abi,
                 bin,
@@ -533,7 +560,7 @@ impl CreateArgs {
                 config.transaction_timeout,
                 id,
                 dry_run,
-                Some((signer, ak)),
+                Some(ak),
                 None,
                 resolved_lane,
                 expires_at,
@@ -657,7 +684,7 @@ impl CreateArgs {
         timeout: u64,
         id: ArtifactId,
         dry_run: bool,
-        tempo_keychain: Option<(WalletSigner, TempoAccessKeyConfig)>,
+        mut tempo_keychain: Option<TempoAccountsWallet>,
         browser_signer: Option<BrowserSigner<N>>,
         resolved_lane: Option<ResolvedLane>,
         expires_at: Option<u64>,
@@ -672,12 +699,12 @@ impl CreateArgs {
 
         let bin = bin.into_bytes().unwrap_or_default();
         if bin.is_empty() {
-            eyre::bail!("no bytecode found in bin object for {}", self.contract.name)
+            eyre::bail!("no bytecode found in bin object for {}", self.contract.name);
         }
 
         let provider = Arc::new(provider);
         let factory =
-            ContractFactory::<N, _>::new(abi.clone(), bin.clone(), provider.clone(), timeout);
+            DeploymentTxFactory::<N, _>::new(abi.clone(), bin.clone(), provider.clone(), timeout);
 
         let is_args_empty = args.is_empty();
         let mut deployer =
@@ -700,18 +727,15 @@ impl CreateArgs {
         // Apply user-provided gas, fee, nonce, and Tempo options.
         self.tx.apply::<N>(&mut deployer.tx, is_legacy);
 
-        // Convert the CREATE into an AA-compatible call entry since Tempo AA
-        // transactions use a `calls` list instead of `to`+`input`.
-        if chain.is_tempo() {
+        // Convert only AA CREATE transactions into a call entry. Plain Tempo
+        // CREATE transactions remain Ethereum transactions, while AA requests
+        // (for example, an expiring nonce) require a non-empty `calls` list.
+        if deployer.tx.is_tempo_aa() {
             deployer.tx.convert_create_to_call();
         }
 
-        // For keychain mode, set key_id and nonce_key before gas estimation.
-        if let Some((_, ref ak)) = tempo_keychain {
-            deployer.tx.set_key_id(ak.key_address);
-            if deployer.tx.nonce_key().is_none() {
-                deployer.tx.set_nonce_key(U256::ZERO);
-            }
+        if tempo_keychain.is_some() && deployer.tx.nonce_key().is_none() {
+            deployer.tx.set_nonce_key(U256::ZERO);
         }
 
         // Fetch defaults from provider for values not specified by user.
@@ -721,16 +745,9 @@ impl CreateArgs {
 
         maybe_print_resolved_lane(resolved_lane.as_ref(), deployer.tx.nonce().unwrap_or_default())?;
 
-        if let Some((_, ref ak)) = tempo_keychain {
-            deployer
-                .tx
-                .prepare_access_key_authorization(
-                    provider.as_ref(),
-                    ak.wallet_address,
-                    ak.key_address,
-                    ak.key_authorization.as_ref(),
-                )
-                .await?;
+        if let Some(wallet) = tempo_keychain.as_ref() {
+            tempo_keychain =
+                Some(deployer.tx.prepare_with_tempo_wallet(provider.as_ref(), wallet).await?);
         }
 
         if is_legacy {
@@ -782,16 +799,16 @@ impl CreateArgs {
         }
 
         if self.tx.gas_limit.is_none() {
-            let mut estimated = provider.estimate_gas(deployer.tx.clone()).await?;
-
-            // Browser wallets may sign with P256/WebAuthn instead of secp256k1, which
-            // costs more gas for signature verification on Tempo chains. Add a
-            // conservative buffer since we can't determine the signature type beforehand.
-            if browser_signer.is_some() && chain.is_tempo() {
-                estimated += TEMPO_BROWSER_GAS_BUFFER;
-            }
-
-            deployer.tx.set_gas_limit(estimated);
+            let request = if browser_signer.is_some() {
+                deployer.tx.browser_wallet_gas_estimation_request()
+            } else {
+                deployer.tx.clone()
+            };
+            let estimated = provider.estimate_gas(request).await?;
+            deployer.tx.set_gas_limit(apply_gas_estimate_multiplier(
+                estimated,
+                self.gas_estimate_multiplier,
+            )?);
         }
 
         // Before we actually deploy the contract we try check if the verify settings are valid
@@ -843,7 +860,6 @@ impl CreateArgs {
             sponsor
                 .resolve_and_set_fee_token(
                     resolve_unknown_fee_token_symbol.then_some(&provider),
-                    Some(chain),
                     &mut deployer.tx,
                 )
                 .await?;
@@ -851,7 +867,6 @@ impl CreateArgs {
         } else {
             let fee_token = resolve_and_set_fee_token(
                 resolve_unknown_fee_token_symbol.then_some(&provider),
-                Some(chain),
                 &mut deployer.tx,
                 Some(deployer_address),
             )
@@ -885,18 +900,8 @@ impl CreateArgs {
                 .ok_or_else(|| eyre::eyre!("contract was not deployed"))?;
 
             (address, receipt)
-        } else if let Some((signer, ak)) = tempo_keychain {
-            // Tempo keychain mode: sign with access key provisioning and send raw
-            let raw_tx = deployer
-                .tx
-                .sign_with_access_key(
-                    &provider,
-                    &signer,
-                    ak.wallet_address,
-                    ak.key_address,
-                    ak.key_authorization.as_ref(),
-                )
-                .await?;
+        } else if let Some(wallet) = tempo_keychain {
+            let raw_tx = deployer.tx.sign_with_tempo_wallet(&wallet).await?;
 
             let receipt = provider
                 .send_raw_transaction(&raw_tx)
@@ -983,35 +988,6 @@ impl CreateArgs {
         sh_status!("Waiting for {resolved_verifier} to detect contract deployment...")?;
         verify.run().await
     }
-
-    /// Parses the given constructor arguments into a vector of `DynSolValue`s, by matching them
-    /// against the constructor's input params.
-    ///
-    /// Returns a list of parsed values that match the constructor's input params.
-    fn parse_constructor_args(
-        &self,
-        constructor: &Constructor,
-        constructor_args: &[String],
-    ) -> Result<Vec<DynSolValue>> {
-        if constructor.inputs.len() != constructor_args.len() {
-            eyre::bail!(
-                "Constructor argument count mismatch: expected {} but got {}",
-                constructor.inputs.len(),
-                constructor_args.len()
-            );
-        }
-
-        let mut params = Vec::with_capacity(constructor.inputs.len());
-        for (input, arg) in constructor.inputs.iter().zip(constructor_args) {
-            // resolve the input type directly
-            let ty = input
-                .resolve()
-                .wrap_err_with(|| format!("Could not resolve constructor arg: input={input}"))?;
-            params.push((ty, arg));
-        }
-        let params = params.iter().map(|(ty, arg)| (ty, arg.as_str()));
-        parse_tokens(params).map_err(Into::into)
-    }
 }
 
 /// Builds a [`TronProvider`] from the RPC endpoint resolved in `config` (from `--rpc-url`, which
@@ -1087,13 +1063,6 @@ impl figment::Provider for CreateArgs {
     }
 }
 
-/// `ContractFactory` is a [`DeploymentTxFactory`] object with an
-/// [`Arc`] middleware. This type alias exists to preserve backwards
-/// compatibility with less-abstract Contracts.
-///
-/// For full usage docs, see [`DeploymentTxFactory`].
-pub type ContractFactory<N, P> = DeploymentTxFactory<N, P>;
-
 /// Helper which manages the deployment transaction of a smart contract. It
 /// wraps a deployment transaction, and retrieves the contract address output
 /// by it.
@@ -1159,7 +1128,7 @@ impl<N: Network, P: Provider<N>> Deployer<N, P> {
     }
 }
 
-/// To deploy a contract to the Ethereum network, a [`ContractFactory`] can be
+/// To deploy a contract to the Ethereum network, a [`DeploymentTxFactory`] can be
 /// created which manages the Contract bytecode and Application Binary Interface
 /// (ABI), usually generated from the Solidity compiler.
 #[derive(Clone, Debug)]
@@ -1233,7 +1202,9 @@ impl From<PendingTransactionError> for ContractDeploymentError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_json_abi::Constructor;
     use alloy_primitives::I256;
+    use foundry_cli::utils::parse_json;
 
     #[test]
     fn can_parse_create() {
@@ -1247,10 +1218,19 @@ mod tests {
             "30",
             "--license-type",
             "13",
+            "--gas-estimate-multiplier",
+            "125",
         ]);
         assert_eq!(args.retry.retries, 10);
         assert_eq!(args.retry.delay, 30);
         assert_eq!(args.license_type.as_deref(), Some("13"));
+        assert_eq!(args.gas_estimate_multiplier, Some(125));
+    }
+
+    #[test]
+    fn create_help_hides_auth() {
+        let help = <CreateArgs as clap::CommandFactory>::command().render_long_help().to_string();
+        assert!(!help.contains("--auth"));
     }
 
     #[test]
@@ -1302,8 +1282,8 @@ mod tests {
             "--constructor-args",
             "Hello",
         ]);
-        let constructor: Constructor = serde_json::from_str(r#"{"type":"constructor","inputs":[{"name":"_name","type":"string","internalType":"string"}],"stateMutability":"nonpayable"}"#).unwrap();
-        let params = args.parse_constructor_args(&constructor, &args.constructor_args).unwrap();
+        let constructor: Constructor = parse_json(r#"{"type":"constructor","inputs":[{"name":"_name","type":"string","internalType":"string"}],"stateMutability":"nonpayable"}"#).unwrap();
+        let params = parse_constructor_args(&constructor, &args.constructor_args).unwrap();
         assert_eq!(params, vec![DynSolValue::String("Hello".to_string())]);
     }
 
@@ -1315,8 +1295,8 @@ mod tests {
             "--constructor-args",
             "[(1,2), (2,3), (3,4)]",
         ]);
-        let constructor: Constructor = serde_json::from_str(r#"{"type":"constructor","inputs":[{"name":"_points","type":"tuple[]","internalType":"struct Point[]","components":[{"name":"x","type":"uint256","internalType":"uint256"},{"name":"y","type":"uint256","internalType":"uint256"}]}],"stateMutability":"nonpayable"}"#).unwrap();
-        let _params = args.parse_constructor_args(&constructor, &args.constructor_args).unwrap();
+        let constructor: Constructor = parse_json(r#"{"type":"constructor","inputs":[{"name":"_points","type":"tuple[]","internalType":"struct Point[]","components":[{"name":"x","type":"uint256","internalType":"uint256"},{"name":"y","type":"uint256","internalType":"uint256"}]}],"stateMutability":"nonpayable"}"#).unwrap();
+        let _params = parse_constructor_args(&constructor, &args.constructor_args).unwrap();
     }
 
     #[test]
@@ -1327,8 +1307,8 @@ mod tests {
             "--constructor-args",
             "-5",
         ]);
-        let constructor: Constructor = serde_json::from_str(r#"{"type":"constructor","inputs":[{"name":"_name","type":"int256","internalType":"int256"}],"stateMutability":"nonpayable"}"#).unwrap();
-        let params = args.parse_constructor_args(&constructor, &args.constructor_args).unwrap();
+        let constructor: Constructor = parse_json(r#"{"type":"constructor","inputs":[{"name":"_name","type":"int256","internalType":"int256"}],"stateMutability":"nonpayable"}"#).unwrap();
+        let params = parse_constructor_args(&constructor, &args.constructor_args).unwrap();
         assert_eq!(params, vec![DynSolValue::Int(I256::unchecked_from(-5), 256)]);
     }
 }

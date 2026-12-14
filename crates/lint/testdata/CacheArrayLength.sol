@@ -21,7 +21,27 @@ contract CacheArrayLength {
     Counter internal counter;
 
     function storageArrayLength() external view returns (uint256 sum) {
-        for (uint256 i = 0; i < items.length; ++i) { //~NOTE: array length read in loop condition
+        for (uint256 i = 0; i < items.length; ++i) { //~NOTE: array length is read on every loop iteration
+            sum += items[i];
+        }
+    }
+
+    function compoundConditionStorageArrayLength(uint256 cap)
+        external
+        view
+        returns (uint256 sum)
+    {
+        for (uint256 i = 0; i < items.length && i < cap; ++i) { //~NOTE: array length is read on every loop iteration
+            sum += items[i];
+        }
+    }
+
+    function reversedCompoundConditionStorageArrayLength(uint256 cap)
+        external
+        view
+        returns (uint256 sum)
+    {
+        for (uint256 i = 0; i < cap && items.length > i; ++i) { //~NOTE: array length is read on every loop iteration
             sum += items[i];
         }
     }
@@ -134,6 +154,12 @@ contract CacheArrayLength {
         }
     }
 
+    function conditionHelperMutation(uint256 cap) external returns (uint256 sum) {
+        for (uint256 i = 0; i < items.length && mutateAndContinue(i, cap); ++i) {
+            sum += i;
+        }
+    }
+
     function loopVariantNestedArrayLength(uint256[][] memory values)
         public
         pure
@@ -160,12 +186,29 @@ contract CacheArrayLength {
         }
     }
 
+    function viewPointer(function(uint256) external view check) external view {
+        for (uint256 i = 0; i < items.length; ++i) { //~NOTE: array length is read on every loop iteration
+            check(i);
+        }
+    }
+
+    function mutatingPointer(function(uint256) external check) external {
+        for (uint256 i = 0; i < items.length; ++i) {
+            check(i);
+        }
+    }
+
     function generatedValues() internal pure returns (uint256[] memory values) {
         values = new uint256[](3);
     }
 
     function mutateItems(uint256 value) internal {
         items.push(value);
+    }
+
+    function mutateAndContinue(uint256 value, uint256 cap) internal returns (bool) {
+        items.push(value);
+        return value < cap;
     }
 
     function mutatingValues() internal returns (uint256[] memory values) {

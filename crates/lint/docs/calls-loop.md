@@ -1,8 +1,16 @@
-# calls-loop
+# External call inside a loop
 
-## Description
+**Severity**: `Low`
+**ID**: `calls-loop`
 
-Detects external calls made from inside loops.
+## What it does
+
+Reports high-level contract calls, low-level `call`/`delegatecall`/`staticcall`, Ether
+`send`/`transfer`, external self-calls through `this`, and contract creation inside a loop. Internal
+and private library calls and `super` dispatch are not treated as external calls.
+
+Memory allocations such as `new LedgerRow[](n)`, `new bytes(n)`, and `new string(n)` are not
+external calls. External calls used to calculate their lengths are still reported.
 
 ## Why is this bad?
 
@@ -24,7 +32,16 @@ contract Payouts {
 }
 ```
 
-## Recommended
+Use instead:
 
-Favor pull-based accounting: record the amount owed to each recipient, then let each recipient claim
-their own funds in a separate transaction.
+```solidity
+contract Payouts {
+    mapping(address recipient => uint256 amount) public claimable;
+
+    function claim() external {
+        uint256 amount = claimable[msg.sender];
+        claimable[msg.sender] = 0;
+        payable(msg.sender).transfer(amount);
+    }
+}
+```

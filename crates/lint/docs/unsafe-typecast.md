@@ -3,13 +3,12 @@
 **Severity**: `Med`
 **ID**: `unsafe-typecast`
 
-Flags explicit numeric typecasts that can silently truncate or alter the value.
-
 ## What it does
 
-Reports casts where the source value's type is wider than the target type
-(e.g. `uint256 → uint128`, `int256 → uint128`), unless the cast is preceded by a check that
-guarantees the value fits in the target.
+Reports casts where the source value's type can exceed the target type (for example,
+`uint256 → uint128` or `int256 → uint128`). An unsigned value masked to the target width, such
+as `uint8(value & 0xff)`, is not flagged. A preceding manual range check may still produce a
+warning; review that check before suppressing the lint.
 
 ## Why is this bad?
 
@@ -19,22 +18,19 @@ cast helper such as OpenZeppelin's `SafeCast` whenever the source value is not p
 
 ## Example
 
-### Bad
-
 ```solidity
 function setAmount(uint256 amount) external {
     smallAmount = uint128(amount); // silent truncation if amount >= 2**128
 }
 ```
 
-### Good
+Use instead:
 
 ```solidity
 function setAmount(uint256 amount) external {
-    require(amount <= type(uint128).max, "overflow");
-    smallAmount = uint128(amount);
+    smallAmount = SafeCast.toUint128(amount);
 }
 
-// or
-smallAmount = SafeCast.toUint128(amount);
+// A mask that bounds the value to the target width is also recognized.
+smallByte = uint8(amount & 0xff);
 ```

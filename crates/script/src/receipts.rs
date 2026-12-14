@@ -7,7 +7,11 @@ use alloy_provider::{
 use eyre::{Result, eyre};
 use forge_script_sequence::ScriptSequence;
 use foundry_common::{retry, retry::RetryError, shell};
-use std::time::Duration;
+use indicatif::MultiProgress;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 /// Marker error type for pending receipts
 #[derive(Debug, thiserror::Error)]
@@ -33,29 +37,31 @@ impl<R: ReceiptResponse> From<R> for TxStatus<R> {
 
 /// Checks the status of a txhash by first polling for a receipt, then for
 /// mempool inclusion. Returns the tx hash, and a status
+///
+/// While the transaction stays pending past `timeout`, warns once above `progress` that it is still
+/// being waited on.
 pub async fn check_tx_status<N: Network>(
     provider: &RootProvider<N>,
     hash: TxHash,
     timeout: u64,
+    confirmations: u64,
+    progress: &MultiProgress,
 ) -> (TxHash, Result<TxStatus<N::ReceiptResponse>, eyre::Report>) {
+    let warned = AtomicBool::new(false);
     let result = retry::Retry::new_no_delay(3)
         .run_async_until_break(|| async {
             match PendingTransactionBuilder::new(provider.clone(), hash)
                 .with_timeout(Some(Duration::from_secs(timeout)))
+                .with_required_confirmations(confirmations)
                 .get_receipt()
                 .await
             {
                 Ok(receipt) => {
-                    // Check if the receipt is pending (missing block information)
-                    let is_pending = receipt.block_number().is_none()
-                        || receipt.block_hash().is_none()
-                        || receipt.transaction_index().is_none();
-
-                    if !is_pending {
+                    if is_mined_receipt_for(&receipt, hash) {
                         return Ok(receipt.into());
                     }
 
-                    // Receipt is pending, try to sleep and retry a few times
+                    // Receipt is pending or foreign, try to sleep and retry a few times
                     match provider.get_transaction_by_hash(hash).await {
                         Ok(Some(_)) => {
                             // Sleep for a short time to allow the transaction to be mined
@@ -75,6 +81,15 @@ pub async fn check_tx_status<N: Network>(
                 Err(e) => match provider.get_transaction_by_hash(hash).await {
                     Ok(Some(_)) => match e {
                         PendingTransactionError::TxWatcher(WatchTxError::Timeout) => {
+                            // Waiting is unbounded, so name the transaction once; progress bars
+                            // are hidden outside a terminal and redrawn over plain output in one.
+                            if !warned.swap(true, Ordering::Relaxed) {
+                                progress.suspend(|| {
+                                    let _ = sh_warn!(
+                                        "Transaction {hash} has not been mined after {timeout}s; still waiting for its receipt."
+                                    );
+                                });
+                            }
                             Err(RetryError::Continue(eyre!(
                                 "tx is still known to the node, waiting for receipt"
                             )))
@@ -91,6 +106,39 @@ pub async fn check_tx_status<N: Network>(
         .await;
 
     (hash, result)
+}
+
+/// Checks the status of a txhash once without waiting. Returns `None` while the transaction is
+/// still known to the node but has no receipt with the requested confirmations.
+pub async fn check_tx_status_once<N: Network>(
+    provider: &RootProvider<N>,
+    hash: TxHash,
+    confirmations: u64,
+) -> Option<TxStatus<N::ReceiptResponse>> {
+    let receipt = provider
+        .get_transaction_receipt(hash)
+        .await
+        .ok()
+        .flatten()
+        .filter(|receipt| is_mined_receipt_for(receipt, hash));
+    if let Some(receipt) = receipt {
+        let confirmed = confirmations <= 1
+            || provider.get_block_number().await.is_ok_and(|latest| {
+                receipt.block_number().is_some_and(|block| {
+                    block.checked_add(confirmations - 1).is_some_and(|required| latest >= required)
+                })
+            });
+        return confirmed.then(|| receipt.into());
+    }
+    matches!(provider.get_transaction_by_hash(hash).await, Ok(None)).then_some(TxStatus::Dropped)
+}
+
+/// Returns true if `receipt` is a mined receipt for `hash`.
+pub(crate) fn is_mined_receipt_for<R: ReceiptResponse>(receipt: &R, hash: TxHash) -> bool {
+    receipt.transaction_hash() == hash
+        && receipt.block_number().is_some()
+        && receipt.block_hash().is_some()
+        && receipt.transaction_index().is_some()
 }
 
 /// Prints parts of the receipt to stdout
@@ -188,7 +236,7 @@ pub fn format_receipt<N: Network>(
 mod tests {
     use super::*;
     use alloy_network::{Ethereum, TransactionBuilder};
-    use alloy_primitives::B256;
+    use alloy_primitives::{B256, Bloom};
     use alloy_provider::{ProviderBuilder, mock::Asserter};
     use alloy_rpc_types::{TransactionReceipt, TransactionRequest};
     use std::collections::VecDeque;
@@ -197,7 +245,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "type": "0x02", "status": if success { "0x1" } else { "0x0" },
             "cumulativeGasUsed": "0x5208", "logs": [], "transactionHash": tx_hash,
-            "logsBloom": format!("0x{}", "0".repeat(512)),
+            "logsBloom": format!("{:#x}", Bloom::ZERO),
             "transactionIndex": "0x0", "blockHash": B256::ZERO, "blockNumber": "0x3039",
             "gasUsed": "0x5208", "effectiveGasPrice": "0x4a817c800",
             "from": "0x0000000000000000000000000000000000000000",
@@ -304,8 +352,11 @@ mod tests {
             }
         });
 
-        let result =
-            tokio::time::timeout(Duration::from_secs(2), check_tx_status(&provider, hash, 0)).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            check_tx_status(&provider, hash, 0, 1, &Default::default()),
+        )
+        .await;
         null_responder.abort();
 
         let (returned_hash, status) = result.expect(
@@ -314,6 +365,27 @@ mod tests {
 
         assert_eq!(returned_hash, hash);
         assert!(matches!(status.unwrap(), TxStatus::Dropped));
+    }
+
+    #[tokio::test]
+    async fn check_tx_status_once_requires_confirmations() {
+        let hash = B256::repeat_byte(0x42);
+        // The receipt is mined in block 0x3039.
+        for (latest, confirmations, confirmed) in [
+            (0x3039u64, 1, true),
+            (0x303a, 3, false),
+            (0x303b, 3, true),
+            (u64::MAX, u64::MAX, false),
+        ] {
+            let asserter = Asserter::new();
+            let provider: RootProvider<Ethereum> =
+                ProviderBuilder::default().connect_mocked_client(asserter.clone());
+            asserter.push_success(&mock_receipt(hash, true));
+            asserter.push_success(&U256::from(latest));
+
+            let status = check_tx_status_once(&provider, hash, confirmations).await;
+            assert_eq!(status.is_some(), confirmed, "{latest} {confirmations}");
+        }
     }
 
     #[tokio::test]
@@ -330,7 +402,7 @@ mod tests {
             asserter.push_failure_msg("lookup unavailable");
         }
 
-        let (_, status) = check_tx_status(&provider, hash, 0).await;
+        let (_, status) = check_tx_status(&provider, hash, 0, 1, &Default::default()).await;
         let err = match status {
             Ok(_) => panic!("transaction lookup errors should not be marked as dropped"),
             Err(err) => err.to_string(),
@@ -338,6 +410,24 @@ mod tests {
 
         assert!(err.contains("failed to check if transaction"));
         assert!(err.contains("lookup unavailable"));
+    }
+
+    #[tokio::test]
+    async fn check_tx_status_rejects_foreign_receipt() {
+        let hash = B256::repeat_byte(0x42);
+        let foreign = mock_receipt(B256::repeat_byte(0x99), true);
+        let asserter = Asserter::new();
+        let provider: RootProvider<Ethereum> =
+            ProviderBuilder::default().connect_mocked_client(asserter.clone());
+
+        // Receipt lookups while registering and polling, then the transaction lookup.
+        asserter.push_success(&foreign);
+        asserter.push_success(&foreign);
+        asserter.push_success(&None::<()>);
+
+        let (_, status) = check_tx_status(&provider, hash, 0, 1, &Default::default()).await;
+
+        assert!(matches!(status.unwrap(), TxStatus::Dropped));
     }
 
     /// Upper bound for the anvil-based `check_tx_status` tests, so a hang fails fast
@@ -361,7 +451,7 @@ mod tests {
         // guarantees the test fails fast if the watcher ever hangs again.
         let (returned_hash, status) = tokio::time::timeout(
             CHECK_TX_TIMEOUT,
-            check_tx_status::<Ethereum>(&provider, unknown_hash, 1),
+            check_tx_status::<Ethereum>(&provider, unknown_hash, 1, 1, &Default::default()),
         )
         .await
         .expect("check_tx_status hung on an unknown tx hash");
@@ -390,8 +480,7 @@ mod tests {
         let mut wallets = handle.dev_wallets();
         let from = wallets.next().unwrap().address();
         let to = wallets.next().unwrap().address();
-        let tx =
-            TransactionRequest::default().with_from(from).with_to(to).with_value(U256::from(1));
+        let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::ONE);
 
         let pending = signer_provider.send_transaction(tx).await.unwrap();
         let tx_hash = *pending.tx_hash();
@@ -402,7 +491,7 @@ mod tests {
         let watcher = tokio::spawn(async move {
             tokio::time::timeout(
                 CHECK_TX_TIMEOUT,
-                check_tx_status::<Ethereum>(&provider, tx_hash, 1),
+                check_tx_status::<Ethereum>(&provider, tx_hash, 1, 1, &Default::default()),
             )
             .await
         });
@@ -434,8 +523,7 @@ mod tests {
         let mut wallets = handle.dev_wallets();
         let from = wallets.next().unwrap().address();
         let to = wallets.next().unwrap().address();
-        let tx =
-            TransactionRequest::default().with_from(from).with_to(to).with_value(U256::from(1));
+        let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::ONE);
 
         // Send and mine the tx so a receipt is immediately available.
         let pending = signer_provider.send_transaction(tx).await.unwrap();
@@ -445,7 +533,7 @@ mod tests {
         let provider = signer_provider.root().clone();
         let (returned_hash, status) = tokio::time::timeout(
             CHECK_TX_TIMEOUT,
-            check_tx_status::<Ethereum>(&provider, tx_hash, 5),
+            check_tx_status::<Ethereum>(&provider, tx_hash, 5, 1, &Default::default()),
         )
         .await
         .expect("check_tx_status hung on a mined tx");
@@ -456,5 +544,35 @@ mod tests {
             matches!(status, TxStatus::Success(_)),
             "expected TxStatus::Success for a mined ETH transfer",
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn check_tx_status_waits_for_confirmations() {
+        let (api, handle) = anvil::spawn(anvil::NodeConfig::test().with_no_mining(true)).await;
+        let signer_provider =
+            ProviderBuilder::new().connect_http(handle.http_endpoint().parse().unwrap());
+
+        let mut wallets = handle.dev_wallets();
+        let from = wallets.next().unwrap().address();
+        let to = wallets.next().unwrap().address();
+        let tx = TransactionRequest::default().with_from(from).with_to(to).with_value(U256::ONE);
+
+        let pending = signer_provider.send_transaction(tx).await.unwrap();
+        let tx_hash = *pending.tx_hash();
+        api.mine_one().await.unwrap();
+
+        let provider = signer_provider.root().clone();
+        let mut watcher = tokio::spawn(async move {
+            check_tx_status::<Ethereum>(&provider, tx_hash, 5, 3, &Default::default()).await
+        });
+
+        assert!(tokio::time::timeout(Duration::from_millis(500), &mut watcher).await.is_err());
+
+        api.anvil_mine(Some(U256::from(2)), None).await.unwrap();
+        let (returned_hash, status) =
+            tokio::time::timeout(CHECK_TX_TIMEOUT, watcher).await.unwrap().unwrap();
+
+        assert_eq!(returned_hash, tx_hash);
+        assert!(matches!(status.unwrap(), TxStatus::Success(_)));
     }
 }

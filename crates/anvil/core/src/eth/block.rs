@@ -1,12 +1,12 @@
 use super::transaction::TransactionInfo;
-#[cfg(test)]
-use alloy_consensus::Header;
-use alloy_consensus::{BlockBody, EMPTY_OMMER_ROOT_HASH, proofs::calculate_transaction_root};
+use crate::eth::transaction::MaybeImpersonatedTransaction;
+use alloy_consensus::{
+    BlockBody, BlockHeader, EMPTY_OMMER_ROOT_HASH, Typed2718,
+    proofs::ordered_trie_root_with_encoder, transaction::RlpEcdsaEncodableTx,
+};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_network::Network;
 use foundry_primitives::{FoundryHeader, FoundryTxEnvelope};
-
-use crate::eth::transaction::MaybeImpersonatedTransaction;
 
 /// Type alias for a block containing potentially impersonated transactions.
 pub type Block<T = FoundryTxEnvelope, H = FoundryHeader> =
@@ -20,6 +20,34 @@ pub struct BlockInfo<N: Network> {
     pub receipts: Vec<N::ReceiptEnvelope>,
 }
 
+/// A transaction that can be encoded for inclusion in a block body.
+pub trait EncodableBlockTransaction: Encodable2718 {
+    /// Encodes the transaction in its canonical block-body form.
+    fn encode_2718_for_block(&self, out: &mut dyn bytes::BufMut);
+}
+
+impl EncodableBlockTransaction for FoundryTxEnvelope {
+    fn encode_2718_for_block(&self, out: &mut dyn bytes::BufMut) {
+        if let Self::Eip4844(tx) = self {
+            out.put_u8(self.ty());
+            tx.tx().tx().rlp_encode_signed(tx.signature(), out);
+        } else {
+            self.encode_2718(out);
+        }
+    }
+}
+
+/// Returns a block whose transactions use canonical block-body representations.
+pub fn canonical_block(mut block: Block) -> Block {
+    block.body.transactions = block
+        .body
+        .transactions
+        .into_iter()
+        .map(|tx| tx.map(FoundryTxEnvelope::into_canonical))
+        .collect();
+    block
+}
+
 /// Helper function to create a new block with Header and Anvil transactions, generic over the
 /// transaction envelope with a default of [`FoundryTxEnvelope`].
 ///
@@ -30,29 +58,78 @@ pub fn create_block<T, Tx>(
     transactions: impl IntoIterator<Item = T>,
 ) -> Block<Tx>
 where
-    Tx: Encodable2718,
+    Tx: EncodableBlockTransaction,
     T: Into<MaybeImpersonatedTransaction<Tx>>,
 {
     let transactions: Vec<_> = transactions.into_iter().map(Into::into).collect();
-    let transactions_root = calculate_transaction_root(&transactions);
+    let transactions_root = ordered_trie_root_with_encoder(&transactions, |tx, out| {
+        tx.as_ref().encode_2718_for_block(out)
+    });
 
     header.set_transactions_root(transactions_root);
     header.set_ommers_hash(EMPTY_OMMER_ROOT_HASH);
 
-    let body = BlockBody { transactions, ommers: Vec::new(), withdrawals: None };
+    let withdrawals = header.withdrawals_root().map(|_| Default::default());
+    let body = BlockBody { transactions, ommers: Vec::new(), withdrawals };
     Block::new(header, body)
 }
 
 #[cfg(test)]
 mod tests {
+
+    use alloy_consensus::{
+        BlobTransactionSidecar, BlobTransactionSidecarVariant, Header, SignableTransaction,
+        TxEip4844, TxEip4844Variant, proofs::calculate_transaction_root,
+    };
     use alloy_primitives::{
-        Address, B64, B256, Bloom, U256, b256,
+        Address, B64, B256, Bloom, Signature, U256, address, b256,
         hex::{self, FromHex},
     };
     use alloy_rlp::Decodable;
 
     use super::*;
-    use std::str::FromStr;
+
+    fn assert_blob_transaction_root(sidecar: BlobTransactionSidecarVariant) {
+        let tx = TxEip4844 {
+            chain_id: 1,
+            nonce: 0,
+            gas_limit: 21_000,
+            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: 1,
+            to: Address::ZERO,
+            value: U256::ZERO,
+            access_list: Default::default(),
+            blob_versioned_hashes: vec![B256::ZERO],
+            max_fee_per_blob_gas: 1,
+            input: Default::default(),
+        };
+        let signature = Signature::new(U256::ONE, U256::ONE, false);
+        let canonical = FoundryTxEnvelope::Eip4844(
+            TxEip4844Variant::TxEip4844(tx.clone()).into_signed(signature),
+        );
+        let pooled = FoundryTxEnvelope::Eip4844(
+            TxEip4844Variant::TxEip4844WithSidecar(tx.with_sidecar(sidecar)).into_signed(signature),
+        );
+
+        let canonical_root = calculate_transaction_root(&[canonical]);
+        let pooled_root = calculate_transaction_root(std::slice::from_ref(&pooled));
+        let block = create_block(FoundryHeader::default(), [pooled]);
+
+        assert_ne!(canonical_root, pooled_root);
+        assert_eq!(block.header.transactions_root(), canonical_root);
+    }
+
+    #[test]
+    fn blob_transaction_root_uses_canonical_encoding() {
+        assert_blob_transaction_root(BlobTransactionSidecarVariant::Eip4844(
+            BlobTransactionSidecar::new(
+                vec![Default::default()],
+                vec![Default::default()],
+                vec![Default::default()],
+            ),
+        ));
+        assert_blob_transaction_root(BlobTransactionSidecarVariant::Eip7594(Default::default()));
+    }
 
     #[test]
     fn header_rlp_roundtrip() {
@@ -100,12 +177,12 @@ mod tests {
         let expected = hex::decode("f901f9a00000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000940000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000b90100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008208ae820d0582115c8215b3821a0a827788a00000000000000000000000000000000000000000000000000000000000000000880000000000000000").unwrap();
         let mut data = vec![];
         let header = Header {
-            parent_hash: B256::from_str("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
-            ommers_hash: B256::from_str("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
-            beneficiary: Address::from_str("0000000000000000000000000000000000000000").unwrap(),
-            state_root: B256::from_str("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
-            transactions_root: B256::from_str("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
-            receipts_root: B256::from_str("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
+            parent_hash: B256::ZERO,
+            ommers_hash: B256::ZERO,
+            beneficiary: Address::ZERO,
+            state_root: B256::ZERO,
+            transactions_root: B256::ZERO,
+            receipts_root: B256::ZERO,
             logs_bloom: Bloom::from_hex("00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000").unwrap(),
             difficulty: U256::from(2222),
             number: 0xd05u64,
@@ -113,7 +190,7 @@ mod tests {
             gas_used: 0x15b3u64,
             timestamp: 0x1a0au64,
             extra_data: hex::decode("7788").unwrap().into(),
-            mix_hash: B256::from_str("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
+            mix_hash: B256::ZERO,
             withdrawals_root: None,
             blob_gas_used: None,
             excess_blob_gas: None,
@@ -135,12 +212,12 @@ mod tests {
     fn test_decode_block_header() {
         let data = hex::decode("f901f9a00000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000940000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000b90100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008208ae820d0582115c8215b3821a0a827788a00000000000000000000000000000000000000000000000000000000000000000880000000000000000").unwrap();
         let expected = Header {
-            parent_hash: B256::from_str("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
-            ommers_hash: B256::from_str("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
-            beneficiary: Address::from_str("0000000000000000000000000000000000000000").unwrap(),
-            state_root: B256::from_str("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
-            transactions_root: B256::from_str("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
-            receipts_root: B256::from_str("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
+            parent_hash: B256::ZERO,
+            ommers_hash: B256::ZERO,
+            beneficiary: Address::ZERO,
+            state_root: B256::ZERO,
+            transactions_root: B256::ZERO,
+            receipts_root: B256::ZERO,
             logs_bloom: <[u8; 256]>::from_hex("00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000").unwrap().into(),
             difficulty: U256::from(2222),
             number: 0xd05u64,
@@ -148,7 +225,7 @@ mod tests {
             gas_used: 0x15b3u64,
             timestamp: 0x1a0au64,
             extra_data: hex::decode("7788").unwrap().into(),
-            mix_hash: B256::from_str("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
+            mix_hash: B256::ZERO,
             nonce: B64::ZERO,
             withdrawals_root: None,
             blob_gas_used: None,
@@ -169,12 +246,12 @@ mod tests {
         let expected_hash =
             b256!("0x6a251c7c3c5dca7b42407a3752ff48f3bbca1fab7f9868371d9918daf1988d1f");
         let header = Header {
-            parent_hash: B256::from_str("e0a94a7a3c9617401586b1a27025d2d9671332d22d540e0af72b069170380f2a").unwrap(),
-            ommers_hash: B256::from_str("1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347").unwrap(),
-            beneficiary: Address::from_str("ba5e000000000000000000000000000000000000").unwrap(),
-            state_root: B256::from_str("ec3c94b18b8a1cff7d60f8d258ec723312932928626b4c9355eb4ab3568ec7f7").unwrap(),
-            transactions_root: B256::from_str("50f738580ed699f0469702c7ccc63ed2e51bc034be9479b7bff4e68dee84accf").unwrap(),
-            receipts_root: B256::from_str("29b0562f7140574dd0d50dee8a271b22e1a0a7b78fca58f7c60370d8317ba2a9").unwrap(),
+            parent_hash: b256!("e0a94a7a3c9617401586b1a27025d2d9671332d22d540e0af72b069170380f2a"),
+            ommers_hash: b256!("1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347"),
+            beneficiary: address!("ba5e000000000000000000000000000000000000"),
+            state_root: b256!("ec3c94b18b8a1cff7d60f8d258ec723312932928626b4c9355eb4ab3568ec7f7"),
+            transactions_root: b256!("50f738580ed699f0469702c7ccc63ed2e51bc034be9479b7bff4e68dee84accf"),
+            receipts_root: b256!("29b0562f7140574dd0d50dee8a271b22e1a0a7b78fca58f7c60370d8317ba2a9"),
             logs_bloom: Bloom::from_hex("00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000").unwrap(),
             difficulty: U256::from(0x020000),
             number: 1u64,
@@ -182,7 +259,7 @@ mod tests {
             gas_used: U256::from(0x015534).to::<u64>(),
             timestamp: 0x079e,
             extra_data: hex::decode("42").unwrap().into(),
-            mix_hash: B256::from_str("0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
+            mix_hash: B256::ZERO,
             nonce: B64::ZERO,
             base_fee_per_gas: Some(875),
             withdrawals_root: None,
@@ -212,5 +289,18 @@ mod tests {
 
         // check that length of encoding is the same as the output of `length`
         assert_eq!(block.length(), encoded.len());
+    }
+
+    #[test]
+    fn created_block_preserves_withdrawals_commitment() {
+        for withdrawals_root in [None, Some(alloy_consensus::EMPTY_ROOT_HASH)] {
+            let header =
+                Header { base_fee_per_gas: Some(1), withdrawals_root, ..Default::default() };
+            let block = create_block::<FoundryTxEnvelope, _>(header.into(), []);
+            assert_eq!(block.body.calculate_withdrawals_root(), withdrawals_root);
+            let encoded = alloy_rlp::encode(&block);
+            let decoded = <Block>::decode(&mut encoded.as_slice()).unwrap();
+            assert_eq!(decoded.body.withdrawals, block.body.withdrawals);
+        }
     }
 }

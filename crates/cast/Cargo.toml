@@ -64,11 +64,18 @@ alloy-eips.workspace = true
 tempo-alloy.workspace = true
 tempo-contracts.workspace = true
 tempo-primitives.workspace = true
-alloy-evm.workspace = true
+
+# Base
+base-common-network = { workspace = true, optional = true, features = ["serde", "std"] }
 
 op-alloy-consensus = { workspace = true, features = ["k256"], optional = true }
 op-alloy-flz = { workspace = true, optional = true }
 op-alloy-network = { workspace = true, optional = true }
+
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+hkdf = "0.12"
+k256.workspace = true
+sha2 = "0.10"
 
 chrono.workspace = true
 eyre.workspace = true
@@ -77,7 +84,8 @@ revm = { workspace = true, features = ["optional_balance_check"] }
 rand.workspace = true
 rand_08.workspace = true
 rayon.workspace = true
-serde_json.workspace = true
+reqwest.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serde.workspace = true
 
 # bin
@@ -86,7 +94,6 @@ foundry-cli.workspace = true
 clap = { version = "4", features = ["derive", "env", "unicode", "wrap_help"] }
 clap_complete.workspace = true
 comfy-table.workspace = true
-dunce.workspace = true
 itertools.workspace = true
 regex = { workspace = true, default-features = false }
 rpassword = "7"
@@ -109,14 +116,19 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
 ] }
 
+[target.'cfg(unix)'.dev-dependencies]
+rexpect.workspace = true
+
 [dev-dependencies]
 alloy-hardforks.workspace = true
 alloy-serde.workspace = true
+axum.workspace = true
 dirs.workspace = true
 anvil.workspace = true
 foundry-test-utils.workspace = true
 tempo-hardfork.workspace = true
 path-slash.workspace = true
+reqwest.workspace = true
 tower.workspace = true
 
 [features]
@@ -128,6 +140,25 @@ tracy-allocator = ["foundry-cli/tracy-allocator"]
 aws-kms = ["foundry-wallets/aws-kms"]
 gcp-kms = ["foundry-wallets/gcp-kms"]
 turnkey = ["foundry-wallets/turnkey"]
+touch-id = ["foundry-wallets/touch-id"]
+monad = [
+    "anvil/monad",
+    "foundry-common/monad",
+    "foundry-config/monad",
+    "foundry-evm-networks/monad",
+    "foundry-evm/monad",
+    "foundry-cli/monad",
+]
+base = [
+    "anvil/base",
+    "dep:base-common-network",
+    "dep:op-alloy-flz",
+    "foundry-common/base",
+    "foundry-debugger/base",
+    "foundry-evm/base",
+    "foundry-evm-networks/base",
+    "foundry-cli/base",
+]
 optimism = [
     "dep:op-alloy-flz",
     "dep:op-alloy-consensus",

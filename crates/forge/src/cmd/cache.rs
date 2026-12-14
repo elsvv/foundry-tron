@@ -57,6 +57,11 @@ impl CleanArgs {
     pub fn run(self) -> Result<()> {
         let Self { chains, blocks, etherscan } = self;
 
+        eyre::ensure!(
+            blocks.is_empty() || !chains.iter().any(|chain| matches!(chain, ChainOrAll::All)),
+            "--blocks requires explicit chains and cannot be used with 'all'"
+        );
+
         for chain_or_all in chains {
             match chain_or_all {
                 ChainOrAll::NamedChain(chain) => {
@@ -160,7 +165,8 @@ pub struct ChainOrAllValueParser {
 
 impl Default for ChainOrAllValueParser {
     fn default() -> Self {
-        Self { inner: possible_chains() }
+        let inner = Some(&"all").into_iter().chain(NamedChain::VARIANT_NAMES).into();
+        Self { inner }
     }
 }
 
@@ -180,10 +186,6 @@ impl TypedValueParser for ChainOrAllValueParser {
             )
         })
     }
-}
-
-fn possible_chains() -> PossibleValuesParser {
-    Some(&"all").into_iter().chain(NamedChain::VARIANT_NAMES).into()
 }
 
 #[cfg(test)]

@@ -2,20 +2,20 @@
 
 use crate::{
     constants::{CHEATCODE_ADDRESS, HARDHAT_CONSOLE_ADDRESS},
-    traces::{CallTraceArena, CallTraceDecoder, CallTraceNode, DecodedCallData},
+    traces::{CallTraceArena, CallTraceDecoder, CallTraceNode},
 };
 use alloy_primitives::{
     Address,
     map::{HashMap, HashSet},
 };
 use comfy_table::{
-    Cell, CellAlignment, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::ASCII_MARKDOWN,
+    Cell, CellAlignment, Color, Table,
+    presets::{ASCII_FULL, ASCII_MARKDOWN},
 };
-use foundry_common::{TestFunctionExt, calc, shell};
+use foundry_common::{TestFunctionExt, calc, get_contract_name, shell};
 use foundry_config::TronConfig;
 use foundry_evm::{core::evm::tron::subtree_energy_penalty, traces::CallKind};
 use foundry_tron_provider::{TxOptions, estimate_call_bandwidth, estimate_create_bandwidth};
-
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::BTreeMap, fmt::Display};
@@ -36,6 +36,9 @@ pub struct GasReport {
     /// byte-identical.
     #[serde(skip)]
     tron: Option<TronReport>,
+    /// Additional network-specific cheatcode addresses omitted from reports.
+    #[serde(skip)]
+    extra_cheatcode_addresses: HashSet<Address>,
     /// All contracts that were analyzed grouped by their identifier
     /// ``test/Counter.t.sol:CounterTest
     pub contracts: BTreeMap<String, ContractInfo>,
@@ -70,11 +73,19 @@ impl GasReport {
         report_for: impl IntoIterator<Item = String>,
         ignore: impl IntoIterator<Item = String>,
         include_tests: bool,
+        extra_cheatcode_addresses: impl IntoIterator<Item = Address>,
     ) -> Self {
         let report_for = report_for.into_iter().collect::<HashSet<_>>();
-        let ignore = ignore.into_iter().collect::<HashSet<_>>();
         let report_any = report_for.is_empty() || report_for.contains("*");
-        Self { report_any, report_for, ignore, include_tests, ..Default::default() }
+        Self {
+            report_any,
+            report_for,
+            ignore: ignore.into_iter().collect(),
+            include_tests,
+            tron: None,
+            extra_cheatcode_addresses: extra_cheatcode_addresses.into_iter().collect(),
+            contracts: BTreeMap::new(),
+        }
     }
 
     /// Enables Tron energy/bandwidth reporting using the `[tron]` config: the existing gas column
@@ -175,6 +186,12 @@ impl GasReport {
         self.report_any || self.report_for.contains(contract_name)
     }
 
+    fn is_internal_address(&self, address: Address) -> bool {
+        address == CHEATCODE_ADDRESS
+            || address == HARDHAT_CONSOLE_ADDRESS
+            || self.extra_cheatcode_addresses.contains(&address)
+    }
+
     /// Analyzes the given traces and generates a gas report.
     pub async fn analyze(
         &mut self,
@@ -184,7 +201,20 @@ impl GasReport {
         for arena in arenas {
             let nodes = arena.nodes();
             for node in nodes {
-                self.analyze_node(node, nodes, decoder).await;
+                // `vm.deployCode` runs its create one level below the cheatcode call.
+                let deploy_code = match node.parent.map(|parent| &nodes[parent].trace) {
+                    Some(parent)
+                        if node.trace.kind.is_any_create()
+                            && parent.address == CHEATCODE_ADDRESS =>
+                    {
+                        decoder
+                            .decode_function_signature(parent)
+                            .await
+                            .is_some_and(|signature| signature.starts_with("deployCode("))
+                    }
+                    _ => false,
+                };
+                self.analyze_node(node, nodes, deploy_code, decoder).await;
             }
         }
     }
@@ -193,23 +223,21 @@ impl GasReport {
         &mut self,
         node: &CallTraceNode,
         nodes: &[CallTraceNode],
+        deploy_code: bool,
         decoder: &CallTraceDecoder,
     ) {
         let trace = &node.trace;
-
-        if trace.address == CHEATCODE_ADDRESS || trace.address == HARDHAT_CONSOLE_ADDRESS {
+        if self.is_internal_address(trace.address) {
             return;
         }
-
-        let Some(name) = decoder.contracts.get(&node.trace.address) else { return };
-        let contract_name = name.rsplit(':').next().unwrap_or(name);
-
+        let Some(name) = decoder.contracts.get(&trace.address) else { return };
+        let contract_name = get_contract_name(name);
         if !self.should_report(contract_name) {
             return;
         }
+
         let contract_info = self.contracts.entry(name.clone()).or_default();
         let is_create_call = trace.kind.is_any_create();
-
         // Record contract deployment size and, on Tron, the deploy transaction's bandwidth. Both
         // are taken here (before the top-level guard) since they describe the init code (=
         // trace.data, the `CreateSmartContract.bytecode`) rather than execution, mirroring
@@ -243,18 +271,18 @@ impl GasReport {
 
         // Only include top-level calls which account for calldata and base (21.000) cost.
         // Only include Calls and Creates as only these calls are isolated in inspector.
-        if trace.depth > 1 && (trace.kind == CallKind::Call || is_create_call) {
+        // Report a `vm.deployCode` create at the depth of the cheatcode call, as a native create.
+        let depth = trace.depth - usize::from(deploy_code);
+        if depth > 1 && (trace.kind == CallKind::Call || is_create_call) {
             return;
         }
-
-        let decoded = || decoder.decode_function(&node.trace);
 
         if is_create_call {
             trace!(contract_name, "adding create gas info");
             contract_info.gas = trace.gas_used;
-        } else if let Some(DecodedCallData { signature, .. }) = decoded().await.call_data {
+        } else if let Some(signature) = decoder.decode_function_signature(trace).await {
             let name = signature.split('(').next().unwrap();
-            // ignore any test/setup functions
+            // Ignore any test/setup functions.
             if self.include_tests || !name.test_function_kind().is_known() {
                 trace!(contract_name, signature, "adding gas info");
                 let gas_info = contract_info
@@ -292,241 +320,203 @@ impl GasReport {
     #[must_use]
     pub fn finalize(mut self) -> Self {
         trace!("finalizing gas report");
-        for contract in self.contracts.values_mut() {
-            for sigs in contract.functions.values_mut() {
-                for func in sigs.values_mut() {
-                    func.frames.sort_unstable();
-                    func.min = func.frames.first().copied().unwrap_or_default();
-                    func.max = func.frames.last().copied().unwrap_or_default();
-                    func.mean = calc::mean(&func.frames);
-                    func.median = calc::median_sorted(&func.frames);
-                    func.calls = func.frames.len() as u64;
+        for func in self
+            .contracts
+            .values_mut()
+            .flat_map(|c| c.functions.values_mut().flat_map(|s| s.values_mut()))
+        {
+            func.frames.sort_unstable();
+            func.min = func.frames.first().copied().unwrap_or_default();
+            func.max = func.frames.last().copied().unwrap_or_default();
+            func.mean = calc::mean(&func.frames);
+            func.median = calc::median_sorted(&func.frames);
+            func.calls = func.frames.len() as u64;
 
-                    // Tron: same statistics over the per-frame bandwidth estimates.
-                    if !func.bandwidth_frames.is_empty() {
-                        func.bandwidth_frames.sort_unstable();
-                        func.bandwidth = Some(BandwidthStats {
-                            min: func.bandwidth_frames.first().copied().unwrap_or_default(),
-                            max: func.bandwidth_frames.last().copied().unwrap_or_default(),
-                            mean: calc::mean(&func.bandwidth_frames),
-                            median: calc::median_sorted(&func.bandwidth_frames),
-                        });
-                    }
+            // Tron: same statistics over the per-frame bandwidth estimates.
+            if !func.bandwidth_frames.is_empty() {
+                func.bandwidth_frames.sort_unstable();
+                func.bandwidth = Some(BandwidthStats {
+                    min: func.bandwidth_frames.first().copied().unwrap_or_default(),
+                    max: func.bandwidth_frames.last().copied().unwrap_or_default(),
+                    mean: calc::mean(&func.bandwidth_frames),
+                    median: calc::median_sorted(&func.bandwidth_frames),
+                });
+            }
 
-                    // Tron TIP-491: same statistics over the per-frame dynamic-energy penalties.
-                    // Only populated on a fork run, so a non-fork report keeps `energy_penalty`
-                    // `None` and its output byte-identical.
-                    if !func.penalty_frames.is_empty() {
-                        func.penalty_frames.sort_unstable();
-                        func.energy_penalty = Some(PenaltyStats {
-                            min: func.penalty_frames.first().copied().unwrap_or_default(),
-                            max: func.penalty_frames.last().copied().unwrap_or_default(),
-                            mean: calc::mean(&func.penalty_frames),
-                            median: calc::median_sorted(&func.penalty_frames),
-                        });
-                    }
-                }
+            // Tron TIP-491: same statistics over the per-frame dynamic-energy penalties.
+            // Only populated on a fork run, so a non-fork report keeps `energy_penalty`
+            // `None` and its output byte-identical.
+            if !func.penalty_frames.is_empty() {
+                func.penalty_frames.sort_unstable();
+                func.energy_penalty = Some(PenaltyStats {
+                    min: func.penalty_frames.first().copied().unwrap_or_default(),
+                    max: func.penalty_frames.last().copied().unwrap_or_default(),
+                    mean: calc::mean(&func.penalty_frames),
+                    median: calc::median_sorted(&func.penalty_frames),
+                });
             }
         }
         self
+    }
+
+    /// Contracts with at least one recorded function call.
+    fn reported_contracts(&self) -> impl Iterator<Item = (&String, &ContractInfo)> {
+        self.contracts.iter().filter(|(name, contract)| {
+            if contract.functions.is_empty() {
+                trace!(name, "gas report contract without functions");
+            }
+            !contract.functions.is_empty()
+        })
     }
 }
 
 impl Display for GasReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
         if shell::is_json() {
-            writeln!(f, "{}", self.format_json_output())?;
-        } else {
-            for (name, contract) in &self.contracts {
-                if contract.functions.is_empty() {
-                    trace!(name, "gas report contract without functions");
-                    continue;
-                }
-
-                let table = self.format_table_output(contract, name);
-                writeln!(f, "\n{table}")?;
-            }
+            return writeln!(f, "{}", self.format_json_output());
         }
-
+        let is_tron = self.tron.is_some();
+        let has_penalty = self.tron.as_ref().is_some_and(|tron| !tron.factors.is_empty());
+        for (name, contract) in self.reported_contracts() {
+            writeln!(f, "\n{}", format_table_output(contract, name, is_tron, has_penalty))?;
+        }
         Ok(())
     }
 }
 
 impl GasReport {
     fn format_json_output(&self) -> String {
-        serde_json::to_string(
-            &self
-                .contracts
-                .iter()
-                .filter_map(|(name, contract)| {
-                    if contract.functions.is_empty() {
-                        trace!(name, "gas report contract without functions");
-                        return None;
-                    }
-
-                    let functions = contract
-                        .functions
-                        .values()
-                        .flat_map(|sigs| {
-                            sigs.iter().map(|(sig, gas_info)| {
-                                let display_name = sig.replace(':', "");
-                                (display_name, gas_info)
-                            })
-                        })
-                        .collect::<BTreeMap<_, _>>();
-
-                    // On Tron the "gas" values are energy; the extra "bandwidth" keys (deployment
-                    // and per-function, via GasInfo's skipped-when-None field) are emitted only on
-                    // the Tron path, so EVM `--gas-report --json` output stays byte-identical.
-                    let mut deployment = json!({
-                        "gas": contract.gas,
-                        "size": contract.size,
-                    });
-                    if let Some(bandwidth) = contract.deployment_bandwidth {
-                        deployment["bandwidth"] = json!(bandwidth);
-                    }
-                    // Tron TIP-491 deployment penalty, present only on a fork run so the EVM and
-                    // non-fork-Tron JSON stays byte-identical (`skip_serializing_if` analog).
-                    if let Some(penalty) = contract.deployment_penalty {
-                        deployment["energy_penalty"] = json!(penalty);
-                    }
-
-                    Some(json!({
-                        "contract": name,
-                        "deployment": deployment,
-                        "functions": functions,
-                    }))
+        let contracts = self
+            .reported_contracts()
+            .map(|(name, contract)| {
+                let functions = contract
+                    .functions
+                    .values()
+                    .flat_map(|sigs| sigs.iter().map(|(sig, info)| (sig.replace(':', ""), info)))
+                    .collect::<BTreeMap<_, _>>();
+                // On Tron the "gas" values are energy; the extra "bandwidth" keys (deployment
+                // and per-function, via GasInfo's skipped-when-None field) are emitted only on
+                // the Tron path, so EVM `--gas-report --json` output stays byte-identical.
+                let mut deployment = json!({
+                    "gas": contract.gas,
+                    "size": contract.size,
+                });
+                if let Some(bandwidth) = contract.deployment_bandwidth {
+                    deployment["bandwidth"] = json!(bandwidth);
+                }
+                // Tron TIP-491 deployment penalty, present only on a fork run so the EVM and
+                // non-fork-Tron JSON stays byte-identical (`skip_serializing_if` analog).
+                if let Some(penalty) = contract.deployment_penalty {
+                    deployment["energy_penalty"] = json!(penalty);
+                }
+                json!({
+                    "contract": name,
+                    "deployment": deployment,
+                    "functions": functions,
                 })
-                .collect::<Vec<_>>(),
-        )
-        .unwrap()
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_string(&contracts).unwrap()
+    }
+}
+
+fn format_table_output(
+    contract: &ContractInfo,
+    name: &str,
+    is_tron: bool,
+    has_penalty: bool,
+) -> Table {
+    let num = |value: &dyn Display, color: Option<Color>| {
+        let cell = Cell::new(value.to_string()).set_alignment(CellAlignment::Right);
+        match color {
+            Some(color) => cell.fg(color),
+            None => cell,
+        }
+    };
+
+    let mut table = Table::new();
+    if shell::is_markdown() {
+        table.load_style(ASCII_MARKDOWN);
+    } else {
+        table.load_style(ASCII_FULL.with_rounded_corners());
     }
 
-    fn format_table_output(&self, contract: &ContractInfo, name: &str) -> Table {
-        let mut table = Table::new();
-        if shell::is_markdown() {
-            table.load_preset(ASCII_MARKDOWN);
-        } else {
-            table.apply_modifier(UTF8_ROUND_CORNERS);
-        }
+    // Tron layout decision: keep the EVM table byte-identical and, on the Tron path, (1)
+    // relabel "Deployment Cost" -> "Deployment Energy" (`trace.gas_used` is TVM energy
+    // there) and (2) append a bandwidth (bytes) block — a "Deployment Bandwidth" cell
+    // and four "Bandwidth {Min,Avg,Median,Max}" columns after the energy columns.
+    table.set_header(vec![Cell::new(format!("{name} Contract")).fg(Color::Magenta)]);
 
-        // Tron layout decision: keep the EVM table byte-identical and, on the Tron path, (1)
-        // relabel "Deployment Cost" -> "Deployment Energy" (`trace.gas_used` is TVM energy
-        // there) and (2) append a bandwidth (bytes) block — a "Deployment Bandwidth" cell
-        // and four "Bandwidth {Min,Avg,Median,Max}" columns after the energy columns. Extra
-        // columns (not a second row block) keep every function on one line and
-        // machine-diffable in snapshots.
-        let is_tron = self.tron.is_some();
-        // The TIP-491 dynamic-energy penalty columns appear only when a factor map was fetched (a
-        // fork run with `dynamic_energy` on); a non-fork run has an empty map and the table stays
-        // byte-identical to the base energy/bandwidth layout.
-        let has_penalty = self.tron.as_ref().is_some_and(|tron| !tron.factors.is_empty());
+    let mut deployment_header = vec![
+        Cell::new(if is_tron { "Deployment Energy" } else { "Deployment Cost" }).fg(Color::Cyan),
+        Cell::new("Deployment Size").fg(Color::Cyan),
+    ];
+    let mut deployment_row = vec![num(&contract.gas, None), num(&contract.size, None)];
+    if is_tron {
+        deployment_header.push(Cell::new("Deployment Bandwidth").fg(Color::Cyan));
+        deployment_row.push(num(&contract.deployment_bandwidth.unwrap_or_default(), None));
+    }
+    if has_penalty {
+        deployment_header.push(Cell::new("Deployment Penalty").fg(Color::Cyan));
+        deployment_row.push(num(&contract.deployment_penalty.unwrap_or_default(), None));
+    }
+    table.add_row(deployment_header);
+    table.add_row(deployment_row);
 
-        table.set_header(vec![Cell::new(format!("{name} Contract")).fg(Color::Magenta)]);
+    // Add a blank row to separate deployment info from function info.
+    table.add_row(vec![Cell::new("")]);
 
-        let mut deployment_header = vec![
-            Cell::new(if is_tron { "Deployment Energy" } else { "Deployment Cost" })
-                .fg(Color::Cyan),
-            Cell::new("Deployment Size").fg(Color::Cyan),
-        ];
-        let mut deployment_row = vec![
-            Cell::new(contract.gas.to_string()).set_alignment(CellAlignment::Right),
-            Cell::new(contract.size.to_string()).set_alignment(CellAlignment::Right),
-        ];
-        if is_tron {
-            deployment_header.push(Cell::new("Deployment Bandwidth").fg(Color::Cyan));
-            deployment_row.push(
-                Cell::new(contract.deployment_bandwidth.unwrap_or_default().to_string())
-                    .set_alignment(CellAlignment::Right),
-            );
-        }
-        if has_penalty {
-            deployment_header.push(Cell::new("Deployment Penalty").fg(Color::Cyan));
-            deployment_row.push(
-                Cell::new(contract.deployment_penalty.unwrap_or_default().to_string())
-                    .set_alignment(CellAlignment::Right),
-            );
-        }
-        table.add_row(deployment_header);
-        table.add_row(deployment_row);
+    let mut function_header = vec![
+        Cell::new("Function Name"),
+        Cell::new("Min").fg(Color::Green),
+        Cell::new("Avg").fg(Color::Yellow),
+        Cell::new("Median").fg(Color::Yellow),
+        Cell::new("Max").fg(Color::Red),
+        Cell::new("# Calls").fg(Color::Cyan),
+    ];
+    if is_tron {
+        function_header.extend([
+            Cell::new("Bandwidth Min").fg(Color::Green),
+            Cell::new("Bandwidth Avg").fg(Color::Yellow),
+            Cell::new("Bandwidth Median").fg(Color::Yellow),
+            Cell::new("Bandwidth Max").fg(Color::Red),
+        ]);
+    }
+    if has_penalty {
+        function_header.push(Cell::new("Penalty Avg").fg(Color::Yellow));
+    }
+    table.add_row(function_header);
 
-        // Add a blank row to separate deployment info from function info.
-        table.add_row(vec![Cell::new("")]);
+    for (fname, sigs) in &contract.functions {
+        for (sig, gas_info) in sigs {
+            // Show function signature if overloaded else display function name.
+            let display_name = if sigs.len() == 1 { fname.clone() } else { sig.replace(':', "") };
 
-        let mut function_header = vec![
-            Cell::new("Function Name"),
-            Cell::new("Min").fg(Color::Green),
-            Cell::new("Avg").fg(Color::Yellow),
-            Cell::new("Median").fg(Color::Yellow),
-            Cell::new("Max").fg(Color::Red),
-            Cell::new("# Calls").fg(Color::Cyan),
-        ];
-        if is_tron {
-            function_header.extend([
-                Cell::new("Bandwidth Min").fg(Color::Green),
-                Cell::new("Bandwidth Avg").fg(Color::Yellow),
-                Cell::new("Bandwidth Median").fg(Color::Yellow),
-                Cell::new("Bandwidth Max").fg(Color::Red),
-            ]);
-        }
-        if has_penalty {
-            function_header.push(Cell::new("Penalty Avg").fg(Color::Yellow));
-        }
-        table.add_row(function_header);
-
-        for (fname, sigs) in &contract.functions {
-            for (sig, gas_info) in sigs {
-                // Show function signature if overloaded else display function name.
-                let display_name =
-                    if sigs.len() == 1 { fname.clone() } else { sig.replace(':', "") };
-
-                let mut row = vec![
-                    Cell::new(display_name),
-                    Cell::new(gas_info.min.to_string())
-                        .fg(Color::Green)
-                        .set_alignment(CellAlignment::Right),
-                    Cell::new(gas_info.mean.to_string())
-                        .fg(Color::Yellow)
-                        .set_alignment(CellAlignment::Right),
-                    Cell::new(gas_info.median.to_string())
-                        .fg(Color::Yellow)
-                        .set_alignment(CellAlignment::Right),
-                    Cell::new(gas_info.max.to_string())
-                        .fg(Color::Red)
-                        .set_alignment(CellAlignment::Right),
-                    Cell::new(gas_info.calls.to_string()).set_alignment(CellAlignment::Right),
-                ];
-                if is_tron {
-                    let bandwidth = gas_info.bandwidth.clone().unwrap_or_default();
-                    row.extend([
-                        Cell::new(bandwidth.min.to_string())
-                            .fg(Color::Green)
-                            .set_alignment(CellAlignment::Right),
-                        Cell::new(bandwidth.mean.to_string())
-                            .fg(Color::Yellow)
-                            .set_alignment(CellAlignment::Right),
-                        Cell::new(bandwidth.median.to_string())
-                            .fg(Color::Yellow)
-                            .set_alignment(CellAlignment::Right),
-                        Cell::new(bandwidth.max.to_string())
-                            .fg(Color::Red)
-                            .set_alignment(CellAlignment::Right),
-                    ]);
-                }
-                if has_penalty {
-                    let penalty = gas_info.energy_penalty.clone().unwrap_or_default();
-                    row.push(
-                        Cell::new(penalty.mean.to_string())
-                            .fg(Color::Yellow)
-                            .set_alignment(CellAlignment::Right),
-                    );
-                }
-                table.add_row(row);
+            let mut row = vec![
+                Cell::new(display_name),
+                num(&gas_info.min, Some(Color::Green)),
+                num(&gas_info.mean, Some(Color::Yellow)),
+                num(&gas_info.median, Some(Color::Yellow)),
+                num(&gas_info.max, Some(Color::Red)),
+                num(&gas_info.calls, None),
+            ];
+            if is_tron {
+                let bandwidth = gas_info.bandwidth.clone().unwrap_or_default();
+                row.extend([
+                    num(&bandwidth.min, Some(Color::Green)),
+                    num(&bandwidth.mean, Some(Color::Yellow)),
+                    num(&bandwidth.median, Some(Color::Yellow)),
+                    num(&bandwidth.max, Some(Color::Red)),
+                ]);
             }
+            if has_penalty {
+                let penalty = gas_info.energy_penalty.clone().unwrap_or_default();
+                row.push(num(&penalty.mean, Some(Color::Yellow)));
+            }
+            table.add_row(row);
         }
-
-        table
     }
+    table
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -588,4 +578,19 @@ pub struct PenaltyStats {
     pub mean: u64,
     pub median: u64,
     pub max: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use foundry_evm::constants::MONAD_CHEATCODE_ADDRESS;
+
+    #[test]
+    fn network_cheatcode_addresses_are_opt_in() {
+        let ethereum = GasReport::new([], [], false, []);
+        assert!(!ethereum.is_internal_address(MONAD_CHEATCODE_ADDRESS));
+
+        let monad = GasReport::new([], [], false, [MONAD_CHEATCODE_ADDRESS]);
+        assert!(monad.is_internal_address(MONAD_CHEATCODE_ADDRESS));
+    }
 }

@@ -21,6 +21,7 @@ pub enum Fixture {
     Solady,
     Angstrom,
     Farcaster,
+    FoundryXor,
     Generic,
 }
 
@@ -33,6 +34,8 @@ impl Fixture {
         } else if org.eq_ignore_ascii_case("farcasterxyz") && repo.eq_ignore_ascii_case("contracts")
         {
             Self::Farcaster
+        } else if org.eq_ignore_ascii_case("foundry-rs") && repo.eq_ignore_ascii_case("foundry") {
+            Self::FoundryXor
         } else {
             Self::Generic
         }
@@ -43,6 +46,7 @@ impl Fixture {
             "{PREFIX} {}",
             match self {
                 Self::Angstrom => "forge build --root contracts",
+                Self::FoundryXor => "forge build --root benches/fixtures/symbolic/xor",
                 _ => "forge build",
             }
         )
@@ -58,6 +62,9 @@ impl Fixture {
             ),
             Self::Farcaster => format!(
                 "{PREFIX} forge test --symbolic --json --symbolic-timeout 5 --match-path '{FARCASTER_PATH}' --match-test 'check_'"
+            ),
+            Self::FoundryXor => format!(
+                "{PREFIX} forge test --root benches/fixtures/symbolic/xor --symbolic --json"
             ),
             Self::Generic => format!("{PREFIX} forge test --symbolic --json"),
         }
@@ -76,7 +83,7 @@ impl Overlay {
         }
         let path = root.join(FARCASTER_PATH);
         if path.exists() {
-            eyre::bail!("refusing to overwrite existing {}", path.display())
+            eyre::bail!("refusing to overwrite existing {}", path.display());
         }
         if let Err(write_err) = fs::write(&path, FARCASTER_TEST) {
             if let Err(cleanup_err) = fs::remove_file(&path)
@@ -85,7 +92,7 @@ impl Overlay {
                 eyre::bail!(
                     "failed to install Farcaster symbolic fixture: {write_err}; failed to remove partially written {}: {cleanup_err}",
                     path.display()
-                )
+                );
             }
             return Err(write_err).wrap_err("failed to install Farcaster symbolic fixture");
         }
@@ -239,7 +246,7 @@ pub fn parse(stdout: &[u8]) -> Result<ParsedRun> {
             let (stats, status) = if stable {
                 let Some(symbolic) = result.get("symbolic") else { continue };
                 if symbolic.get("schema_version").and_then(Value::as_u64) != Some(1) {
-                    eyre::bail!("unknown or missing symbolic schema_version")
+                    eyre::bail!("unknown or missing symbolic schema_version");
                 }
                 let status = symbolic
                     .get("status")
@@ -249,7 +256,9 @@ pub fn parse(stdout: &[u8]) -> Result<ParsedRun> {
                     "pass" => OutcomeStatus::Passed,
                     "fail_counterexample" => OutcomeStatus::Failed,
                     "incomplete" => OutcomeStatus::Incomplete,
-                    _ => eyre::bail!("unknown symbolic.status {status}"),
+                    _ => {
+                        eyre::bail!("unknown symbolic.status {status}");
+                    }
                 };
                 let stats = symbolic
                     .pointer("/solver/stats")
@@ -278,7 +287,7 @@ pub fn parse(stdout: &[u8]) -> Result<ParsedRun> {
         }
     }
     if run.outcomes.is_empty() {
-        eyre::bail!("forge symbolic benchmark produced no symbolic test results")
+        eyre::bail!("forge symbolic benchmark produced no symbolic test results");
     }
     run.outcomes.sort_by_key(TestOutcome::identity);
     run.passed =

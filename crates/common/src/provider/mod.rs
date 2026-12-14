@@ -17,7 +17,7 @@ use alloy_provider::{
     fillers::{FillProvider, JoinFill, RecommendedFillers, WalletFiller},
     network::{AnyNetwork, EthereumWallet},
 };
-use alloy_rpc_client::ClientBuilder;
+use alloy_rpc_client::{ClientBuilder, RpcClient};
 use alloy_transport::{
     TransportError, TransportFut, layers::RetryBackoffLayer, utils::guess_local_url,
 };
@@ -56,35 +56,6 @@ pub type RetryProviderWithSigner<N = AnyNetwork, W = EthereumWallet> = FillProvi
     RootProvider<N>,
     N,
 >;
-
-/// Constructs a provider with a 100 millisecond interval poll if it's a localhost URL (most likely
-/// an anvil or other dev node) and with the default, or 7 second otherwise.
-///
-/// See [`try_get_http_provider`] for more details.
-///
-/// # Panics
-///
-/// Panics if the URL is invalid.
-///
-/// # Examples
-///
-/// ```
-/// use foundry_common::provider::get_http_provider;
-///
-/// let retry_provider = get_http_provider("http://localhost:8545");
-/// ```
-#[inline]
-#[track_caller]
-pub fn get_http_provider(builder: impl AsRef<str>) -> RetryProvider {
-    try_get_http_provider(builder).unwrap()
-}
-
-/// Constructs a provider with a 100 millisecond interval poll if it's a localhost URL (most likely
-/// an anvil or other dev node) and with the default, or 7 second otherwise.
-#[inline]
-pub fn try_get_http_provider(builder: impl AsRef<str>) -> Result<RetryProvider> {
-    ProviderBuilder::new(builder.as_ref()).build()
-}
 
 /// A round-robin transport that distributes requests across multiple transports.
 ///
@@ -251,6 +222,8 @@ pub struct ProviderBuilder<N: Network = AnyNetwork> {
     /// the network. This is required to fork a java-tron `/jsonrpc` node, which serves a permanent
     /// `-32601` for that method. See [`TronNonceShimLayer`].
     tron_shim: bool,
+    /// Whether to disable MPP: no `MPP_API_KEY` `x-api-key` header and no 402 payments.
+    no_mpp: bool,
     /// Phantom data for the network type.
     _network: PhantomData<N>,
 }
@@ -286,7 +259,10 @@ impl<N: Network> ProviderBuilder<N> {
                 }
                 _ => Err(err),
             })
-            .wrap_err_with(|| format!("invalid provider URL: {url_str:?}"));
+            .wrap_err_with(|| format!("invalid provider URL: {:?}", redact_url(url_str)));
+        // An empty URL resolves to the current directory as an IPC path.
+        let url =
+            if url_str.trim().is_empty() { Err(eyre::eyre!("the RPC URL is empty")) } else { url };
 
         // Use the final URL string to guess if it's a local URL.
         let is_local = url.as_ref().is_ok_and(|url| guess_local_url(url.as_str()));
@@ -306,6 +282,7 @@ impl<N: Network> ProviderBuilder<N> {
             no_proxy: false,
             curl_mode: false,
             tron_shim: false,
+            no_mpp: false,
             _network: PhantomData,
         }
     }
@@ -315,14 +292,21 @@ impl<N: Network> ProviderBuilder<N> {
     /// Defaults to `http://localhost:8545` and `Mainnet`.
     pub fn from_config(config: &Config) -> Result<Self> {
         let url = config.get_rpc_url_or_localhost_http()?;
-        let mut builder = Self::new(url.as_ref())
-            .accept_invalid_certs(config.eth_rpc_accept_invalid_certs)
-            .no_proxy(config.eth_rpc_no_proxy)
-            .curl_mode(config.eth_rpc_curl);
+        let mut builder = Self::from_config_with_url(config, url.as_ref())?;
 
         if let Ok(chain) = config.chain.unwrap_or_default().try_into() {
             builder = builder.chain(chain);
         }
+
+        Ok(builder)
+    }
+
+    /// Constructs a [ProviderBuilder] for `url`, applying transport options from [Config].
+    pub fn from_config_with_url(config: &Config, url: &str) -> Result<Self> {
+        let mut builder = Self::new(url)
+            .accept_invalid_certs(config.eth_rpc_accept_invalid_certs)
+            .no_proxy(config.eth_rpc_no_proxy)
+            .curl_mode(config.eth_rpc_curl);
 
         if let Some(jwt) = config.get_rpc_jwt_secret()? {
             builder = builder.jwt(jwt.as_ref());
@@ -344,7 +328,7 @@ impl<N: Network> ProviderBuilder<N> {
     /// The timeout is applied from when the request starts connecting until the
     /// response body has finished.
     ///
-    /// Default is no timeout.
+    /// Defaults to 45 seconds ([`REQUEST_TIMEOUT`]).
     pub const fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -469,8 +453,23 @@ impl<N: Network> ProviderBuilder<N> {
         self
     }
 
+    /// Sets whether to disable MPP: no `MPP_API_KEY` `x-api-key` header and no 402 payments.
+    pub const fn no_mpp(mut self, no_mpp: bool) -> Self {
+        self.no_mpp = no_mpp;
+        self
+    }
+
+    /// Returns the normalized endpoint URL, or `None` if the URL is invalid.
+    pub fn url(&self) -> Option<&Url> {
+        self.url.as_ref().ok()
+    }
     /// Constructs the `RetryProvider` taking all configs into account.
     pub fn build(self) -> Result<RetryProvider<N>> {
+        Ok(RootProvider::new(self.build_client()?))
+    }
+
+    /// Constructs a shared RPC client with the configured transport, authentication, and retries.
+    pub fn build_client(self) -> Result<RpcClient> {
         let Self {
             url,
             chain,
@@ -485,6 +484,7 @@ impl<N: Network> ProviderBuilder<N> {
             no_proxy,
             curl_mode,
             tron_shim,
+            no_mpp,
             ..
         } = self;
         let url = url?;
@@ -507,10 +507,7 @@ impl<N: Network> ProviderBuilder<N> {
                 ClientBuilder::default().layer(retry_layer).transport(transport, is_local)
             };
 
-            let provider = AlloyProviderBuilder::<_, _, N>::default()
-                .connect_provider(RootProvider::new(client));
-
-            return Ok(provider);
+            return Ok(client);
         }
 
         let transport = RuntimeTransportBuilder::new(url)
@@ -519,6 +516,7 @@ impl<N: Network> ProviderBuilder<N> {
             .with_jwt(jwt)
             .accept_invalid_certs(accept_invalid_certs)
             .no_proxy(no_proxy)
+            .no_mpp(no_mpp)
             .build();
         let client = if tron_shim {
             ClientBuilder::default()
@@ -541,10 +539,7 @@ impl<N: Network> ProviderBuilder<N> {
             );
         }
 
-        let provider =
-            AlloyProviderBuilder::<_, _, N>::default().connect_provider(RootProvider::new(client));
-
-        Ok(provider)
+        Ok(client)
     }
 }
 
@@ -567,6 +562,7 @@ impl<N: Network> ProviderBuilder<N> {
             accept_invalid_certs,
             no_proxy,
             curl_mode,
+            no_mpp,
             ..
         } = self;
 
@@ -589,6 +585,7 @@ impl<N: Network> ProviderBuilder<N> {
                     .with_jwt(jwt.clone())
                     .accept_invalid_certs(accept_invalid_certs)
                     .no_proxy(transport_no_proxy)
+                    .no_mpp(no_mpp)
                     .build())
             })
             .collect::<Result<Vec<_>>>()?;
@@ -625,69 +622,80 @@ impl<N: Network> ProviderBuilder<N> {
     where
         N: RecommendedFillers,
     {
-        let Self {
-            url,
-            chain,
-            max_retry,
-            initial_backoff,
-            timeout,
-            compute_units_per_second,
-            jwt,
-            headers,
-            is_local,
-            accept_invalid_certs,
-            no_proxy,
-            curl_mode,
-            ..
-        } = self;
-        let url = url?;
-        let no_proxy = no_proxy || is_local;
-
-        let retry_layer =
-            RetryBackoffLayer::new(max_retry, initial_backoff, compute_units_per_second);
-
-        // If curl_mode is enabled, use CurlTransport instead of RuntimeTransport
-        if curl_mode {
-            let transport = CurlTransport::new(url).with_headers(headers).with_jwt(jwt);
-            let client = ClientBuilder::default().layer(retry_layer).transport(transport, is_local);
-
-            let provider = AlloyProviderBuilder::<_, _, N>::default()
-                .with_recommended_fillers()
-                .wallet(wallet)
-                .connect_provider(RootProvider::new(client));
-
-            return Ok(provider);
-        }
-
-        let transport = RuntimeTransportBuilder::new(url)
-            .with_timeout(timeout)
-            .with_headers(headers)
-            .with_jwt(jwt)
-            .accept_invalid_certs(accept_invalid_certs)
-            .no_proxy(no_proxy)
-            .build();
-
-        let client = ClientBuilder::default().layer(retry_layer).transport(transport, is_local);
-
-        if !is_local {
-            client.set_poll_interval(
-                chain
-                    .average_blocktime_hint()
-                    // we cap the poll interval because if not provided, chain would default to
-                    // mainnet
-                    .map(|hint| hint.min(DEFAULT_UNKNOWN_CHAIN_BLOCK_TIME))
-                    .unwrap_or(DEFAULT_UNKNOWN_CHAIN_BLOCK_TIME)
-                    .mul_f32(POLL_INTERVAL_BLOCK_TIME_SCALE_FACTOR),
-            );
-        }
-
-        let provider = AlloyProviderBuilder::<_, _, N>::default()
+        let provider = self.build()?;
+        Ok(AlloyProviderBuilder::<_, _, N>::default()
             .with_recommended_fillers()
             .wallet(wallet)
-            .connect_provider(RootProvider::new(client));
-
-        Ok(provider)
+            .connect_provider(provider))
     }
+}
+
+/// Returns whether an RPC transport error reports JSON-RPC method-not-found.
+///
+/// Some providers encode JSON-RPC errors inside an HTTP error response instead of returning a
+/// normal JSON-RPC response. Only the exact `-32601` code is treated as method unavailability;
+/// authentication, internal, and transport errors must remain visible to callers.
+pub fn is_rpc_method_not_found(error: &TransportError) -> bool {
+    rpc_error_code(error) == Some(-32601)
+}
+
+/// Returns an RPC URL safe for display by retaining only its scheme, host, and port.
+pub fn redact_url(raw: &str) -> String {
+    let Ok(mut redacted) = Url::parse(raw) else {
+        return "<redacted>".to_owned();
+    };
+    let _ = redacted.set_username("");
+    let _ = redacted.set_password(None);
+    redacted.set_path("");
+    redacted.set_query(None);
+    redacted.set_fragment(None);
+    redacted.to_string()
+}
+
+fn rpc_error_code(error: &TransportError) -> Option<i64> {
+    if let Some(response) = error.as_error_resp() {
+        return Some(response.code);
+    }
+    let TransportError::Transport(error) = error else { return None };
+    error.as_http_error().and_then(|error| rpc_error_code_from_body(&error.body))
+}
+
+fn rpc_error_code_from_body(body: &str) -> Option<i64> {
+    // HTTP transports may append human-readable diagnostics after the JSON-RPC body. Parse the
+    // first complete JSON value instead of requiring the entire body to be JSON.
+    let value =
+        serde_json::Deserializer::from_str(body).into_iter::<serde_json::Value>().next()?.ok()?;
+    let error = value.get("error").unwrap_or(&value);
+    error.get("code")?.as_i64()
+}
+
+/// Constructs a provider using [`try_get_http_provider`].
+///
+/// # Panics
+///
+/// Panics if the URL is invalid.
+///
+/// # Examples
+///
+/// ```
+/// use foundry_common::provider::get_http_provider;
+///
+/// let retry_provider = get_http_provider("http://localhost:8545");
+/// ```
+#[inline]
+#[track_caller]
+pub fn get_http_provider(builder: impl AsRef<str>) -> RetryProvider {
+    try_get_http_provider(builder).unwrap()
+}
+
+/// Constructs a provider, retaining Alloy's default polling interval for local URLs.
+///
+/// For non-local URLs, the polling interval is 60% of the chain's average block time hint, capped
+/// at 3 seconds before scaling (at most 1.8 seconds). If no hint is available, 3 seconds is used
+/// before scaling.
+#[inline]
+pub fn try_get_http_provider(builder: impl AsRef<str>) -> Result<RetryProvider> {
+    ProviderBuilder::new(builder.as_ref()).build()
 }
 
 #[cfg(not(windows))]
@@ -715,7 +723,69 @@ fn resolve_path(path: &Path) -> Result<PathBuf, ()> {
 
 #[cfg(test)]
 mod tests {
+    use alloy_json_rpc::ErrorPayload;
+
     use super::*;
+
+    #[test]
+    fn redacts_url_credentials_and_resource() {
+        let url = "https://user:password@example.com:8545/private-key?token=secret#fragment";
+
+        assert_eq!(redact_url(url), "https://example.com:8545/");
+        assert_eq!(redact_url("not a URL with secret"), "<redacted>");
+    }
+
+    #[test]
+    fn invalid_provider_url_error_is_redacted() {
+        let builder = ProviderBuilder::<AnyNetwork>::new(
+            "https://example.com:bad/private-api-key?token=secret",
+        );
+
+        let error = builder.url.unwrap_err().to_string();
+        assert!(error.contains("<redacted>"));
+        assert!(!error.contains("private-api-key"));
+        assert!(!error.contains("secret"));
+    }
+
+    #[test]
+    fn empty_provider_url_is_rejected() {
+        for url in ["", " "] {
+            let builder = ProviderBuilder::<AnyNetwork>::new(url);
+            assert_eq!(builder.url.unwrap_err().to_string(), "the RPC URL is empty");
+        }
+    }
+
+    #[test]
+    fn method_not_found_classification_is_exact() {
+        let method_not_found = TransportError::ErrorResp(ErrorPayload::method_not_found());
+        let internal_error = TransportError::ErrorResp(ErrorPayload::internal_error());
+        let http_method_not_found = alloy_transport::TransportErrorKind::http_error(
+            403,
+            r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"method not allowed"}}"#
+                .to_string(),
+        );
+        let http_internal_error = alloy_transport::TransportErrorKind::http_error(
+            500,
+            r#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"internal error"}}"#.to_string(),
+        );
+        let http_method_not_found_with_diagnostics =
+            alloy_transport::TransportErrorKind::http_error(
+                403,
+                concat!(
+                    r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"method not allowed"}}"#,
+                    "\n\nHTTP diagnostics:\nstatus: 403 Forbidden"
+                )
+                .to_string(),
+            );
+        let transport_error = alloy_transport::TransportErrorKind::backend_gone();
+
+        assert!(is_rpc_method_not_found(&method_not_found));
+        assert!(is_rpc_method_not_found(&http_method_not_found));
+        assert!(is_rpc_method_not_found(&http_method_not_found_with_diagnostics));
+        assert!(!is_rpc_method_not_found(&internal_error));
+        assert!(!is_rpc_method_not_found(&http_internal_error));
+        assert!(!is_rpc_method_not_found(&transport_error));
+    }
 
     #[test]
     fn can_auto_correct_missing_prefix() {
@@ -730,6 +800,7 @@ mod tests {
     fn from_config_applies_rpc_transport_options() {
         let config = Config {
             eth_rpc_url: Some("http://example.com".to_string()),
+            chain: Some(NamedChain::Polygon.into()),
             eth_rpc_accept_invalid_certs: true,
             eth_rpc_no_proxy: true,
             eth_rpc_timeout: Some(7),
@@ -741,6 +812,25 @@ mod tests {
         assert!(builder.accept_invalid_certs);
         assert!(builder.no_proxy);
         assert_eq!(builder.timeout, Duration::from_secs(7));
+        assert_eq!(builder.chain, NamedChain::Polygon);
+    }
+
+    #[test]
+    fn from_config_with_url_overrides_rpc_url() {
+        let config = Config {
+            eth_rpc_url: Some("http://configured.example".to_string()),
+            chain: Some(NamedChain::Polygon.into()),
+            eth_rpc_timeout: Some(7),
+            ..Default::default()
+        };
+
+        let builder =
+            ProviderBuilder::<AnyNetwork>::from_config_with_url(&config, "http://sequence.example")
+                .unwrap();
+
+        assert_eq!(builder.url.unwrap().as_str(), "http://sequence.example/");
+        assert_eq!(builder.timeout, Duration::from_secs(7));
+        assert_eq!(builder.chain, NamedChain::Mainnet);
     }
 
     // --- Tron nonce shim -------------------------------------------------------------------------

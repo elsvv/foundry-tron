@@ -261,7 +261,9 @@ fn _serialize_value_as_json(
                 .map(|v| _serialize_value_as_json(v, defs, strict))
                 .collect::<Result<_>>()?,
         )),
-        DynSolValue::Function(_) => eyre::bail!("cannot serialize function pointer"),
+        DynSolValue::Function(_) => {
+            eyre::bail!("cannot serialize function pointer");
+        }
     }
 }
 
@@ -312,9 +314,11 @@ impl StructDefinitions {
         match matches.len() {
             0 => Ok(None),
             1 => Ok(Some(matches[0])),
-            _ => eyre::bail!(
-                "there are several structs with the same name. Use `<contract_name>.{key}` instead."
-            ),
+            _ => {
+                eyre::bail!(
+                    "there are several structs with the same name. Use `<contract_name>.{key}` instead."
+                );
+            }
         }
     }
 }
@@ -384,8 +388,8 @@ mod tests {
 
     #[test]
     fn strict_uint256_array_is_homogeneous() {
-        let small = U256::from(1u64);
-        let big = U256::from(1u64) << 200;
+        let small = U256::ONE;
+        let big = U256::ONE << 200;
 
         let arr =
             DynSolValue::Array(vec![DynSolValue::Uint(small, 256), DynSolValue::Uint(big, 256)]);

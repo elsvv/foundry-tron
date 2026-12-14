@@ -43,7 +43,7 @@ impl LogCollector {
                 memory_offset: inputs.return_memory_offset.clone(),
                 was_precompile_called: true,
                 precompile_call_logs: vec![],
-                charged_new_account_state_gas: false,
+                charged_new_account_state_gas: inputs.charged_new_account_state_gas,
             });
         }
         None
@@ -87,7 +87,7 @@ impl<CTX: ContextTr> Inspector<CTX> for LogCollector {
     }
 
     fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
-        if inputs.target_address == HARDHAT_CONSOLE_ADDRESS {
+        if inputs.transfer_to() == HARDHAT_CONSOLE_ADDRESS {
             return self.do_hardhat_log(context, inputs);
         }
         None

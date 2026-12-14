@@ -1,20 +1,21 @@
-use super::{fuzz::FuzzRunArgs, install, watch::WatchArgs};
+use super::{fuzz::FuzzRunArgs, watch::WatchArgs};
 use crate::{
     MultiContractRunner, MultiContractRunnerBuilder, brutalizer,
     decode::decode_console_logs,
     gas_report::GasReport,
     multi_runner::{
-        FuzzMinimizeConfig, FuzzMinimizeEdgeIndices, FuzzMinimizeObservation, MultiNetworkConfig,
-        ShowmapConfig, SymbolicArtifactReplayConfig, TestFunctionMatcher,
-        is_generated_symbolic_regression_contract,
+        FuzzFailureReplayConfig, FuzzMinimizeConfig, FuzzMinimizeEdgeIndices, FuzzMinimizeMode,
+        FuzzMinimizeObservation, MultiNetworkConfig, ShowmapConfig, SymbolicArtifactReplayConfig,
+        TestFunctionMatcher, is_generated_symbolic_regression_contract,
     },
     mutation::{MutationRunConfig, run_mutation_testing},
     result::{
         SYMBOLIC_COUNTEREXAMPLE_ARTIFACT_SCHEMA, SuiteResult, SymbolicCounterexampleArtifact,
-        SymbolicReplayStatus, TestKindReport, TestOutcome, TestResult, TestStatus,
+        SymbolicReplayStatus, TestKind, TestKindReport, TestOutcome, TestResult, TestStatus,
     },
+    runner::{effective_test_function_kind, inline_config_for},
     symbolic_regression::{
-        SymbolicRegressionConfig, attach_symbolic_regressions_to_suites,
+        SymbolicRegression, SymbolicRegressionConfig, attach_symbolic_regressions_to_suites,
         collect_symbolic_artifacts_from_suites, emit_symbolic_regressions,
     },
     traces::{
@@ -22,26 +23,34 @@ use crate::{
         debug::{ContractSources, DebugTraceIdentifier},
         decode_trace_arena, folded_stack_trace,
         identifier::SignaturesIdentifier,
-        speedscope,
+        render_trace_arena_inner, speedscope,
     },
     workspace,
 };
+use alloy_json_abi::JsonAbi;
 use alloy_primitives::U256;
 use chrono::Utc;
 use clap::{Parser, ValueEnum, ValueHint};
+use dialoguer::{Select, console::Term};
 use eyre::{Context, OptionExt, Result, bail};
 use foundry_cli::{
-    opts::{BuildOpts, EvmArgs, GlobalArgs},
-    utils::{self, LoadConfig},
+    opts::{BuildOpts, EvmArgs, GlobalArgs, TracingArgs},
+    utils::{self, FoundryPathExt, LoadConfig},
 };
 use foundry_common::{
-    EmptyTestFilter, TestFilter, TestFunctionExt, TestFunctionKind,
-    compile::{ProjectCompiler, compile_abi_project},
-    fs, sh_status, sh_warn, shell,
+    ContractsByArtifact, EmptyTestFilter, TestFilter, TestFunctionExt, TestFunctionKind,
+    compile::{ProjectCompiler, compile_abi_project_cached},
+    external_compiler::is_external_artifact,
+    fs,
+    fs::canonicalize_path,
+    sh_status, sh_warn, shell,
 };
 use foundry_compilers::{
-    ProjectCompileOutput,
-    artifacts::Libraries,
+    Artifact, ArtifactId, ProjectCompileOutput,
+    artifacts::{
+        BytecodeObject, ConfigurableContractArtifact, Libraries,
+        output_selection::ContractOutputSelection,
+    },
     compilers::{
         Language,
         multi::{MultiCompiler, MultiCompilerLanguage},
@@ -57,91 +66,77 @@ use foundry_config::{
     filter::GlobMatcher,
     fs_permissions::FsAccessPermission,
 };
-use foundry_debugger::{Debugger, DebuggerLayout};
-#[cfg(feature = "optimism")]
-use foundry_evm::core::evm::OpEvmNetwork;
+use foundry_debugger::{DebuggerBuilder, ensure_dump_dir};
 use foundry_evm::{
-    core::evm::{
-        BlockEnvFor, EthEvmNetwork, FoundryEvmNetwork, SpecFor, TempoEvmNetwork, TronEvmNetwork,
-        TxEnvFor,
-    },
-    executors::ShowmapDomain,
-    fuzz::{BasicTxDetails, CounterExample},
-    hardforks::TempoHardfork,
+    backend::Backend,
+    core::evm::{EthEvmNetwork, FoundryEvmNetwork, TempoEvmNetwork, TronEvmNetwork},
+    executors::{ExecutorBuilder, ShowmapDomain},
+    fuzz::{BaseCounterExample, BasicTxDetails, CounterExample},
     opts::EvmOpts,
-    traces::{backtrace::BacktraceBuilder, identifier::TraceIdentifiers, prune_trace_depth},
+    traces::{
+        backtrace::BacktraceBuilder, identifier::TraceIdentifiers, prune_trace_depth,
+        trace_arena_at_depth,
+    },
 };
+use foundry_evm_networks::NetworkVariant;
+use foundry_tui::tui_mode;
+use quick_junit::{NonSuccessKind, Report, TestCase, TestCaseStatus, TestSuite};
 use rand::Rng;
 use regex::Regex;
 use revm::{bytecode::opcode::OpCode, context::Transaction};
+use solar::ast::{ContractKind as SolarContractKind, ItemKind};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc::channel},
+    sync::{Arc, LazyLock, Mutex, mpsc::channel},
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
 use yansi::Paint;
 
+#[cfg(feature = "base")]
+use foundry_evm::core::evm::BaseEvmNetwork;
+
+#[cfg(feature = "monad")]
+use foundry_evm::core::evm::MonadEvmNetwork;
+
+#[cfg(feature = "optimism")]
+use foundry_evm::core::evm::OpEvmNetwork;
+
 mod evm_profile_server;
 mod filter;
 mod summary;
-use crate::{
-    result::TestKind,
-    runner::{count_runnable_invariant_campaign_anchors, function_matches_network_pass},
-    traces::render_trace_arena_inner,
-};
-pub use filter::{FilterArgs, ProjectPathsAwareFilter};
-use filter::{RerunFailure, RerunFailures};
-use quick_junit::{NonSuccessKind, Report, TestCase, TestCaseStatus, TestSuite};
+use filter::RerunFailures;
 use summary::{TestSummaryReport, format_invariant_metrics_table};
+
+pub use filter::{FilterArgs, ProjectPathsAwareFilter, RerunFailure};
 
 const DEBUGGER_MATCHING_TESTS_DISPLAY_LIMIT: usize = 12;
 const AUTO_FUZZ_FAILURE_DIR: &str = "fuzz";
 const AUTO_CORPUS_DIR: &str = "corpus";
 
-#[derive(Clone, Copy, Debug, Default)]
-enum FuzzOnlyMode {
-    #[default]
-    Disabled,
-    Enabled,
-    WithAutoFuzzCorpus,
-}
-
-impl FuzzOnlyMode {
-    const fn is_enabled(self) -> bool {
-        !matches!(self, Self::Disabled)
-    }
-
-    const fn uses_auto_fuzz_corpus(self) -> bool {
-        matches!(self, Self::WithAutoFuzzCorpus)
-    }
-}
-
 // Loads project's figment and merges the build cli arguments into it
 foundry_config::merge_impl_figment_convert!(TestArgs, build, evm);
 
-fn validate_showmap_name(kind: &str, name: &str) -> Result<()> {
-    let path = Path::new(name);
-    if name.is_empty()
-        || path.is_absolute()
-        || path.components().count() != 1
-        || name.contains(['/', '\\'])
-        || matches!(name, "." | "..")
-    {
-        bail!(
-            "invalid {kind} `{name}`: expected a single file-name component without path separators"
-        );
+fn validate_showmap_config(showmap: &ShowmapConfig) -> Result<()> {
+    for (kind, name) in [("approach", &showmap.approach), ("trial", &showmap.trial)] {
+        let path = Path::new(name);
+        if name.is_empty()
+            || path.is_absolute()
+            || path.components().count() != 1
+            || name.contains(['/', '\\'])
+            || matches!(name.as_str(), "." | "..")
+        {
+            bail!(
+                "invalid showmap {kind} `{name}`: expected a single file-name component without path separators"
+            );
+        }
     }
     Ok(())
 }
 
-fn validate_showmap_config(showmap: &ShowmapConfig) -> Result<()> {
-    validate_showmap_name("showmap approach", &showmap.approach)?;
-    validate_showmap_name("showmap trial", &showmap.trial)
-}
-
+/// Compiled runners for every network pass of a `forge fuzz` minimization command.
 pub(crate) struct FuzzMinimizeReplaySession {
     filter: ProjectPathsAwareFilter,
     passes: Vec<FuzzMinimizeReplayPass>,
@@ -159,21 +154,18 @@ impl FuzzMinimizeReplaySession {
         &self,
         sequence: Vec<BasicTxDetails>,
         evm_edge_indices: FuzzMinimizeEdgeIndices,
+        mode: FuzzMinimizeMode,
     ) -> Result<Vec<FuzzMinimizeObservation>> {
         let observations = Arc::new(Mutex::new(Vec::new()));
         let fuzz_minimize = FuzzMinimizeConfig {
             input: sequence.into(),
+            mode,
             evm_edge_indices,
             observations: observations.clone(),
         };
-
-        for pass in &self.passes {
-            if pass.target_count == 0 {
-                continue;
-            }
+        for pass in self.passes.iter().filter(|pass| pass.target_count > 0) {
             (pass.replay)(&self.filter, fuzz_minimize.clone())?;
         }
-
         let observations = observations
             .lock()
             .map_err(|_| eyre::eyre!("minimize observations lock poisoned"))?
@@ -185,88 +177,48 @@ impl FuzzMinimizeReplaySession {
     }
 }
 
-fn replay_with_runner<FEN: FoundryEvmNetwork>(
-    runner: &MultiContractRunner<FEN>,
-    filter: &ProjectPathsAwareFilter,
-    fuzz_minimize: FuzzMinimizeConfig,
-) -> Result<()> {
-    let mut runner = runner.clone();
-    runner.tcfg.fuzz_minimize = Some(fuzz_minimize);
-    let results = runner.test_collect(filter)?;
-    for (suite, suite_result) in results {
-        for (test, test_result) in suite_result.test_results {
-            if test_result.status == TestStatus::Failure {
-                bail!(
-                    "fuzz minimization replay failed for {suite}::{test}: {}",
-                    test_result.reason.as_deref().unwrap_or("unknown error")
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-fn fuzz_minimize_replay<FEN: FoundryEvmNetwork>(
+fn fuzz_minimize_pass<FEN: FoundryEvmNetwork>(
     runner: MultiContractRunner<FEN>,
     filter: &ProjectPathsAwareFilter,
 ) -> FuzzMinimizeReplayPass {
     let target_count = count_fuzz_minimize_targets(&runner, filter);
-    FuzzMinimizeReplayPass {
-        target_count,
-        replay: Box::new(move |filter, fuzz_minimize| {
-            replay_with_runner(&runner, filter, fuzz_minimize)
-        }),
-    }
+    let replay = move |filter: &ProjectPathsAwareFilter, fuzz_minimize| -> Result<()> {
+        let mut runner = runner.clone();
+        // Release forks that this replay creates when the replay ends.
+        runner.backend = runner.backend.clone_with_fork_scope()?;
+        runner.tcfg.fuzz_minimize = Some(fuzz_minimize);
+        for (suite, suite_result) in runner.test_collect(filter)? {
+            for (test, test_result) in suite_result.test_results {
+                if test_result.status.is_failure() {
+                    bail!(
+                        "fuzz minimization replay failed for {suite}::{test}: {}",
+                        test_result.reason.as_deref().unwrap_or("unknown error")
+                    );
+                }
+            }
+        }
+        Ok(())
+    };
+    FuzzMinimizeReplayPass { target_count, replay: Box::new(replay) }
 }
 
 fn count_fuzz_minimize_targets<FEN: FoundryEvmNetwork>(
     runner: &MultiContractRunner<FEN>,
     filter: &dyn TestFilter,
 ) -> usize {
+    let matcher = runner.test_function_matcher();
     runner
         .matching_contracts(filter)
         .map(|(id, contract)| {
-            let contract_name = id.identifier();
-            let fuzz_targets = contract
-                .abi
-                .functions()
-                .filter(|func| func.is_fuzz_test())
-                .filter(|func| filter.matches_test_function_in_contract(&contract_name, func))
-                .filter(|func| {
-                    function_matches_network_pass(
-                        &runner.tcfg.multi_network.all_override_networks,
-                        runner.tcfg.multi_network.pass_network.as_ref(),
-                        runner.tcfg.inline_config.network_for(
-                            &runner.tcfg.config.profile,
-                            &contract_name,
-                            &func.name,
-                        ),
-                    )
-                })
-                .count();
-            let invariant_targets = count_runnable_invariant_campaign_anchors(
-                &contract.abi,
+            let (fuzz, invariant) = matcher.count_fuzz_engine_targets(
                 filter,
-                crate::runner::InvariantCampaignScope {
-                    config: &runner.tcfg.config,
-                    inline_config: &runner.tcfg.inline_config,
-                    contract_name: &contract_name,
-                    all_override_networks: &runner.tcfg.multi_network.all_override_networks,
-                    pass_network: runner.tcfg.multi_network.pass_network.as_ref(),
-                },
+                id,
+                &contract.abi,
+                &runner.tcfg.multi_network,
             );
-            fuzz_targets + invariant_targets
+            fuzz + invariant
         })
         .sum()
-}
-
-#[derive(Clone, Copy)]
-enum NetworkDispatchKind {
-    Tempo,
-    Tron,
-    #[cfg(feature = "optimism")]
-    Optimism,
-    Eth,
 }
 
 /// Rejects an explicit historical `--fork-block-number` when forking Tron.
@@ -276,15 +228,6 @@ enum NetworkDispatchKind {
 /// tip-only state and silently return wrong reads. This is keyed on the *raw* user value in
 /// [`EvmOpts::fork_block_number`]; [`EvmOpts::get_fork`] later auto-pins that field to the fetched
 /// tip, so the guard must run before the fork is constructed.
-///
-/// `TestArgs::run_tests` is the single choke point every test-executing command funnels through
-/// (`forge test`, `forge snapshot`, and `forge coverage`), and it calls this guard before
-/// [`EvmOpts::infer_network_from_fork`] — before the fork is constructed or the endpoint is
-/// contacted — so no such command can silently mix a historical block env with tip-only state.
-/// The per-command build paths (`TestArgs::compile_project`,
-/// `TestArgs::compile_and_run_brutalized`, and `CoverageArgs::run`) call it a second time up front
-/// purely as a fail-fast optimization, so the error surfaces immediately without invoking the
-/// `tron-solc` compiler.
 pub(crate) fn ensure_tron_fork_is_tip_only(evm_opts: &EvmOpts) -> Result<()> {
     if evm_opts.networks.is_tron() && evm_opts.fork_block_number.is_some() {
         bail!(
@@ -296,21 +239,39 @@ pub(crate) fn ensure_tron_fork_is_tip_only(evm_opts: &EvmOpts) -> Result<()> {
     Ok(())
 }
 
-const fn network_dispatch_kind(evm_opts: &EvmOpts) -> NetworkDispatchKind {
-    if evm_opts.networks.is_tron() {
-        return NetworkDispatchKind::Tron;
-    }
-
-    if evm_opts.networks.is_tempo() {
-        return NetworkDispatchKind::Tempo;
-    }
-
-    #[cfg(feature = "optimism")]
-    if evm_opts.networks.is_optimism() {
-        return NetworkDispatchKind::Optimism;
-    }
-
-    NetworkDispatchKind::Eth
+/// Evaluates `$body` with `$fen` bound to the concrete network type selected by `$evm_opts`.
+macro_rules! dispatch_network {
+    ($evm_opts:expr, | $fen:ident | $body:expr) => {
+        match $evm_opts.networks.execution_network() {
+            #[cfg(feature = "base")]
+            NetworkVariant::Base => {
+                type $fen = BaseEvmNetwork;
+                $body
+            }
+            NetworkVariant::Tempo => {
+                type $fen = TempoEvmNetwork;
+                $body
+            }
+            NetworkVariant::Tron => {
+                type $fen = TronEvmNetwork;
+                $body
+            }
+            #[cfg(feature = "monad")]
+            NetworkVariant::Monad => {
+                type $fen = MonadEvmNetwork;
+                $body
+            }
+            #[cfg(feature = "optimism")]
+            NetworkVariant::Optimism => {
+                type $fen = OpEvmNetwork;
+                $body
+            }
+            NetworkVariant::Ethereum => {
+                type $fen = EthEvmNetwork;
+                $body
+            }
+        }
+    };
 }
 
 /// Output format for EVM execution profiles.
@@ -361,22 +322,24 @@ impl From<ShowmapDomainArg> for ShowmapDomain {
 #[derive(Clone, Debug)]
 pub(crate) struct TestExecutionOptions {
     pub(crate) coverage: bool,
-    pub(crate) should_debug: bool,
     pub(crate) decode_internal: InternalTraceMode,
     pub(crate) multi_network: MultiNetworkConfig,
+    pub(crate) fuzz_input: Option<FuzzFailureReplayConfig>,
     pub(crate) replay_symbolic_artifact: Option<SymbolicArtifactReplayConfig>,
     pub(crate) inline_config: Arc<InlineConfig>,
+    pub(crate) selected_sources: BTreeSet<PathBuf>,
 }
 
 impl TestExecutionOptions {
     pub(crate) fn default_run(inline_config: Arc<InlineConfig>) -> Self {
         Self {
             coverage: false,
-            should_debug: false,
             decode_internal: InternalTraceMode::None,
             multi_network: MultiNetworkConfig::default(),
+            fuzz_input: None,
             replay_symbolic_artifact: None,
             inline_config,
+            selected_sources: BTreeSet::new(),
         }
     }
 
@@ -385,34 +348,47 @@ impl TestExecutionOptions {
     }
 }
 
-#[derive(Clone)]
-struct FuzzMinimizeNetworkPassOptions {
-    inline_config: Arc<InlineConfig>,
+/// Config and EVM options for one network pass of a multi-network run.
+struct NetworkPass {
+    config: Config,
+    evm_opts: EvmOpts,
     multi_network: MultiNetworkConfig,
 }
 
-fn sources_to_compile_from_artifacts(
-    config: &Config,
-    test_filter: &ProjectPathsAwareFilter,
-    artifacts: &ProjectCompileOutput,
-    test_matcher: &TestFunctionMatcher<'_>,
-) -> BTreeSet<PathBuf> {
-    // `MultiContractRunner::build` strips the root prefix from artifact source paths so the
-    // identifiers it constructs are project-relative. Match that here for the filter check
-    // (notably for the `--rerun` failure list, which is persisted relative) but return the
-    // original absolute source paths so downstream compilation can locate them.
-    artifacts
-        .artifact_ids()
-        .filter_map(|(id, artifact)| artifact.abi.as_ref().map(|abi| (id, abi)))
-        .filter(|(id, abi)| {
-            if id.source.starts_with(&config.src) {
-                return true;
-            }
-            let stripped = id.clone().with_stripped_file_prefixes(&config.root);
-            test_matcher.matches_contract(test_filter, &stripped, abi)
+/// Splits a run into the default network pass and one override pass per annotated network.
+fn network_passes(
+    config: Config,
+    evm_opts: EvmOpts,
+    override_networks: &[NetworkVariant],
+) -> (NetworkPass, Vec<NetworkPass>) {
+    let multi_network = |pass_network| MultiNetworkConfig {
+        all_override_networks: override_networks.to_vec(),
+        pass_network,
+    };
+    let override_passes = override_networks
+        .iter()
+        .map(|&network| {
+            let mut evm_opts = evm_opts.clone();
+            evm_opts.set_explicit_network(network);
+            let mut config = config.clone();
+            config.networks = evm_opts.networks;
+            NetworkPass { config, evm_opts, multi_network: multi_network(Some(network)) }
         })
-        .map(|(id, _)| id.source)
-        .collect()
+        .collect();
+    (NetworkPass { config, evm_opts, multi_network: multi_network(None) }, override_passes)
+}
+
+struct CompiledTestProject {
+    project_root: PathBuf,
+    config: Config,
+    evm_opts: EvmOpts,
+    output: ProjectCompileOutput,
+    filter: ProjectPathsAwareFilter,
+    inline_config: Arc<InlineConfig>,
+    replay_symbolic_artifact: Option<SymbolicArtifactReplayConfig>,
+    selected_sources: BTreeSet<PathBuf>,
+    /// Keeps the brutalized copy of the project alive while its tests run.
+    _brutalized_workspace: Option<TempDir>,
 }
 
 /// Shared campaign arguments for `forge fuzz run`.
@@ -513,19 +489,17 @@ pub struct CampaignArgs {
     pub frontier_limit: Option<usize>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct MatchedEngineCounts {
-    fuzz: usize,
-    invariant: usize,
-}
-
 /// CLI arguments for `forge test`.
 #[derive(Clone, Debug, Default, Parser)]
 #[command(next_help_heading = "Test options")]
 pub struct TestArgs {
-    /// Internal mode used by `forge fuzz`.
+    /// Internal mode used by `forge fuzz` to run only fuzz and invariant tests.
     #[arg(skip)]
-    fuzz_only: FuzzOnlyMode,
+    fuzz_only: bool,
+
+    /// Internal mode used by `forge fuzz run` to default the fuzz corpus dir.
+    #[arg(skip)]
+    auto_fuzz_corpus: bool,
 
     /// Internal showmap/replay override used by `forge fuzz replay`.
     #[arg(skip)]
@@ -560,22 +534,26 @@ pub struct TestArgs {
     #[arg(long, conflicts_with_all = ["flamegraph", "flamechart", "evm_profile", "decode_internal", "rerun"])]
     debug: bool,
 
-    /// Debugger layout to use.
-    #[arg(long = "debug-layout", requires = "debug", value_enum)]
-    debug_layout: Option<DebuggerLayout>,
-
     /// Generate a flamegraph for a single test. Implies `--decode-internal`.
     ///
     /// A flame graph is used to visualize which functions or operations within the smart contract
     /// are consuming the most gas overall in a sorted manner.
-    #[arg(long, conflicts_with_all = ["flamechart", "evm_profile", "json", "junit", "list"])]
+    #[arg(
+        long,
+        group = "trace_output",
+        conflicts_with_all = ["flamechart", "evm_profile", "json", "junit", "list"]
+    )]
     flamegraph: bool,
 
     /// Generate a flamechart for a single test. Implies `--decode-internal`.
     ///
     /// A flame chart shows the gas usage over time, illustrating when each function is
     /// called (execution order) and how much gas it consumes at each point in the timeline.
-    #[arg(long, conflicts_with_all = ["flamegraph", "evm_profile", "json", "junit", "list"])]
+    #[arg(
+        long,
+        group = "trace_output",
+        conflicts_with_all = ["flamegraph", "evm_profile", "json", "junit", "list"]
+    )]
     flamechart: bool,
 
     /// Generate an execution profile for a single test.
@@ -589,30 +567,28 @@ pub struct TestArgs {
         num_args = 0..=1,
         default_missing_value = "speedscope",
         value_enum,
+        group = "trace_output",
         conflicts_with_all = ["flamegraph", "flamechart", "json", "junit", "list"]
     )]
     evm_profile: Option<EvmProfileFormat>,
 
-    /// Don't open the profile in the browser (for `--evm-profile`).
+    /// Don't open the generated profile, flamegraph, or flamechart.
     ///
     /// The profile is saved to disk without starting the local viewer server.
-    #[arg(long, requires = "evm_profile")]
+    #[arg(long, requires = "trace_output")]
     no_open: bool,
 
-    /// Identify internal functions in traces.
-    ///
-    /// This will trace internal functions and decode stack parameters.
-    ///
-    /// Parameters stored in memory (such as bytes or arrays) are currently decoded only when a
-    /// single function is matched, similarly to `--debug`, for performance reasons.
-    #[arg(long)]
-    decode_internal: bool,
+    #[command(flatten)]
+    tracing: TracingArgs,
 
-    /// Dumps all debugger steps to file.
+    /// Writes a SolDB trace and source bundle to a directory.
+    ///
+    /// Read the bundle with SolDB tools, for example:
+    /// `soldb profile --trace-file <PATH>/trace.json --contracts <PATH>/contracts.json`.
     #[arg(
         long,
         requires = "debug",
-        value_hint = ValueHint::FilePath,
+        value_hint = ValueHint::DirPath,
         value_name = "PATH"
     )]
     dump: Option<PathBuf>,
@@ -634,12 +610,18 @@ pub struct TestArgs {
     allow_failure: bool,
 
     /// Suppress successful test traces and show only traces for failures.
-    #[arg(long, short, env = "FORGE_SUPPRESS_SUCCESSFUL_TRACES", help_heading = "Display options")]
+    #[arg(long, short, env = "FORGE_SUPPRESS_SUCCESSFUL_TRACES", help_heading = "Trace options")]
     suppress_successful_traces: bool,
 
-    /// Defines the depth of a trace
-    #[arg(long)]
-    trace_depth: Option<usize>,
+    /// Write test results as JSON to the specified file.
+    #[arg(
+        long,
+        value_name = "PATH",
+        value_hint = ValueHint::FilePath,
+        conflicts_with = "list",
+        help_heading = "Display options"
+    )]
+    json_file: Option<PathBuf>,
 
     /// Output test results as JUnit XML report.
     #[arg(long, conflicts_with_all = ["quiet", "json", "gas_report", "summary", "list", "show_progress"], help_heading = "Display options")]
@@ -746,8 +728,13 @@ pub struct TestArgs {
     pub fuzz_mutation_weight_cmp: Option<u32>,
 
     /// File to rerun fuzz failures from.
-    #[arg(long)]
-    pub fuzz_input_file: Option<String>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        value_hint = ValueHint::FilePath,
+        conflicts_with_all = ["fuzz_run", "list"]
+    )]
+    pub fuzz_input_file: Option<PathBuf>,
 
     /// Number of calls executed to try to break invariants in one run.
     #[arg(long, env = "FOUNDRY_INVARIANT_DEPTH", value_name = "DEPTH")]
@@ -785,6 +772,14 @@ pub struct TestArgs {
     /// Directory for invariant corpus persistence.
     #[arg(long, env = "FOUNDRY_INVARIANT_CORPUS_DIR", value_name = "PATH", value_hint = ValueHint::DirPath)]
     pub invariant_corpus_dir: Option<PathBuf>,
+
+    /// Directory for invariant branch frontier artifacts.
+    #[arg(long, env = "FOUNDRY_INVARIANT_FRONTIER_DIR", value_name = "PATH", value_hint = ValueHint::DirPath)]
+    pub invariant_frontier_dir: Option<PathBuf>,
+
+    /// Maximum number of invariant branch frontier records to write per campaign.
+    #[arg(long, env = "FOUNDRY_INVARIANT_FRONTIER_LIMIT", value_name = "COUNT")]
+    pub invariant_frontier_limit: Option<usize>,
 
     /// Percent chance that fuzzed payable invariant calls carry non-zero msg.value.
     #[arg(long, env = "FOUNDRY_INVARIANT_PAYABLE_VALUE_WEIGHT", value_name = "PERCENT")]
@@ -879,6 +874,11 @@ pub struct TestArgs {
     #[arg(long, env = "FOUNDRY_SYMBOLIC_USE_FUZZ_FRONTIERS")]
     pub symbolic_use_fuzz_frontiers: bool,
 
+    /// Check invariants from imported stateful fuzz frontier prefixes before flipping comparisons.
+    /// Also enables invariant frontier seeding.
+    #[arg(long, env = "FOUNDRY_SYMBOLIC_CHECK_INVARIANT_FRONTIERS")]
+    pub symbolic_check_invariant_frontiers: bool,
+
     /// Maximum number of fuzz branch frontiers to try for one symbolic test.
     #[arg(long, env = "FOUNDRY_SYMBOLIC_FRONTIER_LIMIT", value_name = "COUNT")]
     pub symbolic_frontier_limit: Option<usize>,
@@ -917,7 +917,7 @@ pub struct TestArgs {
     )]
     pub symbolic_solver_portfolio: Option<Vec<String>>,
 
-    /// Timeout for symbolic execution in seconds.
+    /// SMT solver timeout in seconds; also bounds symbolic invariant exploration.
     #[arg(long, env = "FOUNDRY_SYMBOLIC_TIMEOUT", value_name = "SECONDS")]
     pub symbolic_timeout: Option<u32>,
 
@@ -982,8 +982,8 @@ pub struct TestArgs {
     #[arg(
         long,
         env = "FOUNDRY_SYMBOLIC_STORAGE_LAYOUT",
-        value_name = "solidity|generic",
-        value_parser = ["solidity", "generic"]
+        value_name = "solidity|generic|zero_init",
+        value_parser = ["solidity", "generic", "zero_init"]
     )]
     pub symbolic_storage_layout: Option<String>,
 
@@ -1012,10 +1012,6 @@ pub struct TestArgs {
     /// Print detailed test summary table.
     #[arg(long, help_heading = "Display options", requires = "summary")]
     pub detailed: bool,
-
-    /// Disables the labels in the traces.
-    #[arg(long, help_heading = "Display options")]
-    pub disable_labels: bool,
 
     /// Replay the persisted corpus and emit AFL-`afl-showmap`-style coverage
     /// files at the given output directory. Disables the regular fuzz/invariant
@@ -1067,6 +1063,11 @@ pub struct TestArgs {
         requires = "showmap_out",
     )]
     pub showmap_corpus_dir: Option<PathBuf>,
+
+    /// Decode the storage layouts of contracts outside the local project in state diffs, by
+    /// compiling the verified source a block explorer has for them.
+    #[arg(long)]
+    pub decode_external_storage: bool,
 
     #[command(flatten)]
     filter: FilterArgs,
@@ -1137,6 +1138,17 @@ pub struct TestArgs {
     // TODO: evaluate if we can relax the conflict with replay_symbolic_artifact
     #[arg(long, conflicts_with_all = ["mutate", "replay_symbolic_artifact"])]
     pub brutalize: bool,
+
+    /// Make every cheatcode that opens a network connection fail. `forge properties` sets it for
+    /// generated tests.
+    #[arg(long, hide = true)]
+    pub no_network: bool,
+
+    /// Let inline config only lower fuzz and invariant runs, depth, and rejects and change a few
+    /// settings that steer them. `forge properties` and `forge exploit` set it for generated
+    /// tests.
+    #[arg(long, hide = true)]
+    pub restrict_inline_config: bool,
 }
 
 impl TestArgs {
@@ -1149,38 +1161,21 @@ impl TestArgs {
         if self.mutate.is_none() {
             return Ok(());
         }
-
         // Mutation testing has bespoke orchestration that is not compatible with these modes.
         // Run this before compiling when the caller owns the build step so project errors do not
         // mask CLI conflicts.
-        let mut conflicts = Vec::new();
-        if self.list {
-            conflicts.push("--list");
-        }
-        if self.debug {
-            conflicts.push("--debug");
-        }
-        if self.flamegraph {
-            conflicts.push("--flamegraph");
-        }
-        if self.flamechart {
-            conflicts.push("--flamechart");
-        }
-        if self.evm_profile.is_some() {
-            conflicts.push("--evm-profile");
-        }
-        if self.junit {
-            conflicts.push("--junit");
-        }
-        if coverage {
-            conflicts.push("coverage");
-        }
-        if self.showmap_out.is_some() {
-            conflicts.push("--showmap-out");
-        }
-        if self.replay_symbolic_artifact.is_some() {
-            conflicts.push("--replay-symbolic-artifact");
-        }
+        let conflicts = enabled_flags([
+            (self.list, "--list"),
+            (self.debug, "--debug"),
+            (self.flamegraph, "--flamegraph"),
+            (self.flamechart, "--flamechart"),
+            (self.evm_profile.is_some(), "--evm-profile"),
+            (self.junit, "--junit"),
+            (self.json_file.is_some(), "--json-file"),
+            (coverage, "coverage"),
+            (self.showmap_out.is_some(), "--showmap-out"),
+            (self.replay_symbolic_artifact.is_some(), "--replay-symbolic-artifact"),
+        ]);
         if !conflicts.is_empty() {
             bail!(
                 "`--mutate` cannot be combined with: {}. Re-run without those flags to use \
@@ -1188,35 +1183,57 @@ impl TestArgs {
                 conflicts.join(", ")
             );
         }
+        Ok(())
+    }
 
+    pub(crate) fn ensure_coverage_mode_compatible(&self) -> Result<()> {
+        self.ensure_mutation_mode_compatible(true)?;
+        let conflicts = enabled_flags([
+            (shell::is_json(), "--json"),
+            (self.junit, "--junit"),
+            (self.json_file.is_some(), "--json-file"),
+            (self.list, "--list"),
+            (self.debug, "--debug"),
+            (self.flamegraph, "--flamegraph"),
+            (self.flamechart, "--flamechart"),
+            (self.evm_profile.is_some(), "--evm-profile"),
+            (self.showmap_out.is_some(), "--showmap-out"),
+            (self.brutalize, "--brutalize"),
+            (self.replay_symbolic_artifact.is_some(), "--replay-symbolic-artifact"),
+        ]);
+        if !conflicts.is_empty() {
+            bail!(
+                "`forge coverage` cannot be combined with: {}. Use `--report lcov` for an \
+                 interoperable coverage report or `--report attribution` for per-test JSON \
+                attribution.",
+                conflicts.join(", ")
+            );
+        }
         Ok(())
     }
 
     /// Builds a `ShowmapConfig` from the showmap CLI flags, if `--showmap-out` is set.
     fn showmap_config(&self) -> Result<Option<ShowmapConfig>> {
-        if let Some(showmap) = self.showmap_override.clone() {
-            validate_showmap_config(&showmap)?;
-            return Ok(Some(showmap));
-        }
-
-        // Default trial id uses nanosecond precision so back-to-back invocations
-        // don't collide and overwrite each other's output files.
-        let trial = self.showmap_trial.clone().unwrap_or_else(|| {
-            let ns = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            format!("trial-{ns}")
-        });
-        let Some(out_dir) = self.showmap_out.clone() else { return Ok(None) };
-        let showmap = ShowmapConfig {
-            out_dir,
-            approach: self.showmap_approach.clone(),
-            trial,
-            per_input: self.showmap_per_input,
-            domain: self.showmap_domain.into(),
-            corpus_dir: self.showmap_corpus_dir.clone(),
-            emit_files: true,
+        let showmap = match (&self.showmap_override, &self.showmap_out) {
+            (Some(showmap), _) => showmap.clone(),
+            (None, Some(out_dir)) => ShowmapConfig {
+                out_dir: out_dir.clone(),
+                approach: self.showmap_approach.clone(),
+                // Default trial id uses nanosecond precision so back-to-back invocations
+                // don't collide and overwrite each other's output files.
+                trial: self.showmap_trial.clone().unwrap_or_else(|| {
+                    let ns = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    format!("trial-{ns}")
+                }),
+                per_input: self.showmap_per_input,
+                domain: self.showmap_domain.into(),
+                corpus_dir: self.showmap_corpus_dir.clone(),
+                emit_files: true,
+            },
+            (None, None) => return Ok(None),
         };
         validate_showmap_config(&showmap)?;
         Ok(Some(showmap))
@@ -1224,25 +1241,45 @@ impl TestArgs {
 
     /// Restricts this test invocation to fuzz and invariant tests.
     pub(crate) const fn enable_fuzz_only(&mut self) {
-        self.fuzz_only = FuzzOnlyMode::Enabled;
+        self.fuzz_only = true;
     }
 
     /// Restricts this test invocation to fuzz and invariant tests and enables a default fuzz corpus
     /// dir after user config is loaded.
     pub(crate) const fn enable_fuzz_only_with_auto_fuzz_corpus(&mut self) {
-        self.fuzz_only = FuzzOnlyMode::WithAutoFuzzCorpus;
+        self.fuzz_only = true;
+        self.auto_fuzz_corpus = true;
     }
 
-    fn apply_auto_fuzz_corpus_dir(&self, config: &mut Config) {
-        if !self.fuzz_only.uses_auto_fuzz_corpus() {
-            return;
-        }
-
-        if config.fuzz.corpus.corpus_dir.is_none() {
+    fn apply_test_config_overrides(&self, config: &mut Config) {
+        if self.auto_fuzz_corpus && config.fuzz.corpus.corpus_dir.is_none() {
             config.fuzz.corpus.corpus_dir = Some(match &config.fuzz.failure_persist_dir {
                 Some(root) => root.join(AUTO_CORPUS_DIR),
                 None => config.cache_path.join(AUTO_FUZZ_FAILURE_DIR).join(AUTO_CORPUS_DIR),
             });
+        }
+        if self.debug {
+            if !config.extra_output.contains(&ContractOutputSelection::StorageLayout) {
+                config.extra_output.push(ContractOutputSelection::StorageLayout);
+            }
+            // Full build infos keep the sources the compiler saw, which dynamic test linking
+            // rewrites in test files.
+            if let Err(error) = config.enable_debug_build_info() {
+                let _ = sh_warn!(
+                    "the debugger may show source files that differ from the compiled ones: {error:#}"
+                );
+            }
+        }
+    }
+
+    /// Disables gas report sampling unless a gas report is requested, in which case isolation is
+    /// enabled for more correct gas accounting.
+    const fn apply_gas_report_overrides(&self, config: &mut Config, evm_opts: &mut EvmOpts) {
+        if self.gas_report {
+            evm_opts.isolate = true;
+        } else {
+            config.fuzz.gas_report_samples = 0;
+            config.invariant.gas_report_samples = 0;
         }
     }
 
@@ -1279,67 +1316,55 @@ impl TestArgs {
         filter: &ProjectPathsAwareFilter,
         multi_network: &MultiNetworkConfig,
     ) -> Result<()> {
-        if !self.fuzz_only.is_enabled() {
+        if !self.fuzz_only {
             return Ok(());
         }
-        let counts = matched_engine_counts(output, config, inline_config, filter, multi_network);
-        if counts.fuzz == 0 && counts.invariant == 0 {
-            return Ok(());
+        let matcher = TestFunctionMatcher::new(config, inline_config, None);
+        let (mut fuzz, mut invariant) = (0, 0);
+        for (id, _, abi) in matching_test_contracts(output, config, &matcher, filter) {
+            let (f, i) = matcher.count_fuzz_engine_targets(filter, &id, abi, multi_network);
+            fuzz += f;
+            invariant += i;
         }
-
-        if counts.fuzz == 0 && counts.invariant > 0 {
-            if self.fuzz_frontier_dir.is_some() {
+        let unused: &[(bool, &str, &str)] = if fuzz == 0 && invariant > 0 {
+            &[
+                (
+                    self.fuzz_frontier_dir.is_some() && self.invariant_frontier_dir.is_none(),
+                    "--frontier-dir",
+                    "fuzz",
+                ),
+                (
+                    self.fuzz_frontier_limit.is_some() && self.invariant_frontier_limit.is_none(),
+                    "--frontier-limit",
+                    "fuzz",
+                ),
+                (self.fuzz_run.is_some(), "--fuzz-run", "fuzz"),
+            ]
+        } else if invariant == 0 && fuzz > 0 {
+            &[
+                (self.invariant_depth.is_some(), "--depth", "invariant"),
+                (self.invariant_min_depth.is_some(), "--min-depth", "invariant"),
+                (self.invariant_depth_mode.is_some(), "--depth-mode", "invariant"),
+                (self.invariant_workers.is_some(), "--workers", "invariant"),
+            ]
+        } else {
+            &[]
+        };
+        for (set, flag, engine) in unused {
+            if *set {
                 sh_warn!(
-                    "`--frontier-dir` only applies to fuzz tests; no matched fuzz tests were found."
-                )?;
-            }
-            if self.fuzz_frontier_limit.is_some() {
-                sh_warn!(
-                    "`--frontier-limit` only applies to fuzz tests; no matched fuzz tests were found."
-                )?;
-            }
-            if self.fuzz_run.is_some() {
-                sh_warn!(
-                    "`--fuzz-run` only applies to fuzz tests; no matched fuzz tests were found."
-                )?;
-            }
-            if self.fuzz_input_file.is_some() {
-                sh_warn!(
-                    "`--fuzz-input-file` only applies to fuzz tests; no matched fuzz tests were found."
-                )?;
-            }
-        }
-
-        if counts.invariant == 0 && counts.fuzz > 0 {
-            if self.invariant_depth.is_some() {
-                sh_warn!(
-                    "`--depth` only applies to invariant tests; no matched invariant tests were found."
-                )?;
-            }
-            if self.invariant_min_depth.is_some() {
-                sh_warn!(
-                    "`--min-depth` only applies to invariant tests; no matched invariant tests were found."
-                )?;
-            }
-            if self.invariant_depth_mode.is_some() {
-                sh_warn!(
-                    "`--depth-mode` only applies to invariant tests; no matched invariant tests were found."
-                )?;
-            }
-            if self.invariant_workers.is_some() {
-                sh_warn!(
-                    "`--workers` only applies to invariant tests; no matched invariant tests were found."
+                    "`{flag}` only applies to {engine} tests; no matched {engine} tests were found."
                 )?;
             }
         }
-
         Ok(())
     }
 
     /// Builds the delegated `forge test` invocation for `forge fuzz run`.
     pub(crate) fn from_fuzz_run(args: FuzzRunArgs) -> Self {
-        let mut test = Self {
-            fuzz_only: FuzzOnlyMode::Enabled,
+        let campaign = args.campaign;
+        Self {
+            fuzz_only: true,
             global: args.global,
             path: args.path,
             gas_report: args.gas_report,
@@ -1360,64 +1385,55 @@ impl TestArgs {
             filter: args.filter,
             evm: args.evm,
             build: args.build,
+            fuzz_seed: campaign.seed,
+            fuzz_runs: campaign.runs,
+            invariant_runs_override: campaign.runs,
+            fuzz_timeout: campaign.timeout.map(u64::from),
+            invariant_timeout_override: campaign.timeout,
+            fuzz_dictionary_weight: campaign.dictionary_weight,
+            invariant_dictionary_weight: campaign.dictionary_weight,
+            fuzz_dictionary_addresses: campaign.dictionary_addresses.clone(),
+            invariant_dictionary_addresses: campaign.dictionary_addresses,
+            fuzz_dictionary_values: campaign.dictionary_values.clone(),
+            invariant_dictionary_values: campaign.dictionary_values,
+            fuzz_dictionary_literals: campaign.dictionary_literals.clone(),
+            invariant_dictionary_literals: campaign.dictionary_literals,
+            fuzz_corpus_random_sequence_weight: campaign.corpus_random_sequence_weight,
+            invariant_corpus_random_sequence_weight: campaign.corpus_random_sequence_weight,
+            fuzz_corpus_dir: campaign.corpus_dir.clone(),
+            invariant_corpus_dir: campaign.corpus_dir,
+            fuzz_payable_value_weight: campaign.payable_value_weight,
+            invariant_payable_value_weight: campaign.payable_value_weight,
+            fuzz_mutation_weight_splice: campaign.mutation_weight_splice,
+            invariant_mutation_weight_splice: campaign.mutation_weight_splice,
+            fuzz_mutation_weight_repeat: campaign.mutation_weight_repeat,
+            invariant_mutation_weight_repeat: campaign.mutation_weight_repeat,
+            fuzz_mutation_weight_interleave: campaign.mutation_weight_interleave,
+            invariant_mutation_weight_interleave: campaign.mutation_weight_interleave,
+            fuzz_mutation_weight_prefix: campaign.mutation_weight_prefix,
+            invariant_mutation_weight_prefix: campaign.mutation_weight_prefix,
+            fuzz_mutation_weight_suffix: campaign.mutation_weight_suffix,
+            invariant_mutation_weight_suffix: campaign.mutation_weight_suffix,
+            fuzz_mutation_weight_abi: campaign.mutation_weight_abi,
+            invariant_mutation_weight_abi: campaign.mutation_weight_abi,
+            fuzz_mutation_weight_cmp: campaign.mutation_weight_cmp,
+            invariant_mutation_weight_cmp: campaign.mutation_weight_cmp,
+            fuzz_frontier_dir: campaign.frontier_dir.clone(),
+            invariant_frontier_dir: campaign.frontier_dir,
+            fuzz_frontier_limit: campaign.frontier_limit,
+            invariant_frontier_limit: campaign.frontier_limit,
+            invariant_depth: campaign.depth,
+            invariant_min_depth: campaign.min_depth,
+            invariant_depth_mode: campaign.depth_mode,
+            invariant_workers: campaign.workers,
             ..Self::default()
-        };
-        test.apply_fuzz_run_campaign(args.campaign);
-        test
-    }
-
-    fn apply_fuzz_run_campaign(&mut self, campaign: CampaignArgs) {
-        self.fuzz_seed = campaign.seed;
-        self.fuzz_runs = campaign.runs;
-        self.invariant_runs_override = campaign.runs;
-
-        self.fuzz_timeout = campaign.timeout.map(u64::from);
-        self.invariant_timeout_override = campaign.timeout;
-
-        self.fuzz_dictionary_weight = campaign.dictionary_weight;
-        self.invariant_dictionary_weight = campaign.dictionary_weight;
-        self.fuzz_dictionary_addresses = campaign.dictionary_addresses.clone();
-        self.invariant_dictionary_addresses = campaign.dictionary_addresses;
-        self.fuzz_dictionary_values = campaign.dictionary_values.clone();
-        self.invariant_dictionary_values = campaign.dictionary_values;
-        self.fuzz_dictionary_literals = campaign.dictionary_literals.clone();
-        self.invariant_dictionary_literals = campaign.dictionary_literals;
-
-        self.fuzz_corpus_random_sequence_weight = campaign.corpus_random_sequence_weight;
-        self.invariant_corpus_random_sequence_weight = campaign.corpus_random_sequence_weight;
-        self.fuzz_corpus_dir = campaign.corpus_dir.clone();
-        self.invariant_corpus_dir = campaign.corpus_dir;
-
-        self.fuzz_payable_value_weight = campaign.payable_value_weight;
-        self.invariant_payable_value_weight = campaign.payable_value_weight;
-        self.fuzz_mutation_weight_splice = campaign.mutation_weight_splice;
-        self.invariant_mutation_weight_splice = campaign.mutation_weight_splice;
-        self.fuzz_mutation_weight_repeat = campaign.mutation_weight_repeat;
-        self.invariant_mutation_weight_repeat = campaign.mutation_weight_repeat;
-        self.fuzz_mutation_weight_interleave = campaign.mutation_weight_interleave;
-        self.invariant_mutation_weight_interleave = campaign.mutation_weight_interleave;
-        self.fuzz_mutation_weight_prefix = campaign.mutation_weight_prefix;
-        self.invariant_mutation_weight_prefix = campaign.mutation_weight_prefix;
-        self.fuzz_mutation_weight_suffix = campaign.mutation_weight_suffix;
-        self.invariant_mutation_weight_suffix = campaign.mutation_weight_suffix;
-        self.fuzz_mutation_weight_abi = campaign.mutation_weight_abi;
-        self.invariant_mutation_weight_abi = campaign.mutation_weight_abi;
-        self.fuzz_mutation_weight_cmp = campaign.mutation_weight_cmp;
-        self.invariant_mutation_weight_cmp = campaign.mutation_weight_cmp;
-
-        self.fuzz_frontier_dir = campaign.frontier_dir;
-        self.fuzz_frontier_limit = campaign.frontier_limit;
-        self.invariant_depth = campaign.depth;
-        self.invariant_min_depth = campaign.min_depth;
-        self.invariant_depth_mode = campaign.depth_mode;
-        self.invariant_workers = campaign.workers;
+        }
     }
 
     fn load_symbolic_artifact_replay(&self) -> Result<Option<SymbolicArtifactReplayConfig>> {
         let Some(path) = &self.replay_symbolic_artifact else {
             return Ok(None);
         };
-
         if !self.filter.is_empty() || self.path.is_some() {
             bail!(
                 "symbolic artifact mode cannot be combined with test selection filters; \
@@ -1425,124 +1441,192 @@ impl TestArgs {
             );
         }
 
-        let value = foundry_common::fs::read_json_file::<serde_json::Value>(path).wrap_err(
-            format!("failed to read symbolic counterexample artifact {}", path.display()),
-        )?;
+        let display = path.display();
+        let value = fs::read_json_file::<serde_json::Value>(path)
+            .wrap_err(format!("failed to read symbolic counterexample artifact {display}"))?;
         let schema_version =
             value.get("schema_version").and_then(serde_json::Value::as_u64).ok_or_else(|| {
                 eyre::eyre!(
-                    "symbolic counterexample artifact {} is missing numeric schema_version",
-                    path.display()
+                    "symbolic counterexample artifact {display} is missing numeric schema_version"
                 )
             })?;
         if schema_version != 1 {
             bail!(
-                "unsupported symbolic counterexample artifact schema version {} in {}",
-                schema_version,
-                path.display()
+                "unsupported symbolic counterexample artifact schema version {schema_version} in {display}"
             );
         }
         let schema = value.get("schema").and_then(serde_json::Value::as_str).ok_or_else(|| {
-            eyre::eyre!(
-                "symbolic counterexample artifact {} is missing string schema",
-                path.display()
-            )
+            eyre::eyre!("symbolic counterexample artifact {display} is missing string schema")
         })?;
         if schema != SYMBOLIC_COUNTEREXAMPLE_ARTIFACT_SCHEMA {
-            bail!(
-                "unsupported symbolic counterexample artifact schema `{}` in {}",
-                schema,
-                path.display()
-            );
+            bail!("unsupported symbolic counterexample artifact schema `{schema}` in {display}");
         }
-        let artifact = serde_json::from_value::<SymbolicCounterexampleArtifact>(value).wrap_err(
-            format!("failed to parse symbolic counterexample artifact {}", path.display()),
-        )?;
+        let artifact = serde_json::from_value::<SymbolicCounterexampleArtifact>(value)
+            .wrap_err(format!("failed to parse symbolic counterexample artifact {display}"))?;
         if artifact.calls.is_empty() {
-            bail!("symbolic counterexample artifact {} has no calls", path.display());
+            bail!("symbolic counterexample artifact {display} has no calls");
         }
         if artifact.replay.status != SymbolicReplayStatus::Confirmed {
             bail!(
-                "symbolic counterexample artifact {} replay status must be confirmed, got {:?}",
-                path.display(),
+                "symbolic counterexample artifact {display} replay status must be confirmed, got {:?}",
                 artifact.replay.status,
             );
         }
-        let Some((artifact_path, contract_name)) = artifact.test.contract.rsplit_once(':') else {
+        let contract = &artifact.test.contract;
+        if !matches!(contract.rsplit_once(':'), Some((p, n)) if !p.is_empty() && !n.is_empty()) {
             bail!(
-                "symbolic counterexample artifact {} test.contract must be `path:Contract`, got `{}`",
-                path.display(),
-                artifact.test.contract,
-            );
-        };
-        if artifact_path.is_empty() || contract_name.is_empty() {
-            bail!(
-                "symbolic counterexample artifact {} test.contract must be `path:Contract`, got `{}`",
-                path.display(),
-                artifact.test.contract,
+                "symbolic counterexample artifact {display} test.contract must be `path:Contract`, got `{contract}`"
             );
         }
-
         Ok(Some(SymbolicArtifactReplayConfig { artifact, path: path.clone() }))
     }
 
+    fn load_fuzz_input(
+        &self,
+        output: &ProjectCompileOutput,
+        config: &Config,
+        inline_config: &InlineConfig,
+        filter: &ProjectPathsAwareFilter,
+    ) -> Result<Option<FuzzFailureReplayConfig>> {
+        let Some(path) = &self.fuzz_input_file else {
+            return Ok(None);
+        };
+        let failure = fs::read_json_file::<BaseCounterExample>(path)?;
+        let Some(selector) = failure.calldata.get(..4) else {
+            bail!(
+                "fuzz input file {} contains calldata shorter than a 4-byte selector",
+                path.display()
+            );
+        };
+        let targets =
+            matching_fuzz_replay_targets(output, config, inline_config, filter, selector)?;
+        let [(contract, test)] = targets.as_slice() else {
+            if targets.is_empty() {
+                bail!(
+                    "fuzz input file {} does not match any selected stateless fuzz test",
+                    path.display()
+                );
+            }
+            bail!(
+                "fuzz input file {} matches {} selected stateless fuzz tests; replay requires exactly one target",
+                path.display(),
+                targets.len()
+            );
+        };
+        Ok(Some(FuzzFailureReplayConfig {
+            failure: Arc::new(failure),
+            contract: contract.clone(),
+            test: test.clone(),
+        }))
+    }
+
+    /// Discovers test ABIs before contract and function filters select compilation roots.
+    fn compile_test_abis(
+        &self,
+        config: &Config,
+        test_filter: &ProjectPathsAwareFilter,
+    ) -> Result<(BTreeSet<PathBuf>, ProjectCompileOutput)> {
+        let mut project = config.create_project(config.cache, true)?;
+        let sources = source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS)
+            .chain(
+                // Preserve path-filter behavior for conventional test files while still
+                // scanning non-test fixtures under the test root.
+                source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS)
+                    .filter(|path| !path.is_sol_test() || test_filter.matches_path(path)),
+            )
+            .collect::<BTreeSet<_>>();
+        // ABI discovery does not need dynamic linking, whose job-specific cache prevents
+        // incremental ABI compilation after edits.
+        let output = compile_abi_project_cached(
+            &mut project,
+            ProjectCompiler::new()
+                .external_compilers(config)
+                .files(sources.iter().cloned())
+                .source_order_fallback(
+                    source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS).chain(
+                        source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS),
+                    ),
+                )
+                .quiet(true),
+        )?;
+        if output.has_compiler_errors() {
+            sh_println!("{output}")?;
+            bail!("Compilation failed");
+        }
+
+        Ok((sources, output))
+    }
+
     /// Returns a list of files that need to be compiled in order to run all the tests that match
-    /// the given filter.
+    /// the given filter, and the inline config parsed from the ABI-only compilation when one was
+    /// needed.
     ///
-    /// This means that it will return all sources that are not test contracts or that match the
-    /// filter. We want to compile all non-test sources always because tests might depend on them
-    /// dynamically through cheatcodes.
+    /// For filtered runs, this includes all configured source roots, non-test fixture roots, and
+    /// runnable tests that match the filter. Imported dependencies remain attached to those roots
+    /// so compiler profiles and restrictions apply to the complete source graph.
     #[instrument(target = "forge::test", skip_all)]
     fn get_sources_to_compile(
         &self,
         config: &Config,
         test_filter: &ProjectPathsAwareFilter,
-        inline_config: Option<Arc<InlineConfig>>,
         symbolic_artifact_replay: Option<&SymbolicArtifactReplayConfig>,
     ) -> Result<(BTreeSet<PathBuf>, Option<Arc<InlineConfig>>)> {
+        let src_files = || source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS);
+        let test_files = || source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS);
+
         // An empty filter doesn't filter out anything.
         // We can still optimize slightly by excluding scripts.
         if test_filter.is_empty() {
-            return Ok((
-                source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS)
-                    .chain(source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS))
-                    .collect(),
-                None,
-            ));
+            return Ok((src_files().chain(test_files()).collect(), None));
         }
 
+        let (sources, output) = self.compile_test_abis(config, test_filter)?;
+
+        let inline_config = Arc::new(InlineConfig::new_parsed(&output, config)?);
+        let test_matcher =
+            TestFunctionMatcher::new(config, &inline_config, symbolic_artifact_replay);
+        let paths = config.project_paths::<MultiCompilerLanguage>();
+        let empty_filter = EmptyTestFilter::default();
         let filter_args = test_filter.args();
         let has_contract_or_test_filter = filter_args.test_pattern.is_some()
             || filter_args.test_pattern_inverse.is_some()
             || filter_args.contract_pattern.is_some()
             || filter_args.contract_pattern_inverse.is_some();
-        if !has_contract_or_test_filter {
-            return Ok((
-                source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS)
-                    .chain(
-                        source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS)
-                            .filter(|path| test_filter.matches_path(path)),
-                    )
-                    .collect(),
-                None,
-            ));
-        }
 
-        let mut project = config.create_project(true, true)?;
-        let output = compile_abi_project(&mut project, ProjectCompiler::new().quiet(true))?;
-        if output.has_compiler_errors() {
-            sh_println!("{output}")?;
-            eyre::bail!("Compilation failed");
-        }
-
-        let inline_config = match inline_config {
-            Some(inline_config) => inline_config,
-            None => Arc::new(InlineConfig::new_parsed(&output, config)?),
-        };
-        let test_matcher =
-            TestFunctionMatcher::new(config, &inline_config, symbolic_artifact_replay);
-        let files = sources_to_compile_from_artifacts(config, test_filter, &output, &test_matcher);
-
+        // `MultiContractRunner::build` strips the root prefix from artifact source paths so the
+        // identifiers it constructs are project-relative. Match that here for the filter check
+        // (notably for the `--rerun` failure list, which is persisted relative) but return the
+        // original absolute source paths so downstream compilation can locate them.
+        let files = output
+            .artifact_ids()
+            .filter_map(|(id, artifact)| artifact.abi.as_ref().map(|abi| (id, abi)))
+            // Imported dependencies must remain attached to their roots so compilation restrictions
+            // apply to the entire source graph instead of compiling dependencies with default
+            // settings.
+            .filter(|(id, _)| sources.contains(&id.source))
+            .filter(|(id, abi)| {
+                if id.source.starts_with(&paths.sources) {
+                    return true;
+                }
+                if paths.is_script(&id.source) && !paths.is_test(&id.source) {
+                    return false;
+                }
+                let stripped = id.clone().with_stripped_file_prefixes(&config.root);
+                // ABI-only compilation can omit test functions with invalid bodies, so preserve the
+                // existing filter behavior for conventional test files instead of treating them as
+                // fixtures.
+                if stripped.source.is_sol_test() {
+                    return if has_contract_or_test_filter {
+                        test_matcher.matches_contract(test_filter, &stripped, abi)
+                    } else {
+                        test_filter.matches_path(&stripped.source)
+                    };
+                }
+                !test_matcher.matches_contract(&empty_filter, &stripped, abi)
+                    || test_matcher.matches_contract(test_filter, &stripped, abi)
+            })
+            .map(|(id, _)| id.source)
+            .collect();
         Ok((files, Some(inline_config)))
     }
 
@@ -1553,48 +1637,29 @@ impl TestArgs {
     ///
     /// Returns the test results for all matching tests.
     pub async fn compile_and_run(&mut self) -> Result<TestOutcome> {
-        if self.brutalize {
-            return self.compile_and_run_brutalized().await;
-        }
-
         self.ensure_mutation_mode_compatible(false)?;
-
-        let (
-            project_root,
-            config,
-            evm_opts,
-            output,
-            filter,
-            inline_config,
-            replay_symbolic_artifact,
-        ) = self.compile_project().await?;
+        if let Some(dir) = &self.dump {
+            ensure_dump_dir(dir)?;
+        }
+        let compiled = self.compile_project().await?;
         self.run_tests(
-            &project_root,
-            config,
-            evm_opts,
-            &output,
-            &filter,
+            &compiled.project_root,
+            compiled.config,
+            compiled.evm_opts,
+            &compiled.output,
+            &compiled.filter,
             TestExecutionOptions {
-                replay_symbolic_artifact,
-                ..TestExecutionOptions::default_run(inline_config)
+                replay_symbolic_artifact: compiled.replay_symbolic_artifact,
+                selected_sources: compiled.selected_sources,
+                ..TestExecutionOptions::default_run(compiled.inline_config)
             },
         )
         .await
     }
 
-    /// Compile and run tests with brutalization applied to source files.
-    async fn compile_and_run_brutalized(&mut self) -> Result<TestOutcome> {
-        let (mut config, evm_opts) = self.load_config_and_evm_opts()?;
-
-        // Reject an explicit historical `--fork-block-number` on Tron up front (tip-only forks).
-        ensure_tron_fork_is_tip_only(&evm_opts)?;
-
-        if install::install_missing_dependencies(&mut config).await && config.auto_detect_remappings
-        {
-            config = self.load_config()?;
-        }
-
-        let rerun_failures = self.rerun.then(|| last_run_failures(&config));
+    /// Copies the project into a temporary workspace, brutalizes its sources and rebases `config`
+    /// onto that workspace.
+    fn brutalize_workspace(&self, config: &mut Config) -> Result<TempDir> {
         let silent = shell::is_json();
         let temp_dir = TempDir::with_prefix("forge_brutalize_")?;
         let temp_path = temp_dir.path();
@@ -1604,111 +1669,57 @@ impl TestArgs {
                 "--brutalize value cast dirty-bits checks are ineffective with via-IR; memory and free-memory-pointer checks still apply"
             )?;
         }
-
         if !silent {
             sh_status!("Brutalizing source files...")?;
         }
-
-        workspace::copy_project(&config, temp_path)?;
-        let count = brutalizer::brutalize_project(&config, temp_path)?;
-
+        workspace::copy_project(config, temp_path)?;
+        let count = brutalizer::brutalize_project(config, temp_path)?;
         if !silent {
             sh_status!("Brutalized {count} source files, compiling from temp workspace...")?;
         }
 
         let test_failures_file = config.test_failures_file.clone();
-        let mut config = workspace::rebase_config_paths(&config, temp_path).sanitized();
+        *config = workspace::rebase_config_paths(config, temp_path).sanitized();
         config.test_failures_file = test_failures_file;
-        self.apply_auto_fuzz_corpus_dir(&mut config);
-        let project = config.project()?;
-        let project_root = project.paths.root.clone();
-        let replay_symbolic_artifact = self.load_symbolic_artifact_replay()?;
-        let filter = self.filter_with_rerun_failures(&config, rerun_failures)?;
-
-        let (files, inline_config) =
-            self.get_sources_to_compile(&config, &filter, None, replay_symbolic_artifact.as_ref())?;
-        let output = ProjectCompiler::new()
-            .dynamic_test_linking(config.dynamic_test_linking)
-            .quiet(shell::is_json() || self.junit)
-            .files(files)
-            .compile(&project)?;
-        let inline_config = match inline_config {
-            Some(inline_config) => inline_config,
-            None => Arc::new(InlineConfig::new_parsed(&output, &config)?),
-        };
-
-        self.run_tests(
-            &project_root,
-            config,
-            evm_opts,
-            &output,
-            &filter,
-            TestExecutionOptions {
-                replay_symbolic_artifact,
-                ..TestExecutionOptions::default_run(inline_config)
-            },
-        )
-        .await
+        Ok(temp_dir)
     }
 
-    async fn compile_project(
-        &mut self,
-    ) -> Result<(
-        PathBuf,
-        Config,
-        EvmOpts,
-        ProjectCompileOutput,
-        ProjectPathsAwareFilter,
-        Arc<InlineConfig>,
-        Option<SymbolicArtifactReplayConfig>,
-    )> {
-        let should_default_fuzz_run_workers_to_auto =
-            self.fuzz_only.is_enabled() && self.invariant_workers.is_none();
-
+    async fn compile_project(&mut self) -> Result<CompiledTestProject> {
         // Merge all configs.
-        let (mut config, evm_opts) = self.load_config_and_evm_opts()?;
+        let (mut config, mut evm_opts) = self.load_config_and_evm_opts()?;
+        evm_opts.no_network = self.no_network;
 
         // Reject an explicit historical `--fork-block-number` on Tron before any dependency
         // install, compilation, or fork construction (Tron forks are tip-only).
         ensure_tron_fork_is_tip_only(&evm_opts)?;
 
-        if install::install_missing_dependencies(&mut config).await && config.auto_detect_remappings
-        {
-            // need to re-configure here to also catch additional remappings
-            config = self.load_config()?;
-        }
-        if should_default_fuzz_run_workers_to_auto && !config.invariant.workers_configured {
-            config.invariant.workers = InvariantWorkers::Auto;
-        }
-
-        if self.mutate.is_some() {
+        self.install_missing_dependencies(&mut config)?;
+        // After the install, which can reload the config.
+        config.restrict_inline_config = self.restrict_inline_config;
+        let brutalized_workspace =
+            if self.brutalize { Some(self.brutalize_workspace(&mut config)?) } else { None };
+        let should_mutate = self.mutate.is_some();
+        if should_mutate {
             // Force dyn test linking and cache usage for mutation testing after any config reload.
             config.dynamic_test_linking = true;
             config.cache = true;
+            apply_mutation_compiler_overrides(&mut config);
         }
-
-        self.apply_auto_fuzz_corpus_dir(&mut config);
+        self.apply_test_config_overrides(&mut config);
 
         // Set up the project.
-        let mut project = config.project()?;
+        let project = config.project()?;
         let project_root = project.paths.root.clone();
 
         let replay_symbolic_artifact = self.load_symbolic_artifact_replay()?;
-
         let mut filter = self.filter(&config)?;
         if let Some(replay) = &replay_symbolic_artifact {
             let filter_args = filter.args_mut();
             filter_args.test_pattern_inverse = None;
             filter_args.contract_pattern_inverse = None;
             filter_args.path_pattern_inverse = None;
-            let (path, contract) = replay
-                .artifact
-                .test
-                .contract
-                .rsplit_once(':')
-                .map_or(("", replay.artifact.test.contract.as_str()), |(path, contract)| {
-                    (path, contract)
-                });
+            let contract = replay.artifact.test.contract.as_str();
+            let (path, contract) = contract.rsplit_once(':').unwrap_or(("", contract));
             filter_args.test_pattern =
                 Some(Regex::new(&format!("^{}$", regex::escape(&replay.artifact.test.test)))?);
             filter_args.contract_pattern =
@@ -1719,43 +1730,60 @@ impl TestArgs {
         }
         trace!(target: "forge::test", ?filter, "using filter");
 
-        let dynamic_test_linking = config.dynamic_test_linking;
-        let quiet = shell::is_json() || self.junit;
-
-        if self.list {
-            let output = compile_abi_project(
-                &mut project,
-                ProjectCompiler::new().dynamic_test_linking(dynamic_test_linking).quiet(quiet),
-            )?;
-            let inline_config = Arc::new(InlineConfig::new_parsed(&output, &config)?);
-            return Ok((
-                project_root,
-                config,
-                evm_opts,
-                output,
-                filter,
-                inline_config,
-                replay_symbolic_artifact,
-            ));
-        }
-
-        let compile = |files| {
-            ProjectCompiler::new()
-                .dynamic_test_linking(dynamic_test_linking)
-                .quiet(quiet)
-                .files(files)
-                .compile(&project)
+        let compiler = ProjectCompiler::new()
+            .allow_linked_libraries(config.allow_linked_libraries || self.list)
+            .external_compilers(&config)
+            .dynamic_test_linking(config.dynamic_test_linking)
+            .quiet(shell::is_json() || self.junit);
+        let (output, selected_sources, inline_config) = if self.list {
+            let compiler = compiler.external_artifacts(false);
+            // Only the ABI is needed to list tests, so skip the full compile when possible.
+            let compiler = if filter.args().path_pattern.is_some()
+                && config.extra_output.is_empty()
+                && config.extra_output_files.is_empty()
+                && !config.build_info
+            {
+                let files = project
+                    .paths
+                    .input_files_iter()
+                    .filter(|path| filter.matches_path(path))
+                    .collect::<Vec<_>>();
+                if files.is_empty() { compiler } else { compiler.files(files) }
+            } else {
+                compiler
+            };
+            // Listing must not replace full artifacts with ABI-only ones, which later cached
+            // builds would treat as fresh.
+            let mut project = config.create_project(config.cache, true)?;
+            (compile_abi_project_cached(&mut project, compiler)?, BTreeSet::new(), None)
+        } else {
+            let (files, inline_config) =
+                self.get_sources_to_compile(&config, &filter, replay_symbolic_artifact.as_ref())?;
+            let compiler = if filter.is_empty() {
+                compiler
+            } else {
+                compiler.source_order_fallback(
+                    source_files_iter(&config.src, MultiCompilerLanguage::FILE_EXTENSIONS).chain(
+                        source_files_iter(&config.test, MultiCompilerLanguage::FILE_EXTENSIONS),
+                    ),
+                )
+            };
+            let output = compiler.files(files.clone()).compile(&project);
+            let output = if should_mutate {
+                output.wrap_err(
+                    "Mutation testing compiler profile failed to compile before applying mutations",
+                )?
+            } else {
+                output?
+            };
+            (output, files, inline_config)
         };
-
-        let (files, inline_config) =
-            self.get_sources_to_compile(&config, &filter, None, replay_symbolic_artifact.as_ref())?;
-        let output = compile(files)?;
         let inline_config = match inline_config {
             Some(inline_config) => inline_config,
             None => Arc::new(InlineConfig::new_parsed(&output, &config)?),
         };
 
-        Ok((
+        Ok(CompiledTestProject {
             project_root,
             config,
             evm_opts,
@@ -1763,102 +1791,64 @@ impl TestArgs {
             filter,
             inline_config,
             replay_symbolic_artifact,
-        ))
+            selected_sources,
+            _brutalized_workspace: brutalized_workspace,
+        })
     }
 
     pub(crate) async fn prepare_fuzz_minimize_replay(
         &mut self,
         corpus_dir: &Path,
     ) -> Result<FuzzMinimizeReplaySession> {
-        let (_, mut config, mut evm_opts, output, filter, inline_config, _) =
+        let CompiledTestProject { mut config, mut evm_opts, output, filter, inline_config, .. } =
             self.compile_project().await?;
 
         if config.fuzz.run == Some(0) {
             bail!("`fuzz.run` must be greater than 0");
         }
-
-        if self.gas_report {
-            evm_opts.isolate = true;
-        } else {
-            config.fuzz.gas_report_samples = 0;
-            config.invariant.gas_report_samples = 0;
+        self.apply_gas_report_overrides(&mut config, &mut evm_opts);
+        for corpus in [&mut config.fuzz.corpus, &mut config.invariant.corpus] {
+            corpus.corpus_dir.get_or_insert_with(|| corpus_dir.to_path_buf());
         }
-        if config.fuzz.corpus.corpus_dir.is_none() {
-            config.fuzz.corpus.corpus_dir = Some(corpus_dir.to_path_buf());
-        }
-        if config.invariant.corpus.corpus_dir.is_none() {
-            config.invariant.corpus.corpus_dir = Some(corpus_dir.to_path_buf());
-        }
-
         config.fuzz.seed = config.fuzz.seed.or(Some(U256::ZERO));
 
-        evm_opts.infer_network_from_fork().await;
+        evm_opts.infer_network_from_fork().await?;
+        config.networks = evm_opts.networks;
 
         let override_networks = inline_config.referenced_override_networks(&config.profile);
+        let (default_pass, override_passes) = network_passes(config, evm_opts, &override_networks);
         let mut passes = Vec::new();
-
-        if override_networks.is_empty() {
-            passes.push(
-                self.dispatch_fuzz_minimize_network(
-                    &evm_opts,
-                    config,
-                    evm_opts.clone(),
-                    &output,
-                    FuzzMinimizeNetworkPassOptions {
-                        inline_config: inline_config.clone(),
-                        multi_network: MultiNetworkConfig::default(),
-                    },
-                    &filter,
-                )
-                .await?,
-            );
-        } else {
-            let all_override_networks = override_networks.clone();
-            passes.push(
-                self.dispatch_fuzz_minimize_network(
-                    &evm_opts,
-                    config.clone(),
-                    evm_opts.clone(),
-                    &output,
-                    FuzzMinimizeNetworkPassOptions {
-                        inline_config: inline_config.clone(),
-                        multi_network: MultiNetworkConfig {
-                            all_override_networks: all_override_networks.clone(),
-                            pass_network: None,
-                        },
-                    },
-                    &filter,
-                )
-                .await?,
-            );
-
-            for &network in &override_networks {
-                let mut pass_evm_opts = evm_opts.clone();
-                pass_evm_opts.networks = network.into();
-                passes.push(
-                    self.dispatch_fuzz_minimize_network(
-                        &pass_evm_opts,
-                        config.clone(),
-                        pass_evm_opts.clone(),
+        for NetworkPass { config, evm_opts, multi_network } in
+            std::iter::once(default_pass).chain(override_passes)
+        {
+            let execution = TestExecutionOptions {
+                multi_network,
+                ..TestExecutionOptions::default_run(inline_config.clone())
+            };
+            let config = Arc::new(config);
+            passes.push(dispatch_network!(&evm_opts, |Net| {
+                let backend = Backend::<Net>::spawn(evm_opts.get_fork(
+                    &config,
+                    evm_opts.env.chain_id.unwrap_or_default(),
+                    None,
+                ))?;
+                let runner = self
+                    .build_runner::<Net>(
+                        config,
+                        evm_opts,
                         &output,
-                        FuzzMinimizeNetworkPassOptions {
-                            inline_config: inline_config.clone(),
-                            multi_network: MultiNetworkConfig {
-                                all_override_networks: all_override_networks.clone(),
-                                pass_network: Some(network),
-                            },
-                        },
-                        &filter,
+                        execution,
+                        backend,
+                        ExecutorBuilder::<Net>::new(),
                     )
-                    .await?,
-                );
-            }
+                    .await?;
+                fuzz_minimize_pass(runner, &filter)
+            }));
         }
 
         if passes.iter().all(|pass| pass.target_count == 0) {
             bail!("fuzz minimization requires at least one matched fuzz or invariant test");
         }
-
         Ok(FuzzMinimizeReplaySession { filter, passes })
     }
 
@@ -1880,6 +1870,19 @@ impl TestArgs {
             bail!("`fuzz.run` must be greater than 0");
         }
 
+        if self.list {
+            return list_from_output(
+                output,
+                &config,
+                &execution.inline_config,
+                filter,
+                self.fuzz_only,
+                execution.replay_symbolic_artifact.as_ref(),
+            );
+        }
+
+        execution.fuzz_input =
+            self.load_fuzz_input(output, &config, &execution.inline_config, filter)?;
         self.warn_unsupported_engine_flags(
             output,
             &config,
@@ -1888,25 +1891,8 @@ impl TestArgs {
             &execution.multi_network,
         )?;
 
-        if self.list {
-            return list_from_output(
-                output,
-                &config,
-                &execution.inline_config,
-                filter,
-                self.fuzz_only.is_enabled(),
-                execution.replay_symbolic_artifact.as_ref(),
-            );
-        }
-
-        // Explicitly enable isolation for gas reports for more correct gas accounting.
-        if self.gas_report {
-            evm_opts.isolate = true;
-        } else {
-            // Do not collect gas report traces if gas report is not enabled.
-            config.fuzz.gas_report_samples = 0;
-            config.invariant.gas_report_samples = 0;
-        }
+        let mut filter = filter.clone();
+        self.apply_gas_report_overrides(&mut config, &mut evm_opts);
 
         // Generate a random fuzz seed if none provided, for reproducibility.
         config.fuzz.seed = config
@@ -1914,8 +1900,6 @@ impl TestArgs {
             .seed
             .or_else(|| Some(U256::from_be_bytes(rand::rng().random::<[u8; 32]>())));
 
-        // Create test options from general project settings and compiler output.
-        execution.should_debug = self.debug;
         let trace_output = if self.flamegraph {
             Some(TraceOutputKind::Flamegraph)
         } else if self.flamechart {
@@ -1929,15 +1913,11 @@ impl TestArgs {
             evm_opts.verbosity = 3;
         }
 
-        // Enable internal tracing for more informative flamegraph/profile.
-        if !self.decode_internal && trace_output.is_some() {
-            self.decode_internal = true;
-        }
-
-        // Choose the internal function tracing mode, if --decode-internal is provided.
-        let decode_internal = if self.decode_internal {
-            // If more than one function matched, we enable simple tracing.
-            // If only one function matched, we enable full tracing. This is done in `run_tests`.
+        // Enable internal tracing for more informative flamegraph/profile. Simple tracing is
+        // upgraded to full tracing in `run_tests_inner` when exactly one test matches.
+        config.tracing = self.tracing.resolve(&config.tracing, evm_opts.verbosity);
+        let json_trace_depth = config.tracing.trace_depth;
+        execution.decode_internal = if config.tracing.decode_internal || trace_output.is_some() {
             InternalTraceMode::Simple
         } else {
             InternalTraceMode::None
@@ -1951,660 +1931,395 @@ impl TestArgs {
         ensure_tron_fork_is_tip_only(&evm_opts)?;
 
         // Auto-detect network from fork chain ID when not explicitly configured.
-        evm_opts.infer_network_from_fork().await;
+        evm_opts.infer_network_from_fork().await?;
+        // Inline configuration starts from this base config. Materialize the inferred execution
+        // network so unrelated inline overrides cannot erase the fork's EVM family.
+        config.networks = evm_opts.networks;
+        let verbosity = evm_opts.verbosity;
 
-        // Clone config and evm_opts before dispatch (needed for mutation testing).
-        let config_for_mutation = config.clone();
-        let evm_opts_for_mutation = evm_opts.clone();
+        let build_info_dir = config.project_paths::<MultiCompilerLanguage>().build_infos;
+        // Box each network's run so the dispatch arms' locals stay off this frame.
+        dispatch_network!(&evm_opts, |Net| {
+            Box::pin(async {
+                let backend = Backend::<Net>::spawn(evm_opts.get_fork(
+                    &config,
+                    evm_opts.env.chain_id.unwrap_or_default(),
+                    None,
+                ))?;
+                // Retain the baseline inputs for the mutation campaign.
+                let config_for_mutation = config.clone();
+                let evm_opts_for_mutation = evm_opts.clone();
 
-        // Detect per-test network annotations.
-        let override_networks =
-            execution.inline_config.referenced_override_networks(&config.profile);
-
-        let (libraries, mut outcome) = if override_networks.is_empty() {
-            // Single-pass: no per-test network overrides, use global network setting.
-            execution.decode_internal = decode_internal;
-            execution.multi_network = MultiNetworkConfig::default();
-            self.dispatch_network(
-                &evm_opts,
-                config,
-                evm_opts.clone(),
-                output,
-                filter,
-                execution.clone(),
-            )
-            .await?
-        } else {
-            // Multi-pass: run each distinct network separately and merge results.
-            let all_override_networks = override_networks.clone();
-            let multi_pass_timer = Instant::now();
-
-            // Default pass: global network, runs tests without an explicit network annotation.
-            let (libraries, mut outcome) = self
-                .dispatch_network(
-                    &evm_opts,
-                    config.clone(),
-                    evm_opts.clone(),
-                    output,
-                    filter,
-                    TestExecutionOptions {
-                        decode_internal,
-                        multi_network: MultiNetworkConfig {
-                            all_override_networks: all_override_networks.clone(),
-                            pass_network: None,
-                        },
-                        ..execution.clone()
-                    },
-                )
-                .await?;
-
-            // Override passes: one per annotated network.
-            for &network in &override_networks {
-                let mut pass_evm_opts = evm_opts.clone();
-                pass_evm_opts.networks = network.into();
-                let (_, pass_outcome) = self
-                    .dispatch_network(
-                        &pass_evm_opts,
-                        config.clone(),
-                        pass_evm_opts.clone(),
+                // Run each distinct per-test network annotation as a separate pass and merge
+                // results.
+                let override_networks =
+                    execution.inline_config.referenced_override_networks(&config.profile);
+                let is_multi_pass = !override_networks.is_empty();
+                let multi_pass_timer = Instant::now();
+                let (default_pass, override_passes) =
+                    network_passes(config, evm_opts, &override_networks);
+                let default_config = Arc::new(default_pass.config);
+                let default_verbosity = default_pass.evm_opts.verbosity;
+                let runner = self
+                    .build_runner::<Net>(
+                        default_config.clone(),
+                        default_pass.evm_opts,
                         output,
-                        filter,
                         TestExecutionOptions {
-                            decode_internal,
-                            multi_network: MultiNetworkConfig {
-                                all_override_networks: all_override_networks.clone(),
-                                pass_network: Some(network),
-                            },
+                            multi_network: default_pass.multi_network,
                             ..execution.clone()
                         },
+                        backend.clone(),
+                        ExecutorBuilder::<Net>::new(),
                     )
                     .await?;
-                merge_outcomes(&mut outcome, pass_outcome);
-            }
-
-            // Print the merged summary (per-pass summaries are suppressed in `run_tests_inner`).
-            if !self.summary && !shell::is_json() {
-                sh_println!("{}", outcome.summary(multi_pass_timer.elapsed()))?;
-            }
-            if self.summary && !outcome.results.is_empty() {
-                let summary_report = TestSummaryReport::new(self.detailed, outcome.clone());
-                sh_println!("{}", &summary_report)?;
-            }
-
-            (libraries, outcome)
-        };
-
-        if let Some(replay) = &execution.replay_symbolic_artifact {
-            let replayed = outcome.tests().count();
-            if replayed == 0 {
-                bail!(
-                    "symbolic artifact target `{}::{}` was not found",
-                    replay.artifact.test.contract,
-                    replay.artifact.test.test
-                );
-            }
-            if replayed > 1 {
-                bail!(
-                    "symbolic artifact target `{}::{}` matched {} tests; replay requires exactly one target",
-                    replay.artifact.test.contract,
-                    replay.artifact.test.test,
-                    replayed
-                );
-            }
-        }
-
-        if let Some(trace_output) = trace_output {
-            enum RenderedTraceOutput {
-                Flame {
-                    file_name: String,
-                    title: String,
-                    flame_chart: bool,
-                    folded_stack_trace: Vec<String>,
-                },
-                EvmProfile {
-                    profile_json: Vec<u8>,
-                    test_name: String,
-                    contract: String,
-                },
-            }
-
-            let rendered = {
-                let output_label = trace_output.label();
-                let no_tests = match trace_output {
-                    TraceOutputKind::EvmProfile(_) => {
-                        "cannot generate EVM profile: no tests were executed"
-                    }
-                    TraceOutputKind::Flamegraph | TraceOutputKind::Flamechart => {
-                        "no tests were executed"
-                    }
-                };
-                if !outcome.results.values().any(|suite| !suite.test_results.is_empty()) {
-                    return Err(eyre::eyre!("{no_tests}"));
+                let libraries = runner.libraries.clone();
+                let mut outcome = self
+                    .run_tests_inner(runner, default_config, default_verbosity, &mut filter, output)
+                    .await?;
+                for pass in override_passes {
+                    let (_, pass_outcome) =
+                        self.run_network_pass(pass, output, &mut filter, execution.clone()).await?;
+                    merge_outcomes(&mut outcome, pass_outcome);
                 }
-                let decoder = outcome.last_run_decoder.clone().ok_or_else(|| {
-                    eyre::eyre!("cannot generate {output_label}: missing trace decoder")
-                })?;
-                let (suite_name, test_name, test_result) = outcome
-                    .results
-                    .iter_mut()
-                    .find_map(|(suite_name, suite)| {
-                        suite.test_results.iter_mut().next().map(|(test_name, result)| {
-                            (suite_name.as_str(), test_name.as_str(), result)
-                        })
-                    })
-                    .ok_or_else(|| eyre::eyre!("{no_tests}"))?;
-                let contract = suite_name.split(':').next_back().unwrap();
-                let test_name_trimmed = test_name.trim_end_matches("()");
+                if is_multi_pass {
+                    // Per-pass summaries are suppressed in `run_tests_inner`.
+                    self.print_summary(&outcome, multi_pass_timer.elapsed())?;
+                }
 
-                let (_, arena) = test_result
-                    .traces
-                    .iter_mut()
-                    .find(|(kind, _)| *kind == TraceKind::Execution)
-                    .ok_or_else(|| {
-                        eyre::eyre!(
-                            "cannot generate {output_label} for {contract}::{test_name_trimmed}: \
-                             no execution trace (test may have failed in setUp/constructor or been \
-                             skipped)"
-                        )
-                    })?;
+                // Record failures once after merging all network passes, including successful runs.
+                persist_run_failures(&config_for_mutation, &outcome);
 
-                // Decode traces.
-                decode_trace_arena(arena, &decoder).await;
-
-                match trace_output {
-                    TraceOutputKind::Flamegraph | TraceOutputKind::Flamechart => {
-                        let mut folded_stack_trace =
-                            folded_stack_trace::build(arena, self.evm.isolate);
-                        let flame_chart = matches!(trace_output, TraceOutputKind::Flamechart);
-                        if flame_chart {
-                            folded_stack_trace.reverse();
-                        }
-                        let label = trace_output.label();
-                        RenderedTraceOutput::Flame {
-                            file_name: format!("cache/{label}_{contract}_{test_name_trimmed}.svg"),
-                            title: format!("{label} {contract}::{test_name_trimmed}"),
-                            flame_chart,
-                            folded_stack_trace,
-                        }
+                if let Some(replay) = &execution.replay_symbolic_artifact {
+                    let target = &replay.artifact.test;
+                    match outcome.tests().count() {
+                        0 => bail!(
+                            "symbolic artifact target `{}::{}` was not found",
+                            target.contract,
+                            target.test
+                        ),
+                        1 => {}
+                        replayed => bail!(
+                            "symbolic artifact target `{}::{}` matched {replayed} tests; replay requires exactly one target",
+                            target.contract,
+                            target.test
+                        ),
                     }
-                    TraceOutputKind::EvmProfile(EvmProfileFormat::Speedscope) => {
-                        let profile = speedscope::builder::build(
-                            arena,
-                            test_name_trimmed,
-                            contract,
-                            self.evm.isolate,
+                }
+
+                if let Some(path) = &self.json_file {
+                    let mut results =
+                        outcome.json_file_results.take().unwrap_or_else(|| outcome.results.clone());
+                    prepare_results_for_json(&mut results, verbosity, json_trace_depth);
+                    fs::write_json_file(path, &results)?;
+                }
+
+                if let Some(trace_output) = trace_output {
+                    self.render_trace_output(trace_output, &mut outcome).await?;
+                }
+
+                if self.debug {
+                    // Get first non-empty suite result. We will have only one such entry.
+                    let (_, _, test_result) =
+                        outcome.remove_first().ok_or_eyre("no tests were executed")?;
+                    let mut sources = ContractSources::from_project_output(
+                        output,
+                        project_root,
+                        Some(&libraries),
+                    )?;
+                    sources.insert_compiled_sources(&build_info_dir);
+
+                    let mut builder = DebuggerBuilder::new()
+                        .traces(test_result.traces)
+                        .sources(sources)
+                        .breakpoints(test_result.breakpoints);
+                    if let Some(decoder) = &outcome.last_run_decoder {
+                        builder = builder.decoder(decoder);
+                    }
+                    if let Some(known_contracts) = &outcome.known_contracts {
+                        builder = builder.known_contracts(known_contracts);
+                    }
+                    builder.run(self.dump.as_deref())?;
+                }
+
+                // All tests have been run once before reaching this point
+                if let Some(mutate) = &self.mutate {
+                    if outcome.failed() > 0 {
+                        bail!(
+                            "Mutation testing compiler profile failed its unmutated baseline run; \
+                         adjust `--mutation-via-ir` / `--mutation-optimizer-runs` or fix the tests \
+                         before running mutation testing"
                         );
-                        RenderedTraceOutput::EvmProfile {
-                            profile_json: serde_json::to_vec(&profile)?,
-                            test_name: test_name_trimmed.to_string(),
-                            contract: contract.to_string(),
-                        }
                     }
-                }
-            };
+                    // A green baseline that ran zero non-skipped tests would report every
+                    // compileable mutant as `Alive`, so hard-error instead of producing a
+                    // misleading report.
+                    if outcome.successes().next().is_none() {
+                        bail!(
+                            "Mutation testing requires at least one passing baseline test; the \
+                             current filter/path selection matched zero non-skipped tests. Loosen \
+                             `--match-test` / `--match-contract` / `--match-path` or check the \
+                             project layout."
+                        );
+                    }
+                    // Clap can't express this conflict because `--mutate` takes an optional list of
+                    // paths.
+                    if !mutate.is_empty() && self.mutate_path.is_some() {
+                        bail!(
+                            "`--mutate-path <PATTERN>` cannot be combined with explicit paths passed to `--mutate`; pass either paths or a glob pattern, not both"
+                        );
+                    }
+                    // The mutation runner builds a single-pass `MultiContractRunner` and does not
+                    // honor inline per-test network annotations, which would silently run tests on
+                    // the wrong network and produce false survivors / kills.
+                    if is_multi_pass {
+                        bail!(
+                            "Mutation testing does not yet support inline per-test network \
+                             overrides (found {} annotated network(s)). Re-run without `--mutate` \
+                             or remove the per-test network annotations.",
+                            override_networks.len()
+                        );
+                    }
+                    ensure_mutation_workspace_safe(&config_for_mutation)?;
 
-            match rendered {
-                RenderedTraceOutput::Flame {
-                    file_name,
-                    title,
-                    flame_chart,
-                    folded_stack_trace,
-                } => {
-                    let file =
-                        std::fs::File::create(&file_name).wrap_err("failed to create file")?;
-                    let file = std::io::BufWriter::new(file);
-
-                    let mut options = inferno::flamegraph::Options::default();
-                    options.title = title;
-                    options.count_name = "gas".to_string();
-                    options.flame_chart = flame_chart;
-
-                    inferno::flamegraph::from_lines(
-                        &mut options,
-                        folded_stack_trace.iter().map(String::as_str),
-                        file,
+                    let json_output = shell::is_json();
+                    let selected_sources_relative = execution
+                        .selected_sources
+                        .iter()
+                        .filter_map(|path| {
+                            path.strip_prefix(&config_for_mutation.root).ok().map(PathBuf::from)
+                        })
+                        .collect::<Vec<_>>();
+                    let mutation_config = MutationRunConfig {
+                        mutate_paths: mutate.clone(),
+                        mutate_path_pattern: self.mutate_path.clone(),
+                        mutate_contract_pattern: self.mutate_contract.clone(),
+                        num_workers: self.mutation_jobs.unwrap_or(0),
+                        show_progress: self.show_progress,
+                        json_output,
+                        // Carry the filter the baseline actually used (positional path shorthand
+                        // folded into `path_pattern`, `--rerun` failures injected into
+                        // `test_pattern`) and its isolation flag so every mutant exercises the
+                        // exact same test set.
+                        filter_args: filter.args().clone(),
+                        rerun_failures: filter.rerun_failures().map(<[RerunFailure]>::to_vec),
+                        selected_sources_relative,
+                        isolate: evm_opts_for_mutation.isolate,
+                    };
+                    let result = run_mutation_testing(
+                        Arc::new(config_for_mutation),
+                        output,
+                        evm_opts_for_mutation,
+                        backend,
+                        ExecutorBuilder::<Net>::new(),
+                        mutation_config,
                     )
-                    .wrap_err("failed to write svg")?;
-                    sh_println!("Saved to {file_name}")?;
-
-                    if let Err(e) = opener::open(&file_name) {
-                        sh_err!("Failed to open {file_name}; please open it manually: {e}")?;
+                    .await?;
+                    if result.cancelled {
+                        std::process::exit(130);
                     }
-                }
-                RenderedTraceOutput::EvmProfile { profile_json, test_name, contract } => {
-                    let profile_path = format!("cache/evm_profile_{contract}_{test_name}.json");
-                    fs::write(&profile_path, &profile_json)?;
-
-                    sh_println!("Profile saved to {profile_path}")?;
-
-                    if self.no_open {
-                        return Ok(outcome);
+                    if json_output {
+                        let json_output = result.summary.to_json_output(result.duration_secs);
+                        sh_println!("{}", serde_json::to_string(&json_output)?)?;
                     }
-
-                    evm_profile_server::serve_and_open(profile_json, &test_name, &contract).await?;
-                }
-            }
-        }
-
-        if execution.should_debug {
-            // Get first non-empty suite result. We will have only one such entry.
-            let (_, _, test_result) =
-                outcome.remove_first().ok_or_eyre("no tests were executed")?;
-
-            let sources =
-                ContractSources::from_project_output(output, project_root, Some(&libraries))?;
-
-            // Prefer execution traces for normal debug runs, but when execution never starts
-            // (for example if `setUp()` reverts), fall back to available setup/deployment traces.
-            let mut traces = {
-                let execution = test_result
-                    .traces
-                    .iter()
-                    .filter(|(kind, _)| kind.is_execution())
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if execution.is_empty() { test_result.traces.clone() } else { execution }
-            };
-            if let Some(decoder) = &outcome.last_run_decoder {
-                for (_, arena) in &mut traces {
-                    decode_trace_arena(arena, decoder).await;
-                }
-            }
-
-            // Run the debugger.
-            let mut builder = Debugger::builder()
-                .traces(traces)
-                .sources(sources)
-                .breakpoints(test_result.breakpoints)
-                .layout(self.debug_layout.unwrap_or_default());
-
-            if let Some(decoder) = &outcome.last_run_decoder {
-                builder = builder.decoder(decoder);
-            }
-
-            let mut debugger = builder.build();
-            if let Some(dump_path) = &self.dump {
-                debugger.dump_to_file(dump_path)?;
-            } else {
-                debugger.try_run_tui()?;
-            }
-        }
-
-        // All tests have been run once before reaching this point
-        if let Some(mutate) = &self.mutate {
-            // Check outcome here, stop if any test failed
-            if outcome.failed() > 0 {
-                eyre::bail!("Cannot run mutation testing with failed tests");
-            }
-
-            // A green baseline that ran zero non-skipped tests is not useful:
-            // every compileable mutant would be reported as `Alive` (no test
-            // failed, so nothing killed it), which produces a wildly
-            // misleading mutation report. Hard-error so users get an actual
-            // signal that their filter / path / setup matched nothing.
-            if outcome.successes().next().is_none() {
-                eyre::bail!(
-                    "Mutation testing requires at least one passing baseline test; the current \
-                     filter/path selection matched zero non-skipped tests. Loosen `--match-test` / \
-                     `--match-contract` / `--match-path` or check the project layout."
-                );
-            }
-
-            // Explicit paths on --mutate cannot be combined with the --mutate-path
-            // glob filter: clap can't express this directly because --mutate takes
-            // an optional list of paths.
-            if !mutate.is_empty() && self.mutate_path.is_some() {
-                eyre::bail!(
-                    "`--mutate-path <PATTERN>` cannot be combined with explicit paths passed to `--mutate`; pass either paths or a glob pattern, not both"
-                );
-            }
-
-            // The mutation runner builds a single-pass `MultiContractRunner`
-            // (`runner.rs::compile_and_test_inner`) and does not honor inline
-            // per-test network annotations. If the project declares network
-            // overrides, running mutation testing would silently execute those
-            // tests on the wrong network and produce false survivors / kills.
-            // Bail with a clear error rather than do the wrong thing silently.
-            if !override_networks.is_empty() {
-                eyre::bail!(
-                    "Mutation testing does not yet support inline per-test network overrides \
-                     (found {} annotated network(s)). Re-run without `--mutate` or remove the \
-                     per-test network annotations.",
-                    override_networks.len()
-                );
-            }
-
-            // The mutation runner symlinks dependency directories (`lib`,
-            // `node_modules`, `dependencies`) into each per-mutant TempDir for
-            // performance — see `workspace::copy_project`. That isolation
-            // breaks down if tests can write to those shared trees, either via
-            // `vm.writeFile` (broad `fs_permissions`) or arbitrary `ffi` calls.
-            // Detect both up front so users aren't surprised by races or
-            // corruption of their real dependency tree.
-            if config_for_mutation.ffi {
-                eyre::bail!(
-                    "Mutation testing is unsafe with `ffi = true`: per-mutant workspaces share \
-                     symlinked dependency directories, and arbitrary FFI commands run by tests \
-                     can race or corrupt the real `lib`/`node_modules`/`dependencies` trees. \
-                     Disable ffi in your foundry.toml to run mutation tests."
-                );
-            }
-
-            // Only refuse write-capable `fs_permissions` whose path can actually
-            // reach one of the symlinked dependency trees. Scoped writes (e.g.
-            // `./out`, `./snapshots`) are safe because they target paths that
-            // never resolve into the shared `lib`/`node_modules`/`dependencies`
-            // trees.
-            let root = &config_for_mutation.root;
-            let canonicalize_through_existing_ancestor = |path: &Path| -> PathBuf {
-                let resolved =
-                    if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
-                if let Ok(canon) = dunce::canonicalize(&resolved) {
-                    return canon;
+                    outcome = TestOutcome::empty(None, true);
                 }
 
-                let mut missing = Vec::new();
-                let mut ancestor = resolved.as_path();
-                while !ancestor.exists() {
-                    let Some(name) = ancestor.file_name() else { break };
-                    missing.push(name.to_owned());
-                    let Some(parent) = ancestor.parent() else { break };
-                    ancestor = parent;
-                }
-
-                let mut canon = dunce::canonicalize(ancestor).unwrap_or_else(|_| ancestor.into());
-                for component in missing.iter().rev() {
-                    canon.push(component);
-                }
-                canon
-            };
-
-            let mut shared_dep_dirs: Vec<PathBuf> = config_for_mutation
-                .libs
-                .iter()
-                .filter(|p| p.exists())
-                .map(|p| canonicalize_through_existing_ancestor(p))
-                .collect();
-            for dep_dir in ["node_modules", "dependencies"] {
-                let dep_path = root.join(dep_dir);
-                if dep_path.exists() && dep_path.is_dir() {
-                    shared_dep_dirs.push(canonicalize_through_existing_ancestor(&dep_path));
-                }
-            }
-
-            let effective_permission = |path: &Path| -> Option<FsAccessPermission> {
-                let mut max_path_len = 0;
-                let mut highest_permission = FsAccessPermission::None;
-
-                for perm in &config_for_mutation.fs_permissions.permissions {
-                    let permission_path = canonicalize_through_existing_ancestor(&perm.path);
-                    if path.starts_with(&permission_path) {
-                        let path_len = permission_path.components().count();
-                        if path_len > max_path_len {
-                            max_path_len = path_len;
-                            highest_permission = perm.access;
-                        } else if path_len == max_path_len {
-                            highest_permission = match (highest_permission, perm.access) {
-                                (FsAccessPermission::ReadWrite, _)
-                                | (FsAccessPermission::Read, FsAccessPermission::Write)
-                                | (FsAccessPermission::Write, FsAccessPermission::Read) => {
-                                    FsAccessPermission::ReadWrite
-                                }
-                                (FsAccessPermission::None, perm) => perm,
-                                (existing_perm, _) => existing_perm,
-                            };
-                        }
-                    }
-                }
-
-                (max_path_len > 0).then_some(highest_permission)
-            };
-
-            let grants_write = |path: &Path| {
-                matches!(
-                    effective_permission(path),
-                    Some(FsAccessPermission::Write | FsAccessPermission::ReadWrite)
-                )
-            };
-
-            let unsafe_write_paths: Vec<&Path> = config_for_mutation
-                .fs_permissions
-                .permissions
-                .iter()
-                .filter(|perm| {
-                    matches!(perm.access, FsAccessPermission::Write | FsAccessPermission::ReadWrite)
-                })
-                .filter(|perm| {
-                    let perm_path = canonicalize_through_existing_ancestor(&perm.path);
-                    shared_dep_dirs.iter().any(|dep| {
-                        if perm_path.starts_with(dep) {
-                            grants_write(&perm_path)
-                        } else if dep.starts_with(&perm_path) {
-                            grants_write(dep)
-                        } else {
-                            false
-                        }
-                    })
-                })
-                .map(|p| p.path.as_path())
-                .collect();
-
-            if !unsafe_write_paths.is_empty() {
-                let paths = unsafe_write_paths
-                    .iter()
-                    .map(|p| format!("  - {}", p.display()))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                eyre::bail!(
-                    "Mutation testing is unsafe with write-capable `fs_permissions` that can \
-                     reach the symlinked dependency trees (`lib`/`node_modules`/`dependencies`); \
-                     per-mutant workspaces share those trees, so `vm.writeFile` calls would race \
-                     against or corrupt your real dependencies. Restrict the following \
-                     `fs_permissions` entries to read-only or scope them away from dependency \
-                     paths:\n{paths}"
-                );
-            }
-
-            let mut config_for_mutation = config_for_mutation;
-            apply_mutation_compiler_overrides(&mut config_for_mutation);
-
-            let json_output = shell::is_json();
-            let (selected_sources, _) = self.get_sources_to_compile(
-                &config_for_mutation,
-                filter,
-                Some(execution.inline_config.clone()),
-                execution.replay_symbolic_artifact.as_ref(),
-            )?;
-            let selected_sources_relative = selected_sources
-                .into_iter()
-                .filter_map(|path| {
-                    path.strip_prefix(&config_for_mutation.root).ok().map(PathBuf::from)
-                })
-                .collect::<Vec<_>>();
-
-            let mutation_config = MutationRunConfig {
-                mutate_paths: mutate.clone(),
-                mutate_path_pattern: self.mutate_path.clone(),
-                mutate_contract_pattern: self.mutate_contract.clone(),
-                num_workers: self.mutation_jobs.unwrap_or(0),
-                show_progress: self.show_progress,
-                json_output,
-                // Carry the same filter args (--match-test, --match-contract,
-                // --match-path, positional path shorthand, --rerun, ...) and
-                // isolation flag the baseline actually used, so every mutant
-                // exercises the exact same test set under the same execution
-                // model. We pull from the materialized `filter`, not the raw
-                // CLI flags on `self`, because the baseline applies extras:
-                // the positional `forge test <path>` shorthand is folded into
-                // `path_pattern`, and `--rerun` injects last-run failures
-                // into `test_pattern`. Using `self.filter.clone()` would lose
-                // those and let mutant runs silently diverge from baseline.
-                filter_args: filter.args().clone(),
-                selected_sources_relative,
-                isolate: evm_opts_for_mutation.isolate,
-            };
-
-            let result = run_mutation_testing(
-                Arc::new(config_for_mutation.clone()),
-                output,
-                evm_opts_for_mutation.clone(),
-                mutation_config,
-            )
-            .await?;
-
-            if result.cancelled {
-                std::process::exit(130);
-            }
-
-            // Output JSON if requested
-            if json_output {
-                let json_output = result.summary.to_json_output(result.duration_secs);
-                sh_println!("{}", serde_json::to_string(&json_output)?)?;
-            }
-
-            outcome = TestOutcome::empty(None, true);
-        }
-
-        Ok(outcome)
+                Ok::<_, eyre::Report>(outcome)
+            })
+            .await
+        })
     }
 
-    /// Build the test runner and execute tests for a specific network type.
-    async fn build_and_run_tests<FEN: FoundryEvmNetwork>(
+    /// Renders the flamegraph, flamechart or EVM profile of the single executed test.
+    async fn render_trace_output(
         &self,
-        config: Config,
+        trace_output: TraceOutputKind,
+        outcome: &mut TestOutcome,
+    ) -> Result<()> {
+        let label = trace_output.label();
+        let no_tests = match trace_output {
+            TraceOutputKind::EvmProfile(_) => "cannot generate EVM profile: no tests were executed",
+            TraceOutputKind::Flamegraph | TraceOutputKind::Flamechart => "no tests were executed",
+        };
+        if outcome.tests().next().is_none() {
+            bail!("{no_tests}");
+        }
+        let decoder = outcome
+            .last_run_decoder
+            .clone()
+            .ok_or_else(|| eyre::eyre!("cannot generate {label}: missing trace decoder"))?;
+        let (suite_name, test_name, test_result) =
+            outcome
+                .results
+                .iter_mut()
+                .find_map(|(suite_name, suite)| {
+                    suite.test_results.iter_mut().next().map(|(test_name, result)| {
+                        (suite_name.as_str(), test_name.as_str(), result)
+                    })
+                })
+                .ok_or_else(|| eyre::eyre!("{no_tests}"))?;
+        let contract = suite_name.split(':').next_back().unwrap();
+        let test_name = test_name.trim_end_matches("()");
+        let (_, arena) =
+            test_result.traces.iter_mut().find(|(kind, _)| kind.is_execution()).ok_or_else(
+                || {
+                    eyre::eyre!(
+                        "cannot generate {label} for {contract}::{test_name}: no execution trace \
+                     (test may have failed in setUp/constructor or been skipped)"
+                    )
+                },
+            )?;
+        decode_trace_arena(arena, &decoder).await;
+
+        match trace_output {
+            TraceOutputKind::Flamegraph | TraceOutputKind::Flamechart => {
+                let mut folded_stack_trace = folded_stack_trace::build(arena);
+                let flame_chart = trace_output == TraceOutputKind::Flamechart;
+                if flame_chart {
+                    folded_stack_trace.reverse();
+                }
+                let file_name = format!("cache/{label}_{contract}_{test_name}.svg");
+                let file = std::fs::File::create(&file_name).wrap_err("failed to create file")?;
+                let mut options = inferno::flamegraph::Options::default();
+                options.title = format!("{label} {contract}::{test_name}");
+                options.count_name = "gas".to_string();
+                options.flame_chart = flame_chart;
+                inferno::flamegraph::from_lines(
+                    &mut options,
+                    folded_stack_trace.iter().map(String::as_str),
+                    std::io::BufWriter::new(file),
+                )
+                .wrap_err("failed to write svg")?;
+                sh_println!("Saved to {file_name}")?;
+                if !self.no_open
+                    && let Err(e) = opener::open(&file_name)
+                {
+                    sh_err!("Failed to open {file_name}; please open it manually: {e}")?;
+                }
+            }
+            TraceOutputKind::EvmProfile(EvmProfileFormat::Speedscope) => {
+                let profile = speedscope::builder::build(arena, test_name, contract);
+                let profile_json = serde_json::to_vec(&profile)?;
+                let profile_path = format!("cache/evm_profile_{contract}_{test_name}.json");
+                fs::write(&profile_path, &profile_json)?;
+                sh_println!("Profile saved to {profile_path}")?;
+                if !self.no_open {
+                    evm_profile_server::serve_and_open(profile_json, test_name, contract).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds the test runner for the network selected by `evm_opts`.
+    async fn build_runner<FEN: FoundryEvmNetwork>(
+        &self,
+        config: Arc<Config>,
         evm_opts: EvmOpts,
         output: &ProjectCompileOutput,
-        filter: &ProjectPathsAwareFilter,
         execution: TestExecutionOptions,
-    ) -> eyre::Result<(Libraries, TestOutcome)> {
-        let verbosity = evm_opts.verbosity;
-        let (evm_env, tx_env, fork_block) =
-            evm_opts.env::<SpecFor<FEN>, BlockEnvFor<FEN>, TxEnvFor<FEN>>().await?;
+        backend: Backend<FEN>,
+        executor_builder: ExecutorBuilder<FEN>,
+    ) -> Result<MultiContractRunner<FEN>> {
+        let (evm_env, tx_env) = backend.env(&evm_opts).await?;
+        let create2_deployer_available =
+            backend.can_use_create2_deployer(evm_opts.create2_deployer).await?;
 
-        let config = Arc::new(config);
-        let showmap = self.showmap_config()?;
-        let runner = MultiContractRunnerBuilder::new(config.clone(), execution.inline_config)
-            .set_debug(execution.should_debug)
+        MultiContractRunnerBuilder::new(config.clone(), execution.inline_config)
+            .set_debug(self.debug)
             .set_decode_internal(execution.decode_internal)
             .set_record_all_steps(self.evm_profile.is_some())
             .initial_balance(evm_opts.initial_balance)
             .sender(evm_opts.sender)
-            .with_fork(evm_opts.get_fork(&config, evm_env.cfg_env.chain_id, fork_block))
             .enable_isolation(evm_opts.isolate)
             .fail_fast(self.fail_fast)
             .set_coverage(execution.coverage)
             .with_multi_network(execution.multi_network)
-            .with_showmap(showmap)
-            .with_fuzz_only(self.fuzz_only.is_enabled())
+            .with_showmap(self.showmap_config()?)
+            .with_fuzz_only(self.fuzz_only)
             .with_fuzz_failure_replay(self.fuzz_failure_replay)
+            .with_fuzz_input(execution.fuzz_input)
             .with_symbolic_artifact_replay(execution.replay_symbolic_artifact)
-            .build::<FEN, MultiCompiler>(output, evm_env, tx_env, evm_opts)?;
-
-        let libraries = runner.libraries.clone();
-        let outcome = self.run_tests_inner(runner, config, verbosity, filter, output).await?;
-        Ok((libraries, outcome))
+            .with_create2_deployer_available(create2_deployer_available)
+            .build::<FEN, MultiCompiler>(
+                output,
+                evm_env,
+                tx_env,
+                evm_opts,
+                backend,
+                executor_builder,
+            )
     }
 
-    async fn build_fuzz_minimize_runner<FEN: FoundryEvmNetwork>(
+    /// Builds the runner for one network pass and runs its tests.
+    async fn run_network_pass(
         &self,
-        config: Config,
-        evm_opts: EvmOpts,
+        pass: NetworkPass,
         output: &ProjectCompileOutput,
-        options: FuzzMinimizeNetworkPassOptions,
-    ) -> eyre::Result<MultiContractRunner<FEN>> {
-        let (evm_env, tx_env, fork_block) =
-            evm_opts.env::<SpecFor<FEN>, BlockEnvFor<FEN>, TxEnvFor<FEN>>().await?;
-
-        let config = Arc::new(config);
-        MultiContractRunnerBuilder::new(config.clone(), options.inline_config)
-            .initial_balance(evm_opts.initial_balance)
-            .sender(evm_opts.sender)
-            .with_fork(evm_opts.get_fork(&config, evm_env.cfg_env.chain_id, fork_block))
-            .enable_isolation(evm_opts.isolate)
-            .fail_fast(self.fail_fast)
-            .with_multi_network(options.multi_network)
-            .with_fuzz_only(self.fuzz_only.is_enabled())
-            .with_fuzz_failure_replay(self.fuzz_failure_replay)
-            .build::<FEN, MultiCompiler>(output, evm_env, tx_env, evm_opts)
-    }
-
-    /// Dispatches `build_and_run_tests` to the correct network type based on `evm_opts.networks`.
-    async fn dispatch_network(
-        &self,
-        dispatch_opts: &EvmOpts,
-        config: Config,
-        evm_opts: EvmOpts,
-        output: &ProjectCompileOutput,
-        filter: &ProjectPathsAwareFilter,
+        filter: &mut ProjectPathsAwareFilter,
         execution: TestExecutionOptions,
-    ) -> eyre::Result<(Libraries, TestOutcome)> {
-        match network_dispatch_kind(dispatch_opts) {
-            NetworkDispatchKind::Tempo => {
-                self.build_and_run_tests::<TempoEvmNetwork>(
-                    config, evm_opts, output, filter, execution,
+    ) -> Result<(Libraries, TestOutcome)> {
+        let NetworkPass { config, evm_opts, multi_network } = pass;
+        let execution = TestExecutionOptions { multi_network, ..execution };
+        let verbosity = evm_opts.verbosity;
+        let config = Arc::new(config);
+        dispatch_network!(&evm_opts, |Net| {
+            let backend = Backend::<Net>::spawn(evm_opts.get_fork(
+                &config,
+                evm_opts.env.chain_id.unwrap_or_default(),
+                None,
+            ))?;
+            let runner = self
+                .build_runner::<Net>(
+                    config.clone(),
+                    evm_opts,
+                    output,
+                    execution,
+                    backend,
+                    ExecutorBuilder::<Net>::new(),
                 )
-                .await
-            }
-            NetworkDispatchKind::Tron => {
-                self.build_and_run_tests::<TronEvmNetwork>(
-                    config, evm_opts, output, filter, execution,
-                )
-                .await
-            }
-            #[cfg(feature = "optimism")]
-            NetworkDispatchKind::Optimism => {
-                self.build_and_run_tests::<OpEvmNetwork>(
-                    config, evm_opts, output, filter, execution,
-                )
-                .await
-            }
-            NetworkDispatchKind::Eth => {
-                self.build_and_run_tests::<EthEvmNetwork>(
-                    config, evm_opts, output, filter, execution,
-                )
-                .await
-            }
-        }
+                .await?;
+            let libraries = runner.libraries.clone();
+            let outcome = self.run_tests_inner(runner, config, verbosity, filter, output).await?;
+            Ok((libraries, outcome))
+        })
     }
 
-    async fn dispatch_fuzz_minimize_network(
+    /// Emits symbolic regression tests for the counterexample artifacts in `results` when
+    /// `--emit-regression` is set, and attaches them to the results.
+    fn emit_symbolic_regressions(
         &self,
-        dispatch_opts: &EvmOpts,
-        config: Config,
-        evm_opts: EvmOpts,
-        output: &ProjectCompileOutput,
-        options: FuzzMinimizeNetworkPassOptions,
-        filter: &ProjectPathsAwareFilter,
-    ) -> eyre::Result<FuzzMinimizeReplayPass> {
-        match network_dispatch_kind(dispatch_opts) {
-            NetworkDispatchKind::Tempo => self
-                .build_fuzz_minimize_runner::<TempoEvmNetwork>(config, evm_opts, output, options)
-                .await
-                .map(|runner| fuzz_minimize_replay(runner, filter)),
-            NetworkDispatchKind::Tron => self
-                .build_fuzz_minimize_runner::<TronEvmNetwork>(config, evm_opts, output, options)
-                .await
-                .map(|runner| fuzz_minimize_replay(runner, filter)),
-            #[cfg(feature = "optimism")]
-            NetworkDispatchKind::Optimism => self
-                .build_fuzz_minimize_runner::<OpEvmNetwork>(config, evm_opts, output, options)
-                .await
-                .map(|runner| fuzz_minimize_replay(runner, filter)),
-            NetworkDispatchKind::Eth => self
-                .build_fuzz_minimize_runner::<EthEvmNetwork>(config, evm_opts, output, options)
-                .await
-                .map(|runner| fuzz_minimize_replay(runner, filter)),
+        config: &Config,
+        known_contracts: &ContractsByArtifact,
+        results: &mut BTreeMap<String, SuiteResult>,
+    ) -> Result<Vec<SymbolicRegression>> {
+        if !self.emit_regression {
+            return Ok(Vec::new());
         }
-    }
-
-    fn symbolic_regression_config(&self, config: &Config) -> Option<SymbolicRegressionConfig> {
-        self.emit_regression.then(|| SymbolicRegressionConfig {
+        let regression = SymbolicRegressionConfig {
             out: self
                 .regression_out
                 .clone()
                 .map(|path| if path.is_relative() { config.root.join(path) } else { path }),
             overwrite: self.regression_overwrite,
-        })
+        };
+        let artifacts = collect_symbolic_artifacts_from_suites(results.values());
+        let regressions =
+            emit_symbolic_regressions(config, &regression, known_contracts, &artifacts)?;
+        attach_symbolic_regressions_to_suites(results.values_mut(), &regressions);
+        Ok(regressions)
+    }
+
+    /// Prints the run summary, or the detailed summary table when `--summary` is set.
+    fn print_summary(&self, outcome: &TestOutcome, duration: Duration) -> Result<()> {
+        if !self.summary && !shell::is_json() {
+            sh_println!("{}", outcome.summary(duration))?;
+        }
+        if self.summary && !outcome.results.is_empty() {
+            sh_println!("{}", TestSummaryReport::new(self.detailed, outcome))?;
+        }
+        Ok(())
     }
 
     /// Run all tests that matches the filter predicate from a test runner
@@ -2613,53 +2328,116 @@ impl TestArgs {
         mut runner: MultiContractRunner<FEN>,
         config: Arc<Config>,
         verbosity: u8,
-        filter: &ProjectPathsAwareFilter,
+        filter: &mut ProjectPathsAwareFilter,
         output: &ProjectCompileOutput,
-    ) -> eyre::Result<TestOutcome> {
+    ) -> Result<TestOutcome> {
         let fuzz_seed = config.fuzz.seed;
-        if self.list {
-            return list(runner, filter);
-        }
-        let symbolic_regression = self.symbolic_regression_config(&config);
 
         trace!(target: "forge::test", "running all tests");
 
         // If we need to render to a serialized format, we should not print anything else to stdout.
-        let silent = self.gas_report && shell::is_json()
-            || self.summary && shell::is_json()
-            || self.mutate.is_some() && shell::is_json();
+        let silent = shell::is_json() && (self.gas_report || self.summary || self.mutate.is_some());
+        let tracing = &config.tracing;
+        let trace_verbosity = tracing.verbosity;
 
-        let num_filtered = runner.matching_test_functions(filter).count();
+        let mut num_filtered = runner.matching_test_functions(filter).count();
 
-        if !self.opcodes.is_empty() && verbosity < 5 {
+        if !self.opcodes.is_empty() && trace_verbosity < 5 {
             sh_eprintln!()?;
-            eyre::bail!("Not enough verbosity. Use -vvvvv to show opcodes.");
+            bail!("Not enough verbosity. Use -vvvvv to show opcodes.");
         }
 
         if num_filtered == 0 {
-            let total_tests = if filter.is_empty() {
-                num_filtered
+            let empty_filter = EmptyTestFilter::default();
+            let mut has_tests = runner.matching_test_functions(&empty_filter).next().is_some();
+            // Selective compilation omits unmatched contracts. Consult ABI discovery only
+            // when diagnostics need the tests that the runner cannot see.
+            let discovery = if filter.is_empty() {
+                None
             } else {
-                runner.matching_test_functions(&EmptyTestFilter::default()).count()
+                Some(self.compile_test_abis(&config, filter)?.1)
             };
-            if total_tests == 0 {
+            let mut candidates =
+                runner.all_test_functions(filter).map(|f| &f.name).collect::<Vec<_>>();
+            if let Some(output) = &discovery {
+                let matcher = runner.test_function_matcher();
+                for (id, artifact) in output.artifact_ids() {
+                    let id = id.with_stripped_file_prefixes(&config.root);
+                    if let Some(abi) = &artifact.abi
+                        && matcher.matches_contract(&empty_filter, &id, abi)
+                        && is_runnable_test_contract(output, &config, &id, artifact, abi)
+                    {
+                        has_tests = true;
+                        if filter.matches_path(&id.source) && filter.matches_contract(&id.name) {
+                            candidates.extend(
+                                matcher
+                                    .test_functions(id.identifier(), abi, |_, _, kind| {
+                                        kind.is_any_test()
+                                    })
+                                    .map(|function| &function.name),
+                            );
+                        }
+                    }
+                }
+            }
+            if has_tests {
+                let mut msg = format!("no tests match the provided pattern:\n{filter}");
+                // Try to suggest a test when there's no match.
+                if let Some(test_pattern) = &filter.args().test_pattern
+                    && let Some(suggestion) =
+                        utils::did_you_mean(test_pattern.as_str(), candidates).pop()
+                {
+                    write!(msg, "\nDid you mean `{suggestion}`?")?;
+                }
+                sh_warn!("{msg}")?;
+            } else {
                 sh_warn!(
                     "No tests found in project! Forge looks for functions that start with `test`"
                 )?;
-            } else {
-                let mut msg = format!("no tests match the provided pattern:\n{filter}");
-                // Try to suggest a test when there's no match.
-                if let Some(test_pattern) = &filter.args().test_pattern {
-                    let test_name = test_pattern.as_str();
-                    // Filter contracts but not test functions.
-                    let candidates = runner.all_test_functions(filter).map(|f| &f.name);
-                    if let Some(suggestion) = utils::did_you_mean(test_name, candidates).pop() {
-                        write!(msg, "\nDid you mean `{suggestion}`?")?;
-                    }
-                }
-                sh_warn!("{msg}")?;
+            }
+            // Machine-readable modes still get a well-formed, empty document on stdout.
+            if self.junit {
+                sh_println!("{}", junit_xml_report(&BTreeMap::new(), verbosity).to_string()?)?;
+            } else if self.mutate.is_none() && !self.gas_report && !self.summary && shell::is_json()
+            {
+                sh_println!("{}", serde_json::to_string(&BTreeMap::<String, SuiteResult>::new())?)?;
             }
             return Ok(TestOutcome::empty(Some(runner.known_contracts.clone()), false));
+        }
+
+        let debug_selection_term = Term::stderr();
+        let interactive_debug_selection = self.debug
+            && num_filtered != 1
+            && tui_mode().is_interactive()
+            && debug_selection_term.is_term();
+        let mut matching_debug_tests = if interactive_debug_selection {
+            collect_matching_debug_tests(&runner.list_signatures(filter))
+        } else if self.debug && num_filtered != 1 {
+            collect_matching_debug_tests(&runner.list(filter))
+        } else {
+            Vec::new()
+        };
+        if interactive_debug_selection {
+            ctrlc::set_handler(|| {
+                let _ = Term::stderr().show_cursor();
+                std::process::exit(130);
+            })?;
+
+            let Some(selected) = Select::new()
+                .with_prompt("Select a test to debug")
+                .items(
+                    matching_debug_tests
+                        .iter()
+                        .map(|test| format!("{}.{}", test.contract, test.test)),
+                )
+                .max_length(DEBUGGER_MATCHING_TESTS_DISPLAY_LIMIT)
+                .interact_on_opt(&debug_selection_term)?
+            else {
+                bail!("Debugger test selection cancelled");
+            };
+
+            filter.set_rerun_failures(vec![matching_debug_tests.swap_remove(selected)]);
+            num_filtered = 1;
         }
 
         if num_filtered != 1
@@ -2680,7 +2458,7 @@ impl TestArgs {
                 format!("\n\nFilter used:\n{filter}")
             };
             let matching_tests_hint = if self.debug {
-                format_matching_debug_tests(&runner.list(filter)).unwrap_or_default()
+                format_matching_debug_tests(&matching_debug_tests)
             } else {
                 String::new()
             };
@@ -2689,74 +2467,68 @@ impl TestArgs {
             } else {
                 "Use --match-contract and --match-path to further limit the search."
             };
-            eyre::bail!(
+            bail!(
                 "{num_filtered} tests matched your criteria, but exactly 1 test must match in order to {action}.{matching_tests_hint}\n\n\
                  {narrowing_hint}{filter_hint}",
             );
         }
 
         // If exactly one test matched, we enable full tracing.
-        if num_filtered == 1 && self.decode_internal {
+        if num_filtered == 1 && runner.decode_internal != InternalTraceMode::None {
             runner.decode_internal = InternalTraceMode::Full;
         }
 
         // Run tests in a non-streaming fashion and collect results for serialization.
-        if self.mutate.is_none() && !self.gas_report && !self.summary && shell::is_json() {
+        let serialize_json =
+            self.mutate.is_none() && !self.gas_report && !self.summary && shell::is_json();
+        if serialize_json || self.junit {
             let mut results = runner.test_collect(filter)?;
-            for suite_result in results.values_mut() {
-                for test_result in suite_result.test_results.values_mut() {
-                    if verbosity >= 2 {
-                        // Decode logs at level 2 and above.
-                        test_result.decoded_logs = decode_console_logs(&test_result.logs);
-                    } else {
-                        // Empty logs for non verbose runs.
-                        test_result.logs = vec![];
-                    }
+            if serialize_json {
+                prepare_results_for_json(&mut results, verbosity, tracing.trace_depth);
+            }
+            self.emit_symbolic_regressions(&config, &runner.known_contracts, &mut results)?;
+            let rendered = if serialize_json {
+                serde_json::to_string(&results)?
+            } else {
+                junit_xml_report(&results, verbosity).to_string()?
+            };
+            sh_println!("{rendered}")?;
+
+            let mut gas_snapshots = BTreeMap::<String, BTreeMap<String, String>>::new();
+            for result in results.values().flat_map(|suite| suite.test_results.values()) {
+                for (group, new_snapshots) in &result.gas_snapshots {
+                    gas_snapshots.entry(group.clone()).or_default().extend(new_snapshots.clone());
                 }
             }
-            if let Some(regression) = &symbolic_regression {
-                let artifacts = collect_symbolic_artifacts_from_suites(results.values());
-                let regressions = emit_symbolic_regressions(
-                    &config,
-                    regression,
-                    &runner.known_contracts,
-                    &artifacts,
-                )?;
-                attach_symbolic_regressions_to_suites(results.values_mut(), &regressions);
+            if !gas_snapshots.is_empty() {
+                self.check_and_write_gas_snapshots(&config, &gas_snapshots)?;
             }
-            sh_println!("{}", serde_json::to_string(&results)?)?;
-            let kc = runner.known_contracts.clone();
-            return Ok(TestOutcome::new(Some(kc), results, self.allow_failure, fuzz_seed));
+
+            return Ok(TestOutcome::new(
+                Some(runner.known_contracts),
+                results,
+                self.allow_failure,
+                fuzz_seed,
+            ));
         }
 
-        if self.junit {
-            let mut results = runner.test_collect(filter)?;
-            if let Some(regression) = &symbolic_regression {
-                let artifacts = collect_symbolic_artifacts_from_suites(results.values());
-                let regressions = emit_symbolic_regressions(
-                    &config,
-                    regression,
-                    &runner.known_contracts,
-                    &artifacts,
-                )?;
-                attach_symbolic_regressions_to_suites(results.values_mut(), &regressions);
-            }
-            sh_println!("{}", junit_xml_report(&results, verbosity).to_string()?)?;
-            let kc = runner.known_contracts.clone();
-            return Ok(TestOutcome::new(Some(kc), results, self.allow_failure, fuzz_seed));
-        }
-
-        let remote_chain =
-            if runner.fork.is_some() { runner.tx_env.chain_id().map(Into::into) } else { None };
+        let remote_chain = runner
+            .backend
+            .is_in_forking_mode()
+            .then(|| runner.tcfg.fork_chain_id.or(runner.tx_env.chain_id()))
+            .flatten()
+            .map(Into::into);
         let known_contracts = runner.known_contracts.clone();
-
         let libraries = runner.libraries.clone();
 
         // Capture multi-pass state before moving `runner` into the spawn task.
         // In multi-pass mode the per-pass summary is suppressed; the merged summary is
         // printed once by the caller after all passes complete.
         let is_multi_pass = !runner.tcfg.multi_network.all_override_networks.is_empty();
-        let is_tempo_network = runner.tcfg.evm_opts.networks.is_tempo();
+        let resolved_hardfork = runner.tcfg.hardfork;
+        let networks = runner.tcfg.evm_opts.networks;
+        let extra_cheatcode_addresses = runner.tcfg.executor_builder.extra_cheatcode_addresses();
+        let decode_internal = runner.decode_internal != InternalTraceMode::None;
         // Capture the Tron fork URL (for the gas report's TIP-491 dynamic-energy penalty model)
         // before `runner` is moved into the spawn task below.
         let tron_gas_report_fork_url = runner.tcfg.evm_opts.fork_url.clone();
@@ -2782,14 +2554,11 @@ impl TestArgs {
 
         // Build the trace decoder.
         let mut builder = CallTraceDecoderBuilder::new()
+            .with_tracing_config(tracing)
             .with_known_contracts(&known_contracts)
-            .with_label_disabled(self.disable_labels)
-            .with_verbosity(verbosity)
+            .with_networks(networks)
             .with_chain_id(remote_chain.map(|c| c.id()))
-            .with_tempo_hardfork(
-                (is_tempo_network || remote_chain.is_some_and(|chain| chain.is_tempo()))
-                    .then(|| config.evm_spec_id::<TempoHardfork>()),
-            )
+            .with_hardfork(resolved_hardfork)
             // On Tron, render unlabeled contracts and decoded address values as base58.
             .with_tron_address_formatter(config.networks.is_tron().then_some(
                 foundry_tron_primitives::address::to_base58
@@ -2800,8 +2569,8 @@ impl TestArgs {
             builder =
                 builder.with_signature_identifier(SignaturesIdentifier::from_config(&config)?);
         }
-
-        if self.decode_internal {
+        // SolDB decodes internal calls from compiler sources.
+        if decode_internal && !self.debug {
             let sources =
                 ContractSources::from_project_output(output, &config.root, Some(&libraries))?;
             builder = builder.with_debug_identifier(DebugTraceIdentifier::new(sources));
@@ -2813,6 +2582,7 @@ impl TestArgs {
                 config.gas_reports.clone(),
                 config.gas_reports_ignore.clone(),
                 config.gas_reports_include_tests,
+                extra_cheatcode_addresses.iter().copied(),
             );
             // On a Tron run, relabel the report to energy and add the bandwidth (bytes) column.
             // Gated on the run-level network: a per-test network override combined with
@@ -2838,9 +2608,16 @@ impl TestArgs {
         let mut outcome = TestOutcome::empty(None, self.allow_failure);
         outcome.fuzz_seed = fuzz_seed;
 
+        // Some outputs need trace identities even if the textual trace is not rendered.
+        let always_identify_traces = self.gas_report
+            || self.debug
+            || self.flamegraph
+            || self.flamechart
+            || self.evm_profile.is_some();
+
         let mut any_test_failed = false;
         let mut backtrace_builder = None;
-        for (contract_name, mut suite_result) in rx {
+        while let Ok((contract_name, mut suite_result)) = rx.recv() {
             let len = suite_result.len();
             let tests = &mut suite_result.test_results;
             let has_tests = !tests.is_empty();
@@ -2854,13 +2631,6 @@ impl TestArgs {
 
             // Clear the addresses and labels from previous test.
             decoder.clear_addresses();
-
-            // Some outputs need trace identities even if the textual trace is not rendered.
-            let always_identify_traces = self.gas_report
-                || self.debug
-                || self.flamegraph
-                || self.flamechart
-                || self.evm_profile.is_some();
 
             // Print suite header.
             if !silent {
@@ -2878,13 +2648,22 @@ impl TestArgs {
             for (name, result) in tests {
                 let test_failed = result.status.is_failure();
                 let show_traces = !self.suppress_successful_traces || test_failed;
-                let render_trace_output = should_render_trace_output(silent, show_traces);
+                // Trace verbosity.
+                // - 0..3: nothing.
+                // - 3: only display traces for failed tests.
+                // - 4: also display the setup trace for failed tests.
+                // - 5..: display all traces for all tests, including storage changes.
                 let should_include_trace = |kind: &TraceKind| match kind {
-                    TraceKind::Execution => (verbosity == 3 && test_failed) || verbosity >= 4,
-                    TraceKind::Setup => (verbosity == 4 && test_failed) || verbosity >= 5,
+                    TraceKind::Execution => {
+                        (trace_verbosity == 3 && test_failed) || trace_verbosity >= 4
+                    }
+                    TraceKind::Setup => {
+                        (trace_verbosity == 4 && test_failed) || trace_verbosity >= 5
+                    }
                     TraceKind::Deployment => false,
                 };
-                let renders_trace = render_trace_output
+                let renders_trace = !silent
+                    && show_traces
                     && result.traces.iter().any(|(kind, _)| should_include_trace(kind));
                 let identify_addresses = always_identify_traces || renders_trace;
 
@@ -2894,7 +2673,6 @@ impl TestArgs {
                         sh_warn!("Counterexample artifact: {}", artifact.path.display())?;
                     }
 
-                    // Display invariant metrics if invariant kind.
                     if let TestKind::Invariant { metrics, .. } = &result.kind
                         && !metrics.is_empty()
                     {
@@ -2917,7 +2695,7 @@ impl TestArgs {
 
                 // We shouldn't break out of the outer loop directly here so that we finish
                 // processing the remaining tests and print the suite summary.
-                any_test_failed |= result.status == TestStatus::Failure;
+                any_test_failed |= result.status.is_failure();
 
                 // Clear the addresses and labels from previous runs.
                 decoder.clear_addresses();
@@ -2926,45 +2704,31 @@ impl TestArgs {
                 }
 
                 // Identify addresses and decode traces.
-                let mut decoded_traces = if renders_trace {
-                    Vec::with_capacity(result.traces.len())
-                } else {
-                    Vec::new()
-                };
-                if identify_addresses || renders_trace {
+                let mut decoded_traces = Vec::new();
+                if identify_addresses {
                     for (kind, arena) in &mut result.traces {
-                        if identify_addresses {
-                            if self.debug && !result.debug_bytecodes.is_empty() {
-                                let mut local_identifier = TraceIdentifiers::new()
-                                    .with_local_and_bytecodes(
-                                        &known_contracts,
-                                        &result.debug_bytecodes,
-                                    );
-                                decoder.identify(arena, &mut local_identifier);
-                            }
-                            decoder.identify(arena, &mut identifier);
+                        if self.debug && !result.debug_bytecodes.is_empty() {
+                            let mut local_identifier = TraceIdentifiers::new()
+                                .with_local_and_bytecodes(
+                                    &known_contracts,
+                                    &result.debug_bytecodes,
+                                );
+                            decoder.identify(arena, &mut local_identifier);
                         }
+                        decoder.identify(arena, &mut identifier);
 
-                        // verbosity:
-                        // - 0..3: nothing
-                        // - 3: only display traces for failed tests
-                        // - 4: also display the setup trace for failed tests
-                        // - 5..: display all traces for all tests, including storage changes
-                        let should_include = should_include_trace(kind);
-
-                        if renders_trace && should_include {
+                        if renders_trace && should_include_trace(kind) {
                             decoder.opcodes = self.opcodes.clone();
                             decode_trace_arena(arena, &decoder).await;
-
-                            if let Some(trace_depth) = self.trace_depth {
-                                prune_trace_depth(arena, trace_depth);
-                            }
-
-                            decoded_traces.push(render_trace_arena_inner(
-                                arena,
-                                false,
-                                verbosity > 4,
-                            ));
+                            let rendered = match tracing.trace_depth {
+                                Some(trace_depth) => {
+                                    let mut arena = arena.clone();
+                                    prune_trace_depth(&mut arena, trace_depth);
+                                    render_trace_arena_inner(&arena, false, trace_verbosity > 4)
+                                }
+                                None => render_trace_arena_inner(arena, false, trace_verbosity > 4),
+                            };
+                            decoded_traces.push(rendered);
                         }
                     }
                 }
@@ -2976,17 +2740,15 @@ impl TestArgs {
                     }
                 }
 
-                // Extract and display backtrace for failed tests when verbosity >= 3.
-                // At verbosity 3-4 backtraces show contract/function names only.
-                // At verbosity 5 backtraces include source file locations.
+                // Extract and display backtrace for failed tests when trace verbosity >= 3.
+                // At trace verbosity 3-4 backtraces show contract/function names only.
+                // At trace verbosity 5 backtraces include source file locations.
                 if !silent
-                    && result.status.is_failure()
-                    && verbosity >= 3
-                    && !result.traces.is_empty()
+                    && test_failed
+                    && trace_verbosity >= 3
                     && let Some((_, arena)) =
-                        result.traces.iter().find(|(kind, _)| matches!(kind, TraceKind::Execution))
+                        result.traces.iter().find(|(kind, _)| kind.is_execution())
                 {
-                    // Lazily initialize the backtrace builder on first failure
                     let builder = backtrace_builder.get_or_insert_with(|| {
                         BacktraceBuilder::new(
                             output,
@@ -2995,9 +2757,7 @@ impl TestArgs {
                             config.via_ir,
                         )
                     });
-
                     let backtrace = builder.from_traces(arena);
-
                     if !backtrace.is_empty() {
                         sh_println!("{}", backtrace)?;
                     }
@@ -3017,16 +2777,24 @@ impl TestArgs {
                         // Re-execute setup and deployment traces to collect identities created in
                         // setUp and constructor.
                         for (kind, arena) in &result.traces {
-                            if !matches!(kind, TraceKind::Execution) {
-                                decoder.identify(arena, &mut identifier);
+                            if !kind.is_execution() {
+                                decoder.identify_scoped(arena, &mut identifier);
                             }
                         }
 
                         for arena in trace {
-                            decoder.identify(arena, &mut identifier);
+                            decoder.identify_scoped(arena, &mut identifier);
                             gas_report.collect_tron_factors(std::iter::once(arena)).await;
                             gas_report.analyze([arena], &decoder).await;
                         }
+                    }
+                }
+
+                if shell::is_json()
+                    && let Some(trace_depth) = tracing.trace_depth
+                {
+                    for (_, arena) in &mut result.traces {
+                        *arena = trace_arena_at_depth(arena, trace_depth);
                     }
                 }
                 // Clear memory.
@@ -3035,91 +2803,6 @@ impl TestArgs {
                 // Collect and merge gas snapshots.
                 for (group, new_snapshots) in &result.gas_snapshots {
                     gas_snapshots.entry(group.clone()).or_default().extend(new_snapshots.clone());
-                }
-            }
-
-            // Write gas snapshots to disk if any were collected.
-            if !gas_snapshots.is_empty() {
-                // By default `gas_snapshot_check` is set to `false` in the config.
-                //
-                // The user can either:
-                // - Set `FORGE_SNAPSHOT_CHECK=true` in the environment.
-                // - Pass `--gas-snapshot-check=true` as a CLI argument.
-                // - Set `gas_snapshot_check = true` in the config.
-                //
-                // If the user passes `--gas-snapshot-check=<bool>` then it will override the config
-                // and the environment variable, disabling the check if `false` is passed.
-                //
-                // Exiting early with code 1 if differences are found.
-                if self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check) {
-                    let differences_found =
-                        gas_snapshots.iter().fold(false, |mut found, (group, snapshots)| {
-                            // If the snapshot file doesn't exist, we can't compare so we skip.
-                            if !&config.snapshots.join(format!("{group}.json")).exists() {
-                                return found;
-                            }
-
-                            let previous_snapshots: BTreeMap<String, String> =
-                                fs::read_json_file(&config.snapshots.join(format!("{group}.json")))
-                                    .expect("Failed to read snapshots from disk");
-
-                            let diff: BTreeMap<_, _> = snapshots
-                                .iter()
-                                .filter_map(|(k, v)| {
-                                    previous_snapshots.get(k).and_then(|previous_snapshot| {
-                                        (previous_snapshot != v).then(|| {
-                                            (k.clone(), (previous_snapshot.clone(), v.clone()))
-                                        })
-                                    })
-                                })
-                                .collect();
-
-                            if !diff.is_empty() {
-                                let _ = sh_eprintln!(
-                                    "{}",
-                                    format!("\n[{group}] Failed to match snapshots:").red().bold()
-                                );
-
-                                for (key, (previous_snapshot, snapshot)) in &diff {
-                                    let _ = sh_eprintln!(
-                                        "{}",
-                                        format!("- [{key}] {previous_snapshot} → {snapshot}").red()
-                                    );
-                                }
-
-                                found = true;
-                            }
-
-                            found
-                        });
-
-                    if differences_found {
-                        sh_eprintln!()?;
-                        eyre::bail!("Snapshots differ from previous run");
-                    }
-                }
-
-                // By default `gas_snapshot_emit` is set to `true` in the config.
-                //
-                // The user can either:
-                // - Set `FORGE_SNAPSHOT_EMIT=false` in the environment.
-                // - Pass `--gas-snapshot-emit=false` as a CLI argument.
-                // - Set `gas_snapshot_emit = false` in the config.
-                //
-                // If the user passes `--gas-snapshot-emit=<bool>` then it will override the config
-                // and the environment variable, enabling the check if `true` is passed.
-                if self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit) {
-                    // Create `snapshots` directory if it doesn't exist.
-                    fs::create_dir_all(&config.snapshots)?;
-
-                    // Write gas snapshots to disk per group.
-                    for (group, snapshots) in &gas_snapshots {
-                        fs::write_pretty_json_file(
-                            &config.snapshots.join(format!("{group}.json")),
-                            &snapshots,
-                        )
-                        .expect("Failed to write gas snapshots to disk");
-                    }
                 }
             }
 
@@ -3136,19 +2819,21 @@ impl TestArgs {
                 break;
             }
         }
-        if let Some(regression) = &symbolic_regression {
-            let artifacts = collect_symbolic_artifacts_from_suites(outcome.results.values());
-            let regressions =
-                emit_symbolic_regressions(&config, regression, &known_contracts, &artifacts)?;
-            attach_symbolic_regressions_to_suites(outcome.results.values_mut(), &regressions);
-            if !silent {
-                for regression in regressions {
-                    sh_warn!(
-                        "Regression test: {} (from {})",
-                        regression.path.display(),
-                        regression.artifact.display()
-                    )?;
-                }
+
+        // Check and write snapshots once all suites are in, since a group can span several suites.
+        if !gas_snapshots.is_empty() {
+            self.check_and_write_gas_snapshots(&config, &gas_snapshots)?;
+        }
+
+        let regressions =
+            self.emit_symbolic_regressions(&config, &known_contracts, &mut outcome.results)?;
+        if !silent {
+            for regression in regressions {
+                sh_warn!(
+                    "Regression test: {} (from {})",
+                    regression.path.display(),
+                    regression.artifact.display()
+                )?;
             }
         }
         outcome.last_run_decoder = Some(decoder);
@@ -3162,14 +2847,12 @@ impl TestArgs {
             outcome.gas_report = Some(finalized);
         }
 
-        if !is_multi_pass && !self.summary && !shell::is_json() {
-            sh_println!("{}", outcome.summary(duration))?;
+        if !is_multi_pass {
+            self.print_summary(&outcome, duration)?;
         }
 
-        if !is_multi_pass && self.summary && !outcome.results.is_empty() {
-            let summary_report = TestSummaryReport::new(self.detailed, outcome.clone());
-            sh_println!("{summary_report}")?;
-        }
+        // Keep the receiver alive only when its queued results are needed for the JSON file.
+        let json_results_rx = self.json_file.is_some().then_some(rx);
 
         // Reattach the task.
         match handle.await {
@@ -3183,26 +2866,93 @@ impl TestArgs {
             },
         }
 
-        // Persist test run failures to enable replaying.
-        persist_run_failures(&config, &outcome);
+        // Include suites that completed after fail-fast stopped console output in the JSON file.
+        if let Some(rx) = json_results_rx {
+            let mut results = outcome.results.clone();
+            for (contract_name, suite_result) in rx.try_iter() {
+                if is_multi_pass
+                    && suite_result.test_results.is_empty()
+                    && suite_result.warnings.is_empty()
+                {
+                    continue;
+                }
+                results.insert(contract_name, suite_result);
+            }
+            outcome.json_file_results = Some(results);
+        }
 
         Ok(outcome)
+    }
+
+    /// Compares the collected gas snapshots against the ones on disk and writes them back,
+    /// depending on `--gas-snapshot-check` / `--gas-snapshot-emit` and their config defaults.
+    ///
+    /// The CLI flags override the config and environment, so `--gas-snapshot-check=false` disables
+    /// a check enabled in the config. Exits with code 1 if differences are found.
+    fn check_and_write_gas_snapshots(
+        &self,
+        config: &Config,
+        gas_snapshots: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Result<()> {
+        if self.gas_snapshot_check.unwrap_or(config.gas_snapshot_check) {
+            let mut differences_found = false;
+            for (group, snapshots) in gas_snapshots {
+                let path = config.snapshots.join(format!("{group}.json"));
+                // If the snapshot file doesn't exist, we can't compare so we skip.
+                if !path.exists() {
+                    continue;
+                }
+                let previous_snapshots: BTreeMap<String, String> =
+                    fs::read_json_file(&path).expect("Failed to read snapshots from disk");
+                let diff = snapshots
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        previous_snapshots
+                            .get(k)
+                            .filter(|previous| *previous != v)
+                            .map(|p| (k, p, v))
+                    })
+                    .collect::<Vec<_>>();
+                if diff.is_empty() {
+                    continue;
+                }
+                let _ = sh_eprintln!(
+                    "{}",
+                    format!("\n[{group}] Failed to match snapshots:").red().bold()
+                );
+                for (key, previous_snapshot, snapshot) in diff {
+                    let _ = sh_eprintln!(
+                        "{}",
+                        format!("- [{key}] {previous_snapshot} → {snapshot}").red()
+                    );
+                }
+                differences_found = true;
+            }
+            if differences_found {
+                sh_eprintln!()?;
+                bail!("Snapshots differ from previous run");
+            }
+        }
+
+        if self.gas_snapshot_emit.unwrap_or(config.gas_snapshot_emit) {
+            fs::create_dir_all(&config.snapshots)?;
+            for (group, snapshots) in gas_snapshots {
+                fs::write_pretty_json_file(
+                    &config.snapshots.join(format!("{group}.json")),
+                    &snapshots,
+                )
+                .expect("Failed to write gas snapshots to disk");
+            }
+        }
+        Ok(())
     }
 
     /// Returns the flattened [`FilterArgs`] arguments merged with [`Config`].
     /// Loads and applies filter from file if only last test run failures performed.
     pub fn filter(&self, config: &Config) -> Result<ProjectPathsAwareFilter> {
-        self.filter_with_rerun_failures(config, None)
-    }
-
-    fn filter_with_rerun_failures(
-        &self,
-        config: &Config,
-        loaded_rerun_failures: Option<LastRunFailures>,
-    ) -> Result<ProjectPathsAwareFilter> {
         let mut filter = self.filter.clone();
         let rerun_failures = if self.rerun {
-            let failures = loaded_rerun_failures.unwrap_or_else(|| last_run_failures(config));
+            let failures = last_run_failures(config);
             filter.test_pattern = failures.test_pattern;
             failures.failures
         } else {
@@ -3236,8 +2986,172 @@ impl TestArgs {
     }
 }
 
-const fn should_render_trace_output(silent: bool, show_traces: bool) -> bool {
-    !silent && show_traces
+/// Returns the names of the enabled flags.
+fn enabled_flags<const N: usize>(flags: [(bool, &'static str); N]) -> Vec<&'static str> {
+    flags.into_iter().filter_map(|(enabled, name)| enabled.then_some(name)).collect()
+}
+
+fn prepare_results_for_json(
+    results: &mut BTreeMap<String, SuiteResult>,
+    verbosity: u8,
+    trace_depth: Option<usize>,
+) {
+    for test_result in results.values_mut().flat_map(|suite| suite.test_results.values_mut()) {
+        if verbosity >= 2 {
+            test_result.decoded_logs = decode_console_logs(&test_result.logs);
+        } else {
+            test_result.logs = Vec::new();
+        }
+        for (_, arena) in &mut test_result.traces {
+            // Discard presentation-only decoding populated by the streaming renderer.
+            for node in arena.nodes_mut() {
+                node.trace.decoded = None;
+                for log in &mut node.logs {
+                    log.decoded = None;
+                }
+                for step in &mut node.trace.steps {
+                    step.decoded = None;
+                }
+            }
+            if let Some(trace_depth) = trace_depth {
+                *arena = trace_arena_at_depth(arena, trace_depth);
+            }
+        }
+    }
+}
+
+/// Bails if mutation testing could corrupt the real dependency trees.
+///
+/// The mutation runner symlinks dependency directories (`lib`, `node_modules`, `dependencies`)
+/// into each per-mutant TempDir for performance (see `workspace::copy_project`). That isolation
+/// breaks down if tests can write to those shared trees, either via `vm.writeFile` (broad
+/// `fs_permissions`) or arbitrary `ffi` calls.
+fn ensure_mutation_workspace_safe(config: &Config) -> Result<()> {
+    if config.ffi {
+        bail!(
+            "Mutation testing is unsafe with `ffi = true`: per-mutant workspaces share \
+             symlinked dependency directories, and arbitrary FFI commands run by tests \
+             can race or corrupt the real `lib`/`node_modules`/`dependencies` trees. \
+             Disable ffi in your foundry.toml to run mutation tests."
+        );
+    }
+
+    // Only refuse write-capable `fs_permissions` whose path can actually reach one of the
+    // symlinked dependency trees. Scoped writes (e.g. `./out`, `./snapshots`) are safe.
+    let root = &config.root;
+    let canonicalize_through_existing_ancestor = |path: &Path| -> PathBuf {
+        let resolved = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
+        if let Ok(canon) = canonicalize_path(&resolved) {
+            return canon;
+        }
+        let mut missing = Vec::new();
+        let mut ancestor = resolved.as_path();
+        while !ancestor.exists() {
+            let Some(name) = ancestor.file_name() else { break };
+            missing.push(name.to_owned());
+            let Some(parent) = ancestor.parent() else { break };
+            ancestor = parent;
+        }
+        let mut canon = canonicalize_path(ancestor).unwrap_or_else(|_| ancestor.into());
+        canon.extend(missing.iter().rev());
+        canon
+    };
+
+    let shared_dep_dirs = config
+        .libs
+        .iter()
+        .filter(|p| p.exists())
+        .cloned()
+        .chain(
+            ["node_modules", "dependencies"]
+                .into_iter()
+                .map(|dep_dir| root.join(dep_dir))
+                .filter(|dep_path| dep_path.is_dir()),
+        )
+        .map(|p| canonicalize_through_existing_ancestor(&p))
+        .collect::<Vec<_>>();
+
+    let permissions = &config.fs_permissions.permissions;
+    let effective_permission = |path: &Path| -> Option<FsAccessPermission> {
+        let mut max_path_len = 0;
+        let mut highest_permission = FsAccessPermission::None;
+        for perm in permissions {
+            let permission_path = canonicalize_through_existing_ancestor(&perm.path);
+            if !path.starts_with(&permission_path) {
+                continue;
+            }
+            let path_len = permission_path.components().count();
+            if path_len > max_path_len {
+                max_path_len = path_len;
+                highest_permission = perm.access;
+            } else if path_len == max_path_len {
+                highest_permission = match (highest_permission, perm.access) {
+                    (FsAccessPermission::ReadWrite, _)
+                    | (FsAccessPermission::Read, FsAccessPermission::Write)
+                    | (FsAccessPermission::Write, FsAccessPermission::Read) => {
+                        FsAccessPermission::ReadWrite
+                    }
+                    (FsAccessPermission::None, perm) => perm,
+                    (existing_perm, _) => existing_perm,
+                };
+            }
+        }
+        (max_path_len > 0).then_some(highest_permission)
+    };
+    let grants_write = |path: &Path| {
+        matches!(
+            effective_permission(path),
+            Some(FsAccessPermission::Write | FsAccessPermission::ReadWrite)
+        )
+    };
+
+    let unsafe_write_paths = permissions
+        .iter()
+        .filter(|perm| {
+            matches!(perm.access, FsAccessPermission::Write | FsAccessPermission::ReadWrite)
+        })
+        .filter(|perm| {
+            let perm_path = canonicalize_through_existing_ancestor(&perm.path);
+            shared_dep_dirs.iter().any(|dep| {
+                if perm_path.starts_with(dep) {
+                    grants_write(&perm_path)
+                } else if dep.starts_with(&perm_path) {
+                    grants_write(dep)
+                } else {
+                    false
+                }
+            })
+        })
+        .map(|perm| format!("  - {}", perm.path.display()))
+        .collect::<Vec<_>>();
+    if !unsafe_write_paths.is_empty() {
+        bail!(
+            "Mutation testing is unsafe with write-capable `fs_permissions` that can \
+             reach the symlinked dependency trees (`lib`/`node_modules`/`dependencies`); \
+             per-mutant workspaces share those trees, so `vm.writeFile` calls would race \
+             against or corrupt your real dependencies. Restrict the following \
+             `fs_permissions` entries to read-only or scope them away from dependency \
+             paths:\n{}",
+            unsafe_write_paths.join("\n")
+        );
+    }
+    Ok(())
+}
+
+/// Builds a figment dictionary from `key => Option<value>` pairs, skipping unset values.
+macro_rules! dict {
+    ($($key:literal => $value:expr),* $(,)?) => {{
+        let mut dict = Dict::default();
+        $(if let Some(value) = $value {
+            dict.insert($key.to_string(), Value::from(value));
+        })*
+        dict
+    }};
+}
+
+/// Renders an optional path for the figment provider.
+fn path_string(path: &Option<PathBuf>) -> Option<String> {
+    path.as_ref().map(|path| path.to_string_lossy().to_string())
 }
 
 impl Provider for TestArgs {
@@ -3246,299 +3160,114 @@ impl Provider for TestArgs {
     }
 
     fn data(&self) -> Result<Map<Profile, Dict>, figment::Error> {
-        let mut dict = Dict::default();
+        let fuzz = dict! {
+            "seed" => self.fuzz_seed.map(|seed| seed.to_string()),
+            "runs" => self.fuzz_runs,
+            "run" => self.fuzz_run,
+            "worker" => self.fuzz_worker,
+            "timeout" => self.fuzz_timeout,
+            "dictionary_weight" => self.fuzz_dictionary_weight,
+            "max_fuzz_dictionary_addresses" => self.fuzz_dictionary_addresses.clone(),
+            "max_fuzz_dictionary_values" => self.fuzz_dictionary_values.clone(),
+            "max_fuzz_dictionary_literals" => self.fuzz_dictionary_literals.clone(),
+            "corpus_random_sequence_weight" => self.fuzz_corpus_random_sequence_weight,
+            "corpus_dir" => path_string(&self.fuzz_corpus_dir),
+            "frontier_dir" => path_string(&self.fuzz_frontier_dir),
+            "frontier_limit" => self.fuzz_frontier_limit,
+            "payable_value_weight" => self.fuzz_payable_value_weight,
+            "mutation_weight_splice" => self.fuzz_mutation_weight_splice,
+            "mutation_weight_repeat" => self.fuzz_mutation_weight_repeat,
+            "mutation_weight_interleave" => self.fuzz_mutation_weight_interleave,
+            "mutation_weight_prefix" => self.fuzz_mutation_weight_prefix,
+            "mutation_weight_suffix" => self.fuzz_mutation_weight_suffix,
+            "mutation_weight_abi" => self.fuzz_mutation_weight_abi,
+            "mutation_weight_cmp" => self.fuzz_mutation_weight_cmp,
+        };
+        let invariant = dict! {
+            "runs" => self.invariant_runs_override,
+            "depth" => self.invariant_depth,
+            "min_depth" => self.invariant_min_depth,
+            "depth_mode" => self.invariant_depth_mode.map(Value::serialize).transpose()?,
+            "workers" => self.invariant_workers.map(Value::serialize).transpose()?,
+            "dictionary_weight" => self.invariant_dictionary_weight,
+            "max_fuzz_dictionary_addresses" => self.invariant_dictionary_addresses.clone(),
+            "max_fuzz_dictionary_values" => self.invariant_dictionary_values.clone(),
+            "max_fuzz_dictionary_literals" => self.invariant_dictionary_literals.clone(),
+            "corpus_random_sequence_weight" => self.invariant_corpus_random_sequence_weight,
+            "corpus_random_sequence_weight_configured" =>
+                self.invariant_corpus_random_sequence_weight.map(|_| true),
+            "corpus_dir" => path_string(&self.invariant_corpus_dir),
+            "frontier_dir" => path_string(&self.invariant_frontier_dir),
+            "frontier_limit" => self.invariant_frontier_limit,
+            "payable_value_weight" => self.invariant_payable_value_weight,
+            "timeout" => self.invariant_timeout_override,
+            "mutation_weight_splice" => self.invariant_mutation_weight_splice,
+            "mutation_weight_repeat" => self.invariant_mutation_weight_repeat,
+            "mutation_weight_interleave" => self.invariant_mutation_weight_interleave,
+            "mutation_weight_prefix" => self.invariant_mutation_weight_prefix,
+            "mutation_weight_suffix" => self.invariant_mutation_weight_suffix,
+            "mutation_weight_abi" => self.invariant_mutation_weight_abi,
+            "mutation_weight_cmp" => self.invariant_mutation_weight_cmp,
+        };
+        let symbolic = dict! {
+            "enabled" => self.symbolic.then_some(true),
+            "seed_corpus" => self.symbolic_seed_corpus.then_some(true),
+            "use_fuzz_corpus" => self.symbolic_use_fuzz_corpus.then_some(true),
+            "corpus_seed_limit" => self.symbolic_corpus_seed_limit,
+            "use_fuzz_frontiers" => self.symbolic_use_fuzz_frontiers.then_some(true),
+            "check_invariant_frontiers" =>
+                self.symbolic_check_invariant_frontiers.then_some(true),
+            "frontier_limit" => self.symbolic_frontier_limit,
+            "frontier_ids" => self.symbolic_frontier_ids.clone(),
+            "frontier_pcs" => self.symbolic_frontier_pcs.clone(),
+            "frontier_selectors" => self.symbolic_frontier_selectors.clone(),
+            "solver" => self.symbolic_solver.clone(),
+            "solver_command" => self.symbolic_solver_command.clone(),
+            "solver_portfolio" => self.symbolic_solver_portfolio.clone(),
+            "timeout" => self.symbolic_timeout,
+            "loop" => self.symbolic_loop,
+            "depth" => self.symbolic_depth,
+            "width" => self.symbolic_width,
+            "max_depth" => self.symbolic_max_depth,
+            "max_paths" => self.symbolic_max_paths,
+            "invariant_depth" => self.symbolic_invariant_depth,
+            "max_solver_queries" => self.symbolic_max_solver_queries,
+            "default_dynamic_length" => self.symbolic_default_dynamic_length,
+            "max_dynamic_length" => self.symbolic_max_dynamic_length,
+            "array_lengths" => self.symbolic_array_lengths.clone(),
+            "max_calldata_bytes" => self.symbolic_max_calldata_bytes,
+            "symbolic_call_targets" => self.symbolic_call_targets.then_some(true),
+            "dump_smt" => self.symbolic_dump_smt.then_some(true),
+            "storage_layout" => self.symbolic_storage_layout.clone(),
+        };
+        let mutation = dict! {
+            "timeout" => self.mutation_timeout,
+            "optimizer_runs" => self.mutation_optimizer_runs,
+            "via_ir" => self.mutation_via_ir,
+        };
 
-        let mut fuzz_dict = Dict::default();
-        if let Some(fuzz_seed) = self.fuzz_seed {
-            fuzz_dict.insert("seed".to_string(), fuzz_seed.to_string().into());
-        }
-        if let Some(fuzz_runs) = self.fuzz_runs {
-            fuzz_dict.insert("runs".to_string(), fuzz_runs.into());
-        }
-        if let Some(fuzz_run) = self.fuzz_run {
-            fuzz_dict.insert("run".to_string(), fuzz_run.into());
-        }
-        if let Some(fuzz_worker) = self.fuzz_worker {
-            fuzz_dict.insert("worker".to_string(), fuzz_worker.into());
-        }
-        if let Some(fuzz_timeout) = self.fuzz_timeout {
-            fuzz_dict.insert("timeout".to_string(), fuzz_timeout.into());
-        }
-        if let Some(fuzz_dictionary_weight) = self.fuzz_dictionary_weight {
-            fuzz_dict.insert("dictionary_weight".to_string(), fuzz_dictionary_weight.into());
-        }
-        if let Some(fuzz_dictionary_addresses) = self.fuzz_dictionary_addresses.clone() {
-            fuzz_dict.insert(
-                "max_fuzz_dictionary_addresses".to_string(),
-                fuzz_dictionary_addresses.into(),
-            );
-        }
-        if let Some(fuzz_dictionary_values) = self.fuzz_dictionary_values.clone() {
-            fuzz_dict
-                .insert("max_fuzz_dictionary_values".to_string(), fuzz_dictionary_values.into());
-        }
-        if let Some(fuzz_dictionary_literals) = self.fuzz_dictionary_literals.clone() {
-            fuzz_dict.insert(
-                "max_fuzz_dictionary_literals".to_string(),
-                fuzz_dictionary_literals.into(),
-            );
-        }
-        if let Some(fuzz_corpus_random_sequence_weight) = self.fuzz_corpus_random_sequence_weight {
-            fuzz_dict.insert(
-                "corpus_random_sequence_weight".to_string(),
-                fuzz_corpus_random_sequence_weight.into(),
-            );
-        }
-        if let Some(fuzz_corpus_dir) = self.fuzz_corpus_dir.clone() {
-            fuzz_dict.insert(
-                "corpus_dir".to_string(),
-                fuzz_corpus_dir.to_string_lossy().to_string().into(),
-            );
-        }
-        if let Some(fuzz_frontier_dir) = self.fuzz_frontier_dir.clone() {
-            fuzz_dict.insert(
-                "frontier_dir".to_string(),
-                fuzz_frontier_dir.to_string_lossy().to_string().into(),
-            );
-        }
-        if let Some(fuzz_frontier_limit) = self.fuzz_frontier_limit {
-            fuzz_dict.insert("frontier_limit".to_string(), fuzz_frontier_limit.into());
-        }
-        if let Some(fuzz_payable_value_weight) = self.fuzz_payable_value_weight {
-            fuzz_dict.insert("payable_value_weight".to_string(), fuzz_payable_value_weight.into());
-        }
-        if let Some(weight) = self.fuzz_mutation_weight_splice {
-            fuzz_dict.insert("mutation_weight_splice".to_string(), weight.into());
-        }
-        if let Some(weight) = self.fuzz_mutation_weight_repeat {
-            fuzz_dict.insert("mutation_weight_repeat".to_string(), weight.into());
-        }
-        if let Some(weight) = self.fuzz_mutation_weight_interleave {
-            fuzz_dict.insert("mutation_weight_interleave".to_string(), weight.into());
-        }
-        if let Some(weight) = self.fuzz_mutation_weight_prefix {
-            fuzz_dict.insert("mutation_weight_prefix".to_string(), weight.into());
-        }
-        if let Some(weight) = self.fuzz_mutation_weight_suffix {
-            fuzz_dict.insert("mutation_weight_suffix".to_string(), weight.into());
-        }
-        if let Some(weight) = self.fuzz_mutation_weight_abi {
-            fuzz_dict.insert("mutation_weight_abi".to_string(), weight.into());
-        }
-        if let Some(weight) = self.fuzz_mutation_weight_cmp {
-            fuzz_dict.insert("mutation_weight_cmp".to_string(), weight.into());
-        }
-        if let Some(fuzz_input_file) = self.fuzz_input_file.clone() {
-            fuzz_dict.insert("failure_persist_file".to_string(), fuzz_input_file.into());
-        }
-        dict.insert("fuzz".to_string(), fuzz_dict.into());
-
-        let mut invariant_dict = Dict::default();
-        if let Some(invariant_runs) = self.invariant_runs_override {
-            invariant_dict.insert("runs".to_string(), invariant_runs.into());
-        }
-        if let Some(invariant_depth) = self.invariant_depth {
-            invariant_dict.insert("depth".to_string(), invariant_depth.into());
-        }
-        if let Some(invariant_min_depth) = self.invariant_min_depth {
-            invariant_dict.insert("min_depth".to_string(), invariant_min_depth.into());
-        }
-        if let Some(invariant_depth_mode) = self.invariant_depth_mode {
-            invariant_dict
-                .insert("depth_mode".to_string(), Value::serialize(invariant_depth_mode)?);
-        }
-        if let Some(invariant_workers) = self.invariant_workers {
-            invariant_dict.insert("workers".to_string(), Value::serialize(invariant_workers)?);
-        }
-        if let Some(invariant_dictionary_weight) = self.invariant_dictionary_weight {
-            invariant_dict
-                .insert("dictionary_weight".to_string(), invariant_dictionary_weight.into());
-        }
-        if let Some(invariant_dictionary_addresses) = self.invariant_dictionary_addresses.clone() {
-            invariant_dict.insert(
-                "max_fuzz_dictionary_addresses".to_string(),
-                invariant_dictionary_addresses.into(),
-            );
-        }
-        if let Some(invariant_dictionary_values) = self.invariant_dictionary_values.clone() {
-            invariant_dict.insert(
-                "max_fuzz_dictionary_values".to_string(),
-                invariant_dictionary_values.into(),
-            );
-        }
-        if let Some(invariant_dictionary_literals) = self.invariant_dictionary_literals.clone() {
-            invariant_dict.insert(
-                "max_fuzz_dictionary_literals".to_string(),
-                invariant_dictionary_literals.into(),
-            );
-        }
-        if let Some(invariant_corpus_random_sequence_weight) =
-            self.invariant_corpus_random_sequence_weight
-        {
-            invariant_dict.insert(
-                "corpus_random_sequence_weight".to_string(),
-                invariant_corpus_random_sequence_weight.into(),
-            );
-            invariant_dict
-                .insert("corpus_random_sequence_weight_configured".to_string(), true.into());
-        }
-        if let Some(invariant_corpus_dir) = self.invariant_corpus_dir.clone() {
-            invariant_dict.insert(
-                "corpus_dir".to_string(),
-                invariant_corpus_dir.to_string_lossy().to_string().into(),
-            );
-        }
-        if let Some(invariant_payable_value_weight) = self.invariant_payable_value_weight {
-            invariant_dict
-                .insert("payable_value_weight".to_string(), invariant_payable_value_weight.into());
-        }
-        if let Some(invariant_timeout) = self.invariant_timeout_override {
-            invariant_dict.insert("timeout".to_string(), invariant_timeout.into());
-        }
-        if let Some(weight) = self.invariant_mutation_weight_splice {
-            invariant_dict.insert("mutation_weight_splice".to_string(), weight.into());
-        }
-        if let Some(weight) = self.invariant_mutation_weight_repeat {
-            invariant_dict.insert("mutation_weight_repeat".to_string(), weight.into());
-        }
-        if let Some(weight) = self.invariant_mutation_weight_interleave {
-            invariant_dict.insert("mutation_weight_interleave".to_string(), weight.into());
-        }
-        if let Some(weight) = self.invariant_mutation_weight_prefix {
-            invariant_dict.insert("mutation_weight_prefix".to_string(), weight.into());
-        }
-        if let Some(weight) = self.invariant_mutation_weight_suffix {
-            invariant_dict.insert("mutation_weight_suffix".to_string(), weight.into());
-        }
-        if let Some(weight) = self.invariant_mutation_weight_abi {
-            invariant_dict.insert("mutation_weight_abi".to_string(), weight.into());
-        }
-        if let Some(weight) = self.invariant_mutation_weight_cmp {
-            invariant_dict.insert("mutation_weight_cmp".to_string(), weight.into());
-        }
-        if !invariant_dict.is_empty() {
-            dict.insert("invariant".to_string(), invariant_dict.into());
-        }
-
-        let mut symbolic_dict = Dict::default();
-        if self.symbolic {
-            symbolic_dict.insert("enabled".to_string(), true.into());
-        }
-        if self.symbolic_seed_corpus {
-            symbolic_dict.insert("seed_corpus".to_string(), true.into());
-        }
-        if self.symbolic_use_fuzz_corpus {
-            symbolic_dict.insert("use_fuzz_corpus".to_string(), true.into());
-        }
-        if let Some(corpus_seed_limit) = self.symbolic_corpus_seed_limit {
-            symbolic_dict.insert("corpus_seed_limit".to_string(), corpus_seed_limit.into());
-        }
-        if self.symbolic_use_fuzz_frontiers {
-            symbolic_dict.insert("use_fuzz_frontiers".to_string(), true.into());
-        }
-        if let Some(frontier_limit) = self.symbolic_frontier_limit {
-            symbolic_dict.insert("frontier_limit".to_string(), frontier_limit.into());
-        }
-        if let Some(frontier_ids) = self.symbolic_frontier_ids.clone() {
-            symbolic_dict.insert("frontier_ids".to_string(), frontier_ids.into());
-        }
-        if let Some(frontier_pcs) = self.symbolic_frontier_pcs.clone() {
-            symbolic_dict.insert("frontier_pcs".to_string(), frontier_pcs.into());
-        }
-        if let Some(frontier_selectors) = self.symbolic_frontier_selectors.clone() {
-            symbolic_dict.insert("frontier_selectors".to_string(), frontier_selectors.into());
-        }
-        if let Some(solver) = self.symbolic_solver.clone() {
-            symbolic_dict.insert("solver".to_string(), solver.into());
-        }
-        if let Some(solver_command) = self.symbolic_solver_command.clone() {
-            symbolic_dict.insert("solver_command".to_string(), solver_command.into());
-        }
-        if let Some(solver_portfolio) = self.symbolic_solver_portfolio.clone() {
-            symbolic_dict.insert("solver_portfolio".to_string(), solver_portfolio.into());
-        }
-        if let Some(timeout) = self.symbolic_timeout {
-            symbolic_dict.insert("timeout".to_string(), timeout.into());
-        }
-        if let Some(loop_bound) = self.symbolic_loop {
-            symbolic_dict.insert("loop".to_string(), loop_bound.into());
-        }
-        if let Some(depth) = self.symbolic_depth {
-            symbolic_dict.insert("depth".to_string(), depth.into());
-        }
-        if let Some(width) = self.symbolic_width {
-            symbolic_dict.insert("width".to_string(), width.into());
-        }
-        if let Some(max_depth) = self.symbolic_max_depth {
-            symbolic_dict.insert("max_depth".to_string(), max_depth.into());
-        }
-        if let Some(max_paths) = self.symbolic_max_paths {
-            symbolic_dict.insert("max_paths".to_string(), max_paths.into());
-        }
-        if let Some(invariant_depth) = self.symbolic_invariant_depth {
-            symbolic_dict.insert("invariant_depth".to_string(), invariant_depth.into());
-        }
-        if let Some(max_solver_queries) = self.symbolic_max_solver_queries {
-            symbolic_dict.insert("max_solver_queries".to_string(), max_solver_queries.into());
-        }
-        if let Some(default_dynamic_length) = self.symbolic_default_dynamic_length {
-            symbolic_dict
-                .insert("default_dynamic_length".to_string(), default_dynamic_length.into());
-        }
-        if let Some(max_dynamic_length) = self.symbolic_max_dynamic_length {
-            symbolic_dict.insert("max_dynamic_length".to_string(), max_dynamic_length.into());
-        }
-        if let Some(array_lengths) = self.symbolic_array_lengths.clone() {
-            symbolic_dict.insert("array_lengths".to_string(), array_lengths.into());
-        }
-        if let Some(max_calldata_bytes) = self.symbolic_max_calldata_bytes {
-            symbolic_dict.insert("max_calldata_bytes".to_string(), max_calldata_bytes.into());
-        }
-        if self.symbolic_call_targets {
-            symbolic_dict.insert("symbolic_call_targets".to_string(), true.into());
-        }
-        if self.symbolic_dump_smt {
-            symbolic_dict.insert("dump_smt".to_string(), true.into());
-        }
-        if let Some(storage_layout) = self.symbolic_storage_layout.clone() {
-            symbolic_dict.insert("storage_layout".to_string(), storage_layout.into());
-        }
-        dict.insert("symbolic".to_string(), symbolic_dict.into());
-
-        if let Some(etherscan_api_key) =
-            self.etherscan_api_key.as_ref().filter(|s| !s.trim().is_empty())
-        {
-            dict.insert("etherscan_api_key".to_string(), etherscan_api_key.clone().into());
-        }
-
-        if self.show_progress {
-            dict.insert("show_progress".to_string(), true.into());
-        }
-
+        let mut dict = dict! {
+            "fuzz" => Some(fuzz),
+            "invariant" => (!invariant.is_empty()).then_some(invariant),
+            "symbolic" => Some(symbolic),
+            "etherscan_api_key" =>
+                self.etherscan_api_key.as_ref().filter(|s| !s.trim().is_empty()).cloned(),
+            "show_progress" => self.show_progress.then_some(true),
+            "decode_external_storage" => self.decode_external_storage.then_some(true),
+        };
         // Mutation-testing CLI overrides
-        if self.mutation_timeout.is_some()
-            || self.mutation_optimizer_runs.is_some()
-            || self.mutation_via_ir.is_some()
-        {
-            let mut mutation_dict = Dict::default();
-            if let Some(timeout) = self.mutation_timeout {
-                mutation_dict.insert("timeout".to_string(), timeout.into());
-            }
-            if let Some(optimizer_runs) = self.mutation_optimizer_runs {
-                mutation_dict.insert("optimizer_runs".to_string(), optimizer_runs.into());
-            }
-            if let Some(via_ir) = self.mutation_via_ir {
-                mutation_dict.insert("via_ir".to_string(), via_ir.into());
-            }
-            dict.insert("mutation".to_string(), mutation_dict.into());
+        if !mutation.is_empty() {
+            dict.insert("mutation".to_string(), mutation.into());
         }
-
         Ok(Map::from([(Config::selected_profile(), dict)]))
     }
 }
 
 fn parse_opcode(s: &str) -> Result<OpCode, String> {
-    OpCode::parse(s).ok_or_else(|| format!("invalid opcode: {s}"))
+    static OPCODES: LazyLock<HashMap<&str, OpCode>> = LazyLock::new(|| {
+        (0..=u8::MAX).filter_map(OpCode::new).map(|op| (op.as_str(), op)).collect()
+    });
+    OPCODES.get(s).copied().ok_or_else(|| format!("invalid opcode: {s}"))
 }
 
 const fn apply_mutation_compiler_overrides(config: &mut Config) {
@@ -3556,16 +3285,59 @@ const fn apply_mutation_compiler_overrides(config: &mut Config) {
     }
 }
 
-/// Lists all matching tests
-fn list<FEN: FoundryEvmNetwork>(
-    runner: MultiContractRunner<FEN>,
-    filter: &ProjectPathsAwareFilter,
-) -> Result<TestOutcome> {
-    let results = runner.list(filter);
-    print_list_results(&results)?;
-    Ok(TestOutcome::empty(Some(runner.known_contracts), false))
+/// Returns whether an ABI-discovered contract could be included in the test runner.
+fn is_runnable_test_contract(
+    output: &ProjectCompileOutput,
+    config: &Config,
+    id: &ArtifactId,
+    artifact: &ConfigurableContractArtifact,
+    abi: &JsonAbi,
+) -> bool {
+    if abi.constructor.as_ref().is_some_and(|constructor| !constructor.inputs.is_empty())
+        || is_external_artifact(&id.build_id)
+            && artifact.get_bytecode_bytes().is_none_or(|bytecode| bytecode.is_empty())
+    {
+        return false;
+    }
+
+    let contract_name = id.name.split('.').next().unwrap_or(&id.name);
+    let path = config.root.join(&id.source);
+    let compiler = output.parser().solc().compiler();
+    compiler.enter_sequential(|compiler| {
+        if let Some((_, source)) = compiler.gcx().get_ast_source(&path)
+            && let Some(ast) = &source.ast
+            && let Some(contract) = ast.items.iter().find_map(|item| match &item.kind {
+                ItemKind::Contract(contract) if contract.name.as_str() == contract_name => {
+                    Some(contract)
+                }
+                _ => None,
+            })
+        {
+            return matches!(
+                contract.kind,
+                SolarContractKind::Contract | SolarContractKind::Library
+            );
+        }
+        true
+    })
 }
 
+/// Returns the deployable contracts in `output` that match `filter`, with project-relative ids.
+fn matching_test_contracts<'a>(
+    output: &'a ProjectCompileOutput,
+    config: &'a Config,
+    matcher: &'a TestFunctionMatcher<'a>,
+    filter: &'a ProjectPathsAwareFilter,
+) -> impl Iterator<Item = (ArtifactId, &'a ConfigurableContractArtifact, &'a JsonAbi)> + 'a {
+    output.artifact_ids().filter_map(move |(id, artifact)| {
+        let abi = artifact.abi.as_ref()?;
+        let id = id.with_stripped_file_prefixes(&config.root);
+        let deployable = abi.constructor.as_ref().is_none_or(|c| c.inputs.is_empty());
+        (deployable && matcher.matches_contract(filter, &id, abi)).then_some((id, artifact, abi))
+    })
+}
+
+/// Lists all matching tests without building a runner.
 fn list_from_output(
     output: &ProjectCompileOutput,
     config: &Config,
@@ -3575,124 +3347,33 @@ fn list_from_output(
     symbolic_artifact_replay: Option<&SymbolicArtifactReplayConfig>,
 ) -> Result<TestOutcome> {
     let matcher = TestFunctionMatcher::new(config, inline_config, symbolic_artifact_replay);
-    let results = output
-        .artifact_ids()
-        .filter_map(|(id, artifact)| {
-            let abi = artifact.abi.as_ref()?;
-            let id = id.with_stripped_file_prefixes(&config.root);
-            let deployable = abi
-                .constructor
-                .as_ref()
-                .map(|constructor| constructor.inputs.is_empty())
-                .unwrap_or(true);
-            if !deployable || !matcher.matches_contract(filter, &id, abi) {
-                return None;
-            }
-            let source = id.source.as_path().display().to_string();
-            let identifier = id.identifier();
-            let name = id.name;
-            let generated_symbolic_regression = is_generated_symbolic_regression_contract(abi);
-            let tests = abi
-                .functions()
-                .filter(|func| {
-                    let kind = matcher.test_function_kind(
-                        &identifier,
-                        func,
-                        generated_symbolic_regression,
-                    );
-                    (!fuzz_only
-                        || matches!(
-                            kind,
-                            TestFunctionKind::FuzzTest { .. } | TestFunctionKind::InvariantTest
-                        ))
-                        && filter.matches_test_function_kind_in_contract(&identifier, func, kind)
-                })
-                .map(|func| func.name.clone())
-                .collect::<Vec<_>>();
-            (!tests.is_empty()).then_some((source, name, tests))
-        })
-        .fold(
-            BTreeMap::<String, BTreeMap<String, Vec<String>>>::new(),
-            |mut acc, (source, name, tests)| {
-                acc.entry(source).or_default().insert(name, tests);
-                acc
-            },
-        );
+    let mut results = BTreeMap::<String, BTreeMap<String, Vec<String>>>::new();
+    for (id, _, abi) in matching_test_contracts(output, config, &matcher, filter) {
+        let identifier = id.identifier();
+        let generated_symbolic_regression = is_generated_symbolic_regression_contract(abi);
+        let tests = abi
+            .functions()
+            .filter(|func| {
+                let kind =
+                    matcher.test_function_kind(&identifier, func, generated_symbolic_regression);
+                (!fuzz_only
+                    || matches!(
+                        kind,
+                        TestFunctionKind::FuzzTest { .. } | TestFunctionKind::InvariantTest
+                    ))
+                    && filter.matches_test_function_kind_in_contract(&identifier, func, kind)
+            })
+            .map(|func| func.name.clone())
+            .collect::<Vec<_>>();
+        if !tests.is_empty() {
+            results.entry(id.source.display().to_string()).or_default().insert(id.name, tests);
+        }
+    }
 
-    print_list_results(&results)?;
-    Ok(TestOutcome::empty(None, false))
-}
-
-fn matched_engine_counts(
-    output: &ProjectCompileOutput,
-    config: &Config,
-    inline_config: &InlineConfig,
-    filter: &ProjectPathsAwareFilter,
-    multi_network: &MultiNetworkConfig,
-) -> MatchedEngineCounts {
-    let matcher = TestFunctionMatcher::new(config, inline_config, None);
-    output
-        .artifact_ids()
-        .filter_map(|(id, artifact)| artifact.abi.as_ref().map(|abi| (id, abi)))
-        .filter_map(|(id, abi)| {
-            let id = id.with_stripped_file_prefixes(&config.root);
-            let deployable = abi
-                .constructor
-                .as_ref()
-                .map(|constructor| constructor.inputs.is_empty())
-                .unwrap_or(true);
-            if !deployable || !matcher.matches_contract(filter, &id, abi) {
-                return None;
-            }
-
-            let contract_name = id.identifier();
-            let generated_symbolic_regression = is_generated_symbolic_regression_contract(abi);
-            let fuzz = abi
-                .functions()
-                .filter_map(|func| {
-                    let kind = matcher.test_function_kind(
-                        &contract_name,
-                        func,
-                        generated_symbolic_regression,
-                    );
-                    matches!(kind, TestFunctionKind::FuzzTest { .. }).then_some((func, kind))
-                })
-                .filter(|(func, kind)| {
-                    filter.matches_test_function_kind_in_contract(&contract_name, func, *kind)
-                })
-                .filter(|(func, _)| {
-                    function_matches_network_pass(
-                        &multi_network.all_override_networks,
-                        multi_network.pass_network.as_ref(),
-                        inline_config.network_for(&config.profile, &contract_name, &func.name),
-                    )
-                })
-                .count();
-            let invariant = count_runnable_invariant_campaign_anchors(
-                abi,
-                filter,
-                crate::runner::InvariantCampaignScope {
-                    config,
-                    inline_config,
-                    contract_name: &contract_name,
-                    all_override_networks: &multi_network.all_override_networks,
-                    pass_network: multi_network.pass_network.as_ref(),
-                },
-            );
-            Some(MatchedEngineCounts { fuzz, invariant })
-        })
-        .fold(MatchedEngineCounts::default(), |mut acc, counts| {
-            acc.fuzz += counts.fuzz;
-            acc.invariant += counts.invariant;
-            acc
-        })
-}
-
-fn print_list_results(results: &BTreeMap<String, BTreeMap<String, Vec<String>>>) -> Result<()> {
     if shell::is_json() {
         sh_println!("{}", serde_json::to_string(&results)?)?;
     } else {
-        for (file, contracts) in results {
+        for (file, contracts) in &results {
             sh_println!("{file}")?;
             for (contract, tests) in contracts {
                 sh_println!("  {contract}")?;
@@ -3700,70 +3381,114 @@ fn print_list_results(results: &BTreeMap<String, BTreeMap<String, Vec<String>>>)
             }
         }
     }
-    Ok(())
+    Ok(TestOutcome::empty(None, false))
+}
+
+fn matching_fuzz_replay_targets(
+    output: &ProjectCompileOutput,
+    config: &Config,
+    inline_config: &InlineConfig,
+    filter: &ProjectPathsAwareFilter,
+    selector: &[u8],
+) -> Result<Vec<(String, String)>> {
+    let matcher = TestFunctionMatcher::new(config, inline_config, None);
+    let mut targets = Vec::new();
+    for (id, artifact, abi) in matching_test_contracts(output, config, &matcher, filter) {
+        let has_creation_code =
+            artifact.get_bytecode_object().is_some_and(|object| match object.as_ref() {
+                BytecodeObject::Bytecode(bytecode) => !bytecode.is_empty(),
+                BytecodeObject::Unlinked(_) => true,
+            });
+        if !has_creation_code {
+            continue;
+        }
+        let contract = id.identifier();
+        let generated_symbolic_regression = is_generated_symbolic_regression_contract(abi);
+        for func in abi.functions() {
+            let kind = matcher.test_function_kind(&contract, func, generated_symbolic_regression);
+            if !kind.is_fuzz_test()
+                || !filter.matches_test_function_kind_in_contract(&contract, func, kind)
+            {
+                continue;
+            }
+            let function_config = inline_config_for(config, inline_config, &contract, Some(func))?;
+            if effective_test_function_kind(kind, &function_config, func).is_fuzz_test()
+                && func.selector() == selector
+            {
+                targets.push((contract.clone(), func.signature()));
+            }
+        }
+    }
+    Ok(targets)
 }
 
 /// Merges `other` into `base` by extending suite results.
 ///
 /// For suites that appear in both, test results are combined (function-level pass routing ensures
 /// each function appears in exactly one pass, so there are no key conflicts in practice).
-fn merge_outcomes(base: &mut TestOutcome, other: TestOutcome) {
-    for (suite_id, other_suite) in other.results {
-        match base.results.entry(suite_id) {
-            std::collections::btree_map::Entry::Vacant(e) => {
-                e.insert(other_suite);
-            }
-            std::collections::btree_map::Entry::Occupied(mut e) => {
-                let base_suite = e.get_mut();
-                base_suite.test_results.extend(other_suite.test_results);
-                base_suite.warnings.extend(other_suite.warnings);
-                base_suite.duration = base_suite.duration.max(other_suite.duration);
-            }
-        }
+fn merge_outcomes(base: &mut TestOutcome, mut other: TestOutcome) {
+    if let Some(other_results) = other.json_file_results.take() {
+        let base_results = base.json_file_results.get_or_insert_with(|| base.results.clone());
+        merge_suite_results(base_results, other_results);
     }
+    merge_suite_results(&mut base.results, other.results);
     if let Some(decoder) = other.last_run_decoder {
         base.last_run_decoder = Some(decoder);
     }
 }
 
-fn format_matching_debug_tests(
-    matching_tests: &BTreeMap<String, BTreeMap<String, Vec<String>>>,
-) -> Option<String> {
-    let mut output = String::from("\n\nMatching tests:");
-    let mut total = 0;
-    let mut shown = 0;
-
-    for (source, contracts) in matching_tests {
-        for (contract, tests) in contracts {
-            for test in tests {
-                total += 1;
-
-                if shown < DEBUGGER_MATCHING_TESTS_DISPLAY_LIMIT {
-                    output.push_str("\n  ");
-                    output.push_str(source);
-                    output.push(':');
-                    output.push_str(contract);
-                    output.push('.');
-                    output.push_str(test);
-                    shown += 1;
-                }
-            }
+fn merge_suite_results(
+    base: &mut BTreeMap<String, SuiteResult>,
+    other: BTreeMap<String, SuiteResult>,
+) {
+    for (suite_id, other_suite) in other {
+        if let Some(base_suite) = base.get_mut(&suite_id) {
+            base_suite.test_results.extend(other_suite.test_results);
+            base_suite.warnings.extend(other_suite.warnings);
+            base_suite.duration = base_suite.duration.max(other_suite.duration);
+        } else {
+            base.insert(suite_id, other_suite);
         }
     }
+}
 
-    if total == 0 {
-        return None;
+fn collect_matching_debug_tests(
+    matching_tests: &BTreeMap<String, BTreeMap<String, Vec<String>>>,
+) -> Vec<RerunFailure> {
+    matching_tests
+        .iter()
+        .flat_map(|(source, contracts)| {
+            contracts.iter().flat_map(move |(contract, tests)| {
+                tests.iter().map(move |test| RerunFailure {
+                    contract: format!("{source}:{contract}"),
+                    test: test.clone(),
+                })
+            })
+        })
+        .collect()
+}
+
+fn format_matching_debug_tests(matching_tests: &[RerunFailure]) -> String {
+    if matching_tests.is_empty() {
+        return String::new();
     }
-
-    if total > shown {
-        output.push_str(&format!("\n  ... and {} more", total - shown));
+    let mut output = String::from("\n\nMatching tests:");
+    for test in matching_tests.iter().take(DEBUGGER_MATCHING_TESTS_DISPLAY_LIMIT) {
+        write!(output, "\n  {}.{}", test.contract, test.test).unwrap();
     }
-
-    Some(output)
+    if matching_tests.len() > DEBUGGER_MATCHING_TESTS_DISPLAY_LIMIT {
+        write!(
+            output,
+            "\n  ... and {} more",
+            matching_tests.len() - DEBUGGER_MATCHING_TESTS_DISPLAY_LIMIT
+        )
+        .unwrap();
+    }
+    output
 }
 
 struct LastRunFailures {
-    test_pattern: Option<regex::Regex>,
+    test_pattern: Option<Regex>,
     failures: Option<Vec<RerunFailure>>,
 }
 
@@ -3787,6 +3512,7 @@ fn last_run_failures(config: &Config) -> LastRunFailures {
         return LastRunFailures { test_pattern, failures: Some(failures.failures) };
     }
 
+    // Legacy format: a plain regex.
     let test_pattern = Regex::new(&filter)
         .inspect_err(|e| {
             _ = sh_warn!("failed to parse test filter from {:?}: {e}", config.test_failures_file)
@@ -3795,9 +3521,11 @@ fn last_run_failures(config: &Config) -> LastRunFailures {
     LastRunFailures { test_pattern, failures: None }
 }
 
-/// Persist filter with last test run failures (only if there's any failure).
+/// Replace the last run failures, clearing the record when the run succeeds.
 fn persist_run_failures(config: &Config, outcome: &TestOutcome) {
-    if outcome.failed() > 0 && fs::create_file(&config.test_failures_file).is_ok() {
+    if outcome.failed() == 0 {
+        let _ = fs::remove_file(&config.test_failures_file);
+    } else if fs::create_file(&config.test_failures_file).is_ok() {
         let failures = outcome
             .results
             .iter()
@@ -3811,24 +3539,22 @@ fn persist_run_failures(config: &Config, outcome: &TestOutcome) {
             })
             .collect::<Vec<_>>();
 
-        let output = serde_json::to_string(&RerunFailures { version: 1, failures });
-        if let Ok(output) = output {
+        if let Ok(output) = serde_json::to_string(&RerunFailures { version: 1, failures }) {
             let _ = fs::write(&config.test_failures_file, output);
         }
     }
 }
 
+/// Returns the rerun keys of a failed test: its failed invariant predicates, or the test name when
+/// no predicate failed.
 fn rerun_filter_matches<'a>(
     test_name: &'a str,
     test_result: &'a TestResult,
 ) -> impl Iterator<Item = String> + 'a {
-    let has_predicate_failures =
-        test_result.invariant_failures.iter().any(|failure| failure.predicate_name().is_some());
     let predicate_failures =
         test_result.invariant_failures.iter().filter_map(|failure| failure.predicate_name());
-
+    let has_predicate_failures = predicate_failures.clone().next().is_some();
     let fallback = test_name.is_any_test().then(|| test_name.split('(').next()).flatten();
-
     predicate_failures
         .chain(fallback.into_iter().filter(move |_| !has_predicate_failures))
         .map(str::to_owned)
@@ -3874,7 +3600,7 @@ fn add_junit_test_cases(
             test_name,
             test_result.status,
             test_result.reason.as_deref(),
-            test_result,
+            test_result.duration,
             output.system_out(test_result, test_name),
         );
         return;
@@ -3890,7 +3616,7 @@ fn add_junit_test_cases(
                 name,
                 status,
                 reason,
-                test_result,
+                test_result.duration,
                 output.case_system_out(status, reason, name, counterexample),
             );
         };
@@ -3910,9 +3636,8 @@ fn add_junit_test_cases(
                 .invariant_failures
                 .iter()
                 .find(|failure| failure.name() == predicate.name.as_str());
-            let name = format!("{}()", predicate.name);
             add_expanded_case(
-                &name,
+                &format!("{}()", predicate.name),
                 predicate.status,
                 predicate.reason.as_deref(),
                 failure.and_then(|failure| failure.counterexample()),
@@ -3921,9 +3646,8 @@ fn add_junit_test_cases(
     }
 
     for failure in &test_result.invariant_handler_failures {
-        let name = format!("handler {}", failure.name());
         add_expanded_case(
-            &name,
+            &format!("handler {}", failure.name()),
             TestStatus::Failure,
             Some(failure.reason()),
             failure.counterexample(),
@@ -3937,7 +3661,7 @@ fn add_junit_test_case(
     test_name: &str,
     status: TestStatus,
     message: Option<&str>,
-    test_result: &TestResult,
+    duration: Duration,
     system_out: String,
 ) {
     let mut test_status = match status {
@@ -3948,9 +3672,8 @@ fn add_junit_test_case(
     if let Some(message) = message {
         test_status.set_message(message);
     }
-
     let mut test_case = TestCase::new(test_name, test_status);
-    test_case.set_time(test_result.duration);
+    test_case.set_time(duration);
     test_case.set_system_out(system_out);
     test_suite.add_test_case(test_case);
 }
@@ -3962,7 +3685,6 @@ struct JunitOutput {
 }
 
 impl JunitOutput {
-    /// Creates a JUnit output helper for a test result.
     fn new(test_result: &TestResult, verbosity: u8) -> Self {
         Self {
             result_report: test_result.kind.report(),
@@ -3973,8 +3695,7 @@ impl JunitOutput {
 
     /// Renders the suite-level `system-out` payload.
     fn system_out(&self, test_result: &TestResult, test_name: &str) -> String {
-        let mut sys_out = String::new();
-        write!(sys_out, "{test_result} {test_name} {}", self.result_report).unwrap();
+        let mut sys_out = format!("{test_result} {test_name} {}", self.result_report);
         self.append_logs(&mut sys_out);
         sys_out
     }
@@ -3987,21 +3708,12 @@ impl JunitOutput {
         test_name: &str,
         counterexample: Option<&CounterExample>,
     ) -> String {
-        let mut sys_out = String::new();
-        match status {
-            TestStatus::Success => write!(sys_out, "[PASS]").unwrap(),
-            TestStatus::Failure => {
-                let message = message.unwrap_or_default();
-                write!(sys_out, "[FAIL: {message}]").unwrap();
-            }
-            TestStatus::Skipped => {
-                if let Some(message) = message {
-                    write!(sys_out, "[SKIP: {message}]").unwrap();
-                } else {
-                    write!(sys_out, "[SKIP]").unwrap();
-                }
-            }
-        }
+        let mut sys_out = match (status, message) {
+            (TestStatus::Success, _) => "[PASS]".to_string(),
+            (TestStatus::Failure, message) => format!("[FAIL: {}]", message.unwrap_or_default()),
+            (TestStatus::Skipped, Some(message)) => format!("[SKIP: {message}]"),
+            (TestStatus::Skipped, None) => "[SKIP]".to_string(),
+        };
         write!(sys_out, " {test_name} {}", self.result_report).unwrap();
         if let Some(CounterExample::Sequence(original, sequence)) = counterexample {
             writeln!(sys_out, "\n\t[Sequence] (original: {original}, shrunk: {})", sequence.len())
@@ -4028,18 +3740,65 @@ impl JunitOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use foundry_config::Chain;
 
     #[test]
-    fn watch_parse() {
-        let args: TestArgs = TestArgs::parse_from(["foundry-cli", "-vw"]);
-        assert!(args.watch.watch.is_some());
+    fn parses_opcode_names_exactly() {
+        assert_eq!(parse_opcode("SSTORE"), Ok(OpCode::SSTORE));
+        assert_eq!(parse_opcode("PUSH32"), Ok(OpCode::PUSH32));
+        assert_eq!(parse_opcode("sstore"), Err("invalid opcode: sstore".to_string()));
+        assert_eq!(parse_opcode("NOPE"), Err("invalid opcode: NOPE".to_string()));
+    }
+
+    /// Parses `args` with the given environment variables set, restoring the previous values.
+    fn parse_with_env(vars: &[(&str, &str)], args: &[&str]) -> TestArgs {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        let previous = vars.iter().map(|(name, _)| std::env::var_os(name)).collect::<Vec<_>>();
+        for (name, value) in vars {
+            unsafe { std::env::set_var(name, value) };
+        }
+        let parsed =
+            TestArgs::try_parse_from(["foundry-cli"].into_iter().chain(args.iter().copied()));
+        for ((name, _), previous) in vars.iter().zip(previous) {
+            match previous {
+                Some(previous) => unsafe { std::env::set_var(name, previous) },
+                None => unsafe { std::env::remove_var(name) },
+            }
+        }
+        parsed.unwrap()
     }
 
     #[test]
-    fn fuzz_seed() {
-        let args: TestArgs = TestArgs::parse_from(["foundry-cli", "--fuzz-seed", "0x10"]);
+    fn parses_flags_without_cli_coverage() {
+        assert!(TestArgs::parse_from(["foundry-cli", "-vw"]).watch.watch.is_some());
+        assert!(TestArgs::parse_from(["foundry-cli", "--compact-labels"]).tracing.compact_labels);
+        // <https://github.com/foundry-rs/foundry/issues/5913>
+        let args =
+            TestArgs::parse_from(["foundry-cli", "-vvv", "--gas-report", "--fuzz-seed", "0x10"]);
         assert!(args.fuzz_seed.is_some());
+        let args = TestArgs::parse_from(["foundry-cli", "--invariant-workers", "auto"]);
+        assert_eq!(args.invariant_workers, Some(InvariantWorkers::Auto));
+        assert_eq!(
+            figment::Figment::from(&args)
+                .extract_inner::<InvariantWorkers>("invariant.workers")
+                .unwrap(),
+            InvariantWorkers::Auto
+        );
+    }
+
+    #[test]
+    fn parses_env_vars() {
+        let args = parse_with_env(
+            &[
+                ("FOUNDRY_INVARIANT_WORKERS", "auto"),
+                ("FOUNDRY_FUZZ_CORPUS_DIR", "env_fuzz_corpus"),
+                ("FOUNDRY_INVARIANT_CORPUS_DIR", "env_invariant_corpus"),
+            ],
+            &[],
+        );
+        assert_eq!(args.invariant_workers, Some(InvariantWorkers::Auto));
+        assert_eq!(args.fuzz_corpus_dir, Some(PathBuf::from("env_fuzz_corpus")));
+        assert_eq!(args.invariant_corpus_dir, Some(PathBuf::from("env_invariant_corpus")));
     }
 
     #[test]
@@ -4060,31 +3819,24 @@ mod tests {
     }
 
     #[test]
-    fn depth_trace() {
-        let args: TestArgs = TestArgs::parse_from(["foundry-cli", "--trace-depth", "2"]);
-        assert!(args.trace_depth.is_some());
-    }
+    fn debugger_test_candidates_preserve_exact_suite_ids() {
+        let matching = BTreeMap::from([(
+            "test/Counter.t.sol".to_string(),
+            BTreeMap::from([(
+                "CounterTest".to_string(),
+                vec!["testFuzz_SetNumber(uint256)".to_string(), "test_Increment()".to_string()],
+            )]),
+        )]);
 
-    #[test]
-    fn silent_output_disables_trace_rendering() {
-        assert!(!should_render_trace_output(true, true));
-        assert!(!should_render_trace_output(false, false));
-        assert!(should_render_trace_output(false, true));
-    }
+        let candidates = collect_matching_debug_tests(&matching);
 
-    // <https://github.com/foundry-rs/foundry/issues/5913>
-    #[test]
-    fn fuzz_seed_exists() {
-        let args: TestArgs =
-            TestArgs::parse_from(["foundry-cli", "-vvv", "--gas-report", "--fuzz-seed", "0x10"]);
-        assert!(args.fuzz_seed.is_some());
-    }
-
-    #[test]
-    fn fuzz_run() {
-        let args: TestArgs = TestArgs::parse_from(["foundry-cli", "--fuzz-run", "10"]);
-        assert_eq!(args.fuzz_run, Some(10));
-        assert_eq!(args.fuzz_worker, None);
+        assert_eq!(candidates[0].contract, "test/Counter.t.sol:CounterTest");
+        assert_eq!(candidates[0].test, "testFuzz_SetNumber(uint256)");
+        assert_eq!(candidates[1].test, "test_Increment()");
+        assert_eq!(
+            format_matching_debug_tests(&candidates),
+            "\n\nMatching tests:\n  test/Counter.t.sol:CounterTest.testFuzz_SetNumber(uint256)\n  test/Counter.t.sol:CounterTest.test_Increment()"
+        );
     }
 
     #[test]
@@ -4101,6 +3853,10 @@ mod tests {
             "7",
             "--workers",
             "2",
+            "--frontier-dir",
+            "frontiers",
+            "--frontier-limit",
+            "17",
         ]);
         let args = TestArgs::from_fuzz_run(args);
         let figment = figment::Figment::from(&args);
@@ -4111,6 +3867,16 @@ mod tests {
         assert_eq!(figment.extract_inner::<u64>("invariant.runs").unwrap(), 9);
         assert_eq!(figment.extract_inner::<u32>("invariant.timeout").unwrap(), 3);
         assert_eq!(figment.extract_inner::<u32>("invariant.depth").unwrap(), 7);
+        assert_eq!(
+            figment.extract_inner::<PathBuf>("fuzz.frontier_dir").unwrap(),
+            PathBuf::from("frontiers")
+        );
+        assert_eq!(figment.extract_inner::<usize>("fuzz.frontier_limit").unwrap(), 17);
+        assert_eq!(
+            figment.extract_inner::<PathBuf>("invariant.frontier_dir").unwrap(),
+            PathBuf::from("frontiers")
+        );
+        assert_eq!(figment.extract_inner::<usize>("invariant.frontier_limit").unwrap(), 17);
         assert_eq!(
             figment.extract_inner::<InvariantWorkers>("invariant.workers").unwrap(),
             InvariantWorkers::Fixed(std::num::NonZeroUsize::new(2).unwrap())
@@ -4136,9 +3902,6 @@ mod tests {
             "--mutation-via-ir",
             "false",
         ]);
-        assert_eq!(args.mutation_optimizer_runs, Some(1));
-        assert_eq!(args.mutation_via_ir, Some(false));
-
         let figment = figment::Figment::from(&args);
         assert_eq!(figment.extract_inner::<u32>("mutation.optimizer_runs").unwrap(), 1);
         assert!(!figment.extract_inner::<bool>("mutation.via_ir").unwrap());
@@ -4182,94 +3945,12 @@ mod tests {
     }
 
     #[test]
-    fn invariant_workers() {
-        let args = TestArgs::parse_from(["foundry-cli", "--invariant-workers", "4"]);
-        assert_eq!(
-            args.invariant_workers,
-            Some(InvariantWorkers::Fixed(std::num::NonZeroUsize::new(4).unwrap()))
-        );
-
-        let figment = figment::Figment::from(&args);
-        assert_eq!(
-            figment.extract_inner::<InvariantWorkers>("invariant.workers").unwrap(),
-            InvariantWorkers::Fixed(std::num::NonZeroUsize::new(4).unwrap())
-        );
-    }
-
-    #[test]
-    fn invariant_workers_accepts_auto() {
-        let args = TestArgs::parse_from(["foundry-cli", "--invariant-workers", "auto"]);
-        assert_eq!(args.invariant_workers, Some(InvariantWorkers::Auto));
-
-        let figment = figment::Figment::from(&args);
-        assert_eq!(
-            figment.extract_inner::<InvariantWorkers>("invariant.workers").unwrap(),
-            InvariantWorkers::Auto
-        );
-    }
-
-    #[test]
-    fn invariant_workers_env_accepts_auto() {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-        let _guard = ENV_LOCK.lock().unwrap();
-        let previous = std::env::var_os("FOUNDRY_INVARIANT_WORKERS");
-        unsafe {
-            std::env::set_var("FOUNDRY_INVARIANT_WORKERS", "auto");
-        }
-
-        let args = TestArgs::try_parse_from(["foundry-cli"]);
-
-        unsafe {
-            if let Some(previous) = previous {
-                std::env::set_var("FOUNDRY_INVARIANT_WORKERS", previous);
-            } else {
-                std::env::remove_var("FOUNDRY_INVARIANT_WORKERS");
-            }
-        }
-
-        assert_eq!(args.unwrap().invariant_workers, Some(InvariantWorkers::Auto));
-    }
-
-    #[test]
-    fn corpus_dir_env_vars_are_parsed() {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-        let _guard = ENV_LOCK.lock().unwrap();
-        let previous_fuzz = std::env::var_os("FOUNDRY_FUZZ_CORPUS_DIR");
-        let previous_invariant = std::env::var_os("FOUNDRY_INVARIANT_CORPUS_DIR");
-        unsafe {
-            std::env::set_var("FOUNDRY_FUZZ_CORPUS_DIR", "env_fuzz_corpus");
-            std::env::set_var("FOUNDRY_INVARIANT_CORPUS_DIR", "env_invariant_corpus");
-        }
-
-        let args = TestArgs::try_parse_from(["foundry-cli"]);
-
-        unsafe {
-            if let Some(previous) = previous_fuzz {
-                std::env::set_var("FOUNDRY_FUZZ_CORPUS_DIR", previous);
-            } else {
-                std::env::remove_var("FOUNDRY_FUZZ_CORPUS_DIR");
-            }
-            if let Some(previous) = previous_invariant {
-                std::env::set_var("FOUNDRY_INVARIANT_CORPUS_DIR", previous);
-            } else {
-                std::env::remove_var("FOUNDRY_INVARIANT_CORPUS_DIR");
-            }
-        }
-
-        let args = args.unwrap();
-        assert_eq!(args.fuzz_corpus_dir, Some(PathBuf::from("env_fuzz_corpus")));
-        assert_eq!(args.invariant_corpus_dir, Some(PathBuf::from("env_invariant_corpus")));
-    }
-
-    #[test]
     fn auto_fuzz_corpus_defaults_to_cache_failure_layout() {
         let mut args = TestArgs::parse_from(["foundry-cli"]);
         args.enable_fuzz_only_with_auto_fuzz_corpus();
         let mut config = Config::default();
 
-        args.apply_auto_fuzz_corpus_dir(&mut config);
+        args.apply_test_config_overrides(&mut config);
 
         assert_eq!(
             config.fuzz.corpus.corpus_dir,
@@ -4285,7 +3966,7 @@ mod tests {
         let mut config = Config::default();
         config.fuzz.failure_persist_dir = Some(PathBuf::from("custom_fuzz_failures"));
 
-        args.apply_auto_fuzz_corpus_dir(&mut config);
+        args.apply_test_config_overrides(&mut config);
 
         assert_eq!(
             config.fuzz.corpus.corpus_dir,
@@ -4302,7 +3983,7 @@ mod tests {
         config.fuzz.corpus.corpus_dir = Some(PathBuf::from("configured_fuzz_corpus"));
         config.invariant.corpus.corpus_dir = Some(PathBuf::from("configured_invariant_corpus"));
 
-        args.apply_auto_fuzz_corpus_dir(&mut config);
+        args.apply_test_config_overrides(&mut config);
 
         assert_eq!(config.fuzz.corpus.corpus_dir, Some(PathBuf::from("configured_fuzz_corpus")));
         assert_eq!(
@@ -4317,10 +3998,21 @@ mod tests {
         args.enable_fuzz_only();
         let mut config = Config::default();
 
-        args.apply_auto_fuzz_corpus_dir(&mut config);
+        args.apply_test_config_overrides(&mut config);
 
         assert_eq!(config.fuzz.corpus.corpus_dir, None);
         assert_eq!(config.invariant.corpus.corpus_dir, None);
+    }
+
+    #[test]
+    fn debug_brutalize_includes_storage_layout_output() {
+        let args = TestArgs::parse_from(["foundry-cli", "--debug", "--brutalize"]);
+        let mut config = Config::default();
+
+        args.apply_test_config_overrides(&mut config);
+
+        assert_eq!(config.extra_output, vec![ContractOutputSelection::StorageLayout]);
+        assert!(config.build_info);
     }
 
     #[test]
@@ -4352,6 +4044,7 @@ mod tests {
             "--fuzz-mutation-weight-cmp",
             "5",
             "--symbolic-use-fuzz-frontiers",
+            "--symbolic-check-invariant-frontiers",
             "--symbolic-frontier-limit",
             "3",
             "--symbolic-frontier-ids",
@@ -4388,76 +4081,6 @@ mod tests {
             "7",
         ]);
 
-        let figment = figment::Figment::from(&args);
-        assert_eq!(figment.extract_inner::<u32>("fuzz.dictionary_weight").unwrap(), 35);
-        assert_eq!(
-            figment.extract_inner::<String>("fuzz.max_fuzz_dictionary_addresses").unwrap(),
-            "max"
-        );
-        assert_eq!(
-            figment.extract_inner::<String>("fuzz.max_fuzz_dictionary_values").unwrap(),
-            "1234"
-        );
-        assert_eq!(
-            figment.extract_inner::<String>("fuzz.max_fuzz_dictionary_literals").unwrap(),
-            "4321"
-        );
-        assert_eq!(figment.extract_inner::<u32>("fuzz.corpus_random_sequence_weight").unwrap(), 55);
-        assert_eq!(
-            figment.extract_inner::<PathBuf>("fuzz.corpus_dir").unwrap(),
-            PathBuf::from("fuzz_corpus")
-        );
-        assert_eq!(
-            figment.extract_inner::<PathBuf>("fuzz.frontier_dir").unwrap(),
-            PathBuf::from("fuzz_frontiers")
-        );
-        assert_eq!(figment.extract_inner::<usize>("fuzz.frontier_limit").unwrap(), 7);
-        assert_eq!(figment.extract_inner::<u32>("fuzz.payable_value_weight").unwrap(), 12);
-        assert_eq!(figment.extract_inner::<u32>("fuzz.mutation_weight_splice").unwrap(), 4);
-        assert_eq!(figment.extract_inner::<u32>("fuzz.mutation_weight_abi").unwrap(), 3);
-        assert_eq!(figment.extract_inner::<u32>("fuzz.mutation_weight_cmp").unwrap(), 5);
-        assert!(figment.extract_inner::<bool>("symbolic.use_fuzz_frontiers").unwrap());
-        assert_eq!(figment.extract_inner::<usize>("symbolic.frontier_limit").unwrap(), 3);
-        assert_eq!(figment.extract_inner::<Vec<u64>>("symbolic.frontier_ids").unwrap(), vec![4, 9]);
-        assert_eq!(
-            figment.extract_inner::<Vec<usize>>("symbolic.frontier_pcs").unwrap(),
-            vec![123, 456]
-        );
-        assert_eq!(
-            figment.extract_inner::<Vec<String>>("symbolic.frontier_selectors").unwrap(),
-            vec!["0x12345678", "deadbeef"]
-        );
-        assert_eq!(figment.extract_inner::<u32>("invariant.depth").unwrap(), 300);
-        assert_eq!(figment.extract_inner::<u32>("invariant.min_depth").unwrap(), 20);
-        assert_eq!(
-            figment.extract_inner::<InvariantDepthMode>("invariant.depth_mode").unwrap(),
-            InvariantDepthMode::Random
-        );
-        assert_eq!(figment.extract_inner::<u32>("invariant.dictionary_weight").unwrap(), 45);
-        assert_eq!(
-            figment.extract_inner::<String>("invariant.max_fuzz_dictionary_addresses").unwrap(),
-            "8765"
-        );
-        assert_eq!(
-            figment.extract_inner::<String>("invariant.max_fuzz_dictionary_values").unwrap(),
-            "max"
-        );
-        assert_eq!(
-            figment.extract_inner::<String>("invariant.max_fuzz_dictionary_literals").unwrap(),
-            "6789"
-        );
-        assert_eq!(
-            figment.extract_inner::<u32>("invariant.corpus_random_sequence_weight").unwrap(),
-            25
-        );
-        assert_eq!(
-            figment.extract_inner::<PathBuf>("invariant.corpus_dir").unwrap(),
-            PathBuf::from("invariant_corpus")
-        );
-        assert_eq!(figment.extract_inner::<u32>("invariant.payable_value_weight").unwrap(), 34);
-        assert_eq!(figment.extract_inner::<u32>("invariant.mutation_weight_splice").unwrap(), 2);
-        assert_eq!(figment.extract_inner::<u32>("invariant.mutation_weight_cmp").unwrap(), 7);
-
         let config = Config::default().merge_inline_provider(&args).unwrap();
         assert_eq!(config.fuzz.dictionary.dictionary_weight, 35);
         assert_eq!(config.fuzz.dictionary.max_fuzz_dictionary_addresses, usize::MAX);
@@ -4472,6 +4095,7 @@ mod tests {
         assert_eq!(config.fuzz.corpus.mutation_weights.mutation_weight_abi, 3);
         assert_eq!(config.fuzz.corpus.mutation_weights.mutation_weight_cmp, 5);
         assert!(config.symbolic.use_fuzz_frontiers);
+        assert!(config.symbolic.check_invariant_frontiers);
         assert_eq!(config.symbolic.frontier_limit, 3);
         assert_eq!(config.symbolic.frontier_ids, vec![4, 9]);
         assert_eq!(config.symbolic.frontier_pcs, vec![123, 456]);
@@ -4494,18 +4118,5 @@ mod tests {
         assert_eq!(config.invariant.corpus.payable_value_weight, 34);
         assert_eq!(config.invariant.corpus.mutation_weights.mutation_weight_splice, 2);
         assert_eq!(config.invariant.corpus.mutation_weights.mutation_weight_cmp, 7);
-    }
-
-    #[test]
-    fn extract_chain() {
-        let test = |arg: &str, expected: Chain| {
-            let args = TestArgs::parse_from(["foundry-cli", arg]);
-            assert_eq!(args.evm.env.chain, Some(expected));
-            let (config, evm_opts) = args.load_config_and_evm_opts().unwrap();
-            assert_eq!(config.chain, Some(expected));
-            assert_eq!(evm_opts.env.chain_id, Some(expected.id()));
-        };
-        test("--chain-id=1", Chain::mainnet());
-        test("--chain-id=42", Chain::from_id(42));
     }
 }

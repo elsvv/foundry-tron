@@ -1,4 +1,4 @@
-use super::{UintStrategy, state::FuzzStateReader};
+use super::{UintStrategy, state::DictionaryRead};
 use crate::{
     invariant::SenderFilters,
     strategies::mutators::{
@@ -57,7 +57,7 @@ fn fuzz_param_inner(
     let fuzz_fixtures = fuzz_fixtures.map(|(f, _)| f);
 
     let value = || {
-        let default_strategy = DynSolValue::type_strategy(param);
+        let default_strategy = param.value_strategy();
         if let Some(fixtures) = fuzz_fixtures {
             proptest::prop_oneof![
                 50 => {
@@ -81,16 +81,27 @@ fn fuzz_param_inner(
         DynSolType::Uint(n @ 8..=256) => super::UintStrategy::new(n, fuzz_fixtures)
             .prop_map(move |x| DynSolValue::Uint(x, n))
             .boxed(),
-        DynSolType::Function | DynSolType::Bool => DynSolValue::type_strategy(param).boxed(),
+        DynSolType::Function | DynSolType::Bool => param.value_strategy().boxed(),
         DynSolType::Bytes => value(),
         DynSolType::FixedBytes(_size @ 1..=32) => value(),
-        DynSolType::String => value()
-            .prop_map(move |value| {
+        DynSolType::String => {
+            let default_strategy = param.value_strategy().prop_map(move |value| {
                 DynSolValue::String(
                     value.as_str().unwrap().trim().trim_end_matches('\0').to_string(),
                 )
-            })
-            .boxed(),
+            });
+            if let Some(fixtures) = fuzz_fixtures {
+                let fixtures = fixtures.to_vec();
+                proptest::prop_oneof![
+                    50 => any::<prop::sample::Index>()
+                        .prop_map(move |index| index.get(&fixtures).clone()),
+                    50 => default_strategy,
+                ]
+                .boxed()
+            } else {
+                default_strategy.boxed()
+            }
+        }
         DynSolType::Tuple(ref params) => params
             .iter()
             .map(|param| fuzz_param_inner(param, None))
@@ -115,9 +126,39 @@ fn fuzz_param_inner(
 /// fuzz state.
 ///
 /// Works with ABI Encoder v2 tuples.
-pub fn fuzz_param_from_state(
+pub(crate) fn fuzz_param_from_state(
     param: &DynSolType,
-    state: &impl FuzzStateReader,
+    state: &impl DictionaryRead,
+) -> BoxedStrategy<DynSolValue> {
+    let generated = fuzz_param_from_state_inner(param, state);
+    if !param.is_dynamic() && !matches!(param, DynSolType::Tuple(_) | DynSolType::FixedArray(..)) {
+        return generated;
+    }
+
+    // Composite and dynamic values: half the time, reuse a whole value of exactly this type that
+    // the target returned or emitted, so related fields stay consistent (e.g. a struct read from a
+    // getter passed back as-is). Otherwise, or when none was observed, generate it piecewise.
+    let state = state.clone();
+    let param = param.clone();
+    (any::<(bool, prop::sample::Index)>(), generated)
+        .prop_map(move |((reuse, index), generated)| {
+            if !reuse {
+                return generated;
+            }
+            state
+                .with_dictionary(|dict| {
+                    dict.composite_samples(&param).and_then(|values| {
+                        values.get_index(index.index(values.len())).map(|(_, value)| value.clone())
+                    })
+                })
+                .unwrap_or(generated)
+        })
+        .boxed()
+}
+
+fn fuzz_param_from_state_inner(
+    param: &DynSolType,
+    state: &impl DictionaryRead,
 ) -> BoxedStrategy<DynSolValue> {
     // Value strategy that uses the state.
     let value = || {
@@ -173,7 +214,7 @@ pub fn fuzz_param_from_state(
                 DynSolValue::FixedBytes(B256::from(v), size)
             })
             .boxed(),
-        DynSolType::Bool => DynSolValue::type_strategy(param).boxed(),
+        DynSolType::Bool => param.value_strategy().boxed(),
         DynSolType::String => {
             let state = state.clone();
             (proptest::bool::weighted(0.3), any::<prop::sample::Index>())
@@ -191,7 +232,8 @@ pub fn fuzz_param_from_state(
                     }
 
                     // Fallback to random string generation
-                    DynSolValue::type_strategy(&DynSolType::String)
+                    DynSolType::String
+                        .value_strategy()
                         .prop_map(|value| {
                             DynSolValue::String(
                                 value.as_str().unwrap().trim().trim_end_matches('\0').to_string(),
@@ -241,12 +283,12 @@ pub fn fuzz_param_from_state(
             1..=31 => value()
                 .prop_map(move |value| {
                     // Extract lower N bits
-                    let uint_n = U256::from_be_bytes(value.0) % U256::from(1).wrapping_shl(n);
+                    let uint_n = Into::<U256>::into(value) % U256::ONE.wrapping_shl(n);
                     // Interpret as signed int (two's complement) --> check sign bit (bit N-1).
-                    let sign_bit = U256::from(1) << (n - 1);
+                    let sign_bit = U256::ONE << (n - 1);
                     let num = if uint_n >= sign_bit {
                         // Negative number in two's complement
-                        let modulus = U256::from(1) << n;
+                        let modulus = U256::ONE << n;
                         I256::from_raw(uint_n.wrapping_sub(modulus))
                     } else {
                         // Positive number
@@ -259,12 +301,10 @@ pub fn fuzz_param_from_state(
             _ => unreachable!(),
         },
         DynSolType::Uint(n @ 8..=256) => match n / 8 {
-            32 => value()
-                .prop_map(move |value| DynSolValue::Uint(U256::from_be_bytes(value.0), 256))
-                .boxed(),
+            32 => value().prop_map(move |value| DynSolValue::Uint(value.into(), 256)).boxed(),
             1..=31 => value()
                 .prop_map(move |value| {
-                    let uint = U256::from_be_bytes(value.0) % U256::from(1).wrapping_shl(n);
+                    let uint = Into::<U256>::into(value) % U256::ONE.wrapping_shl(n);
                     DynSolValue::Uint(uint, n)
                 })
                 .boxed(),
@@ -299,7 +339,7 @@ pub fn fuzz_param_from_state(
 fn select_random_address(
     current: Address,
     test_runner: &mut TestRunner,
-    state: &impl FuzzStateReader,
+    state: &impl DictionaryRead,
     senders: Option<&SenderFilters>,
 ) -> Option<Address> {
     if let Some(senders) = senders {
@@ -343,34 +383,20 @@ fn select_random_address(
 }
 
 /// Mutates the current value of the given parameter type and value.
-pub fn mutate_param_value(
+pub(crate) fn mutate_param_value(
     param: &DynSolType,
     value: DynSolValue,
     test_runner: &mut TestRunner,
-    state: &impl FuzzStateReader,
+    state: &impl DictionaryRead,
 ) -> DynSolValue {
     mutate_param_value_inner(param, value, test_runner, state, None)
-}
-
-/// Mutates the current value of the given parameter type and value, with optional sender filters.
-///
-/// When `senders` is provided and has targeted addresses, address mutations will prefer
-/// selecting from those targeted addresses (similar to `select_random_sender` behavior).
-pub fn mutate_param_value_with_senders(
-    param: &DynSolType,
-    value: DynSolValue,
-    test_runner: &mut TestRunner,
-    state: &impl FuzzStateReader,
-    senders: &SenderFilters,
-) -> DynSolValue {
-    mutate_param_value_inner(param, value, test_runner, state, Some(senders))
 }
 
 fn mutate_param_value_inner(
     param: &DynSolType,
     value: DynSolValue,
     test_runner: &mut TestRunner,
-    state: &impl FuzzStateReader,
+    state: &impl DictionaryRead,
     senders: Option<&SenderFilters>,
 ) -> DynSolValue {
     let new_value = |param: &DynSolType, test_runner: &mut TestRunner| {
@@ -497,7 +523,7 @@ fn mutate_random_tuple_value(
     tuple_values: &mut [DynSolValue],
     tuple_types: &[DynSolType],
     test_runner: &mut TestRunner,
-    state: &impl FuzzStateReader,
+    state: &impl DictionaryRead,
     senders: Option<&SenderFilters>,
 ) {
     let id = test_runner.rng().random_range(0..tuple_values.len());
@@ -512,7 +538,7 @@ fn mutate_random_array_value(
     array_values: &mut [DynSolValue],
     element_type: &DynSolType,
     test_runner: &mut TestRunner,
-    state: &impl FuzzStateReader,
+    state: &impl DictionaryRead,
     senders: Option<&SenderFilters>,
 ) {
     let elem = array_values.choose_mut(&mut test_runner.rng()).unwrap();
@@ -556,9 +582,15 @@ mod tests {
         FuzzFixtures,
         strategies::{EvmFuzzState, fuzz_calldata, fuzz_calldata_from_state},
     };
-    use alloy_primitives::B256;
+    use alloy_dyn_abi::{DynSolType, DynSolValue};
+    use alloy_primitives::{B256, U256};
     use foundry_common::abi::get_func;
-    use proptest::strategy::{Strategy, ValueTree};
+    use foundry_config::FuzzDictionaryConfig;
+    use proptest::{
+        strategy::{Strategy, ValueTree},
+        test_runner::TestRunner,
+    };
+    use revm::database::InMemoryDB;
     use std::collections::HashSet;
 
     #[test]
@@ -587,6 +619,39 @@ mod tests {
         let cfg = proptest::test_runner::Config { failure_persistence: None, ..Default::default() };
         let mut runner = proptest::test_runner::TestRunner::new(cfg);
         let _ = runner.run(&strategy, |_| Ok(()));
+    }
+
+    #[test]
+    fn can_fuzz_from_zero_capacity_dictionary() {
+        let state = EvmFuzzState::new(
+            &[],
+            &InMemoryDB::default(),
+            FuzzDictionaryConfig { max_fuzz_dictionary_values: 0, ..Default::default() },
+            None,
+        );
+        let strategy = super::fuzz_param_from_state(&DynSolType::Uint(256), &state);
+        let mut runner = TestRunner::default();
+
+        assert_eq!(
+            strategy.new_tree(&mut runner).unwrap().current(),
+            DynSolValue::Uint(U256::ZERO, 256)
+        );
+    }
+
+    #[test]
+    fn string_fixtures_are_emitted_verbatim() {
+        let fixture = DynSolValue::String("  padded fixture  \0".to_string());
+        let strategy = super::fuzz_param_with_fixtures(
+            &DynSolType::String,
+            Some(std::slice::from_ref(&fixture)),
+            "value",
+        );
+        let mut runner = TestRunner::deterministic();
+
+        let emitted =
+            (0..1000).any(|_| strategy.new_tree(&mut runner).unwrap().current() == fixture);
+
+        assert!(emitted, "string fixture was never emitted verbatim");
     }
 
     #[test]
@@ -792,5 +857,26 @@ mod tests {
 
         assert!(!got_excluded, "select_random_address should not select excluded addresses");
         assert!(got_valid, "select_random_address should select valid (non-excluded) addresses");
+    }
+
+    #[test]
+    fn reuses_whole_struct_from_dictionary() {
+        use alloy_primitives::Address;
+
+        let value = DynSolValue::Tuple(vec![
+            DynSolValue::Address(Address::repeat_byte(0x44)),
+            DynSolValue::Uint(U256::from(123_456_789u64), 256),
+            DynSolValue::Uint(U256::from(77), 32),
+        ]);
+        let ty = value.as_type().unwrap();
+        let mut state = EvmFuzzState::test();
+        state.collect_sample_values([value.clone()], 8);
+
+        let strategy = super::fuzz_param_from_state(&ty, &state);
+        let mut runner = TestRunner::deterministic();
+        let reused =
+            (0..200).filter(|_| strategy.new_tree(&mut runner).unwrap().current() == value).count();
+        // About half the draws reuse the recorded struct whole.
+        assert!((50..=150).contains(&reused), "reused {reused} of 200");
     }
 }

@@ -2,162 +2,28 @@
 
 use crate::{
     hir_ext::{self, NameToPage, clean_block_doc_content},
-    utils::Deployment,
+    markdown::{code_regions, logical_lines, neutralize_esm},
+    utils::{Deployment, contract_kind_str, page_path},
 };
 use foundry_common::sh_warn;
+use markdown::{ParseOptions, mdast::Node, to_mdast};
 use solar::{
     ast::{
-        CommentKind, ContractKind, DocComments, FunctionKind, ItemContract, ItemEnum, ItemError,
-        ItemEvent, ItemFunction, ItemKind, ItemStruct, ItemUdvt, NatSpecKind, ParameterList,
-        SourceUnit, Span, VariableDefinition,
+        CommentKind, ContractKind, DocComments, FunctionKind, Item, ItemContract, ItemFunction,
+        ItemKind, NatSpecKind, ParameterList, SourceUnit, Span, VariableDefinition,
     },
     interface::{
         Ident,
-        source_map::{FileName, SourceFile, SourceMap},
+        source_map::{FileName, SourceFile},
     },
     sema::{Gcx, hir},
 };
 use std::{
-    collections::HashMap,
     fmt::Write as _,
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
-
-// ── public entry point ───────────────────────────────────────────────────────
-
-/// Render a single Solidity source file as a list of `(relative_output_path, mdx_content)` pairs.
-#[allow(clippy::too_many_arguments)]
-pub fn source<'ast, 'gcx>(
-    ast: &'ast SourceUnit<'ast>,
-    file: &Arc<SourceFile>,
-    _sm: &SourceMap,
-    rel_sol_path: &Path,
-    abs_sol_path: &Path,
-    _root: &Path,
-    gcx: Gcx<'gcx>,
-    name_to_page: &NameToPage,
-    git_url: Option<&str>,
-    deployments: &HashMap<String, Vec<Deployment>>,
-) -> Vec<(PathBuf, String)> {
-    let out_dir = rel_sol_path.parent().unwrap_or(Path::new(""));
-    let stem = rel_sol_path.file_stem().and_then(|s| s.to_str()).unwrap_or("constants");
-
-    let src_text = file.src.as_str();
-    let src_start = file.start_pos.to_usize();
-    let ctx = Ctx { src_text, src_start };
-
-    let mut pages: Vec<(PathBuf, String)> = Vec::new();
-    let mut const_vars: Vec<(Span, &VariableDefinition<'_>, &DocComments<'_>)> = Vec::new();
-    let mut free_fns: std::collections::BTreeMap<
-        String,
-        Vec<(Span, &ItemFunction<'_>, &DocComments<'_>)>,
-    > = Default::default();
-
-    for item in ast.items.iter() {
-        let span = item.span;
-        match &item.kind {
-            ItemKind::Pragma(_) | ItemKind::Import(_) | ItemKind::Using(_) => (),
-            ItemKind::Contract(c) => {
-                let kind_str = contract_kind_str(c.kind);
-                let fname = format!("{kind_str}.{}.mdx", c.name.as_str());
-                let page_path = out_dir.join(&fname);
-                // Look up HIR contract id for inheritance/inheritdoc.
-                let hir_id = find_contract_id(gcx, c.name.as_str(), abs_sol_path);
-                // Deployments only apply to non-abstract, non-interface, non-library contracts.
-                let contract_deployments = if matches!(c.kind, ContractKind::Contract) {
-                    deployments.get(c.name.as_str()).map(Vec::as_slice).unwrap_or(&[])
-                } else {
-                    &[]
-                };
-                let content = render_contract(
-                    span,
-                    c,
-                    &item.docs,
-                    &ctx,
-                    gcx,
-                    hir_id,
-                    name_to_page,
-                    &page_path,
-                    git_url,
-                    contract_deployments,
-                );
-                pages.push((page_path, content));
-            }
-
-            ItemKind::Function(f) => {
-                let name = f.header.name.map(|n| n.as_str().to_string()).unwrap_or_default();
-                free_fns.entry(name).or_default().push((span, f, &item.docs));
-            }
-
-            ItemKind::Variable(v) => {
-                const_vars.push((span, v, &item.docs));
-            }
-
-            ItemKind::Struct(s) => {
-                let fname = format!("struct.{}.mdx", s.name.as_str());
-                let page_path = out_dir.join(&fname);
-                pages.push((
-                    page_path.clone(),
-                    render_struct(span, s, &item.docs, &ctx, name_to_page, &page_path, git_url),
-                ));
-            }
-
-            ItemKind::Enum(e) => {
-                let fname = format!("enum.{}.mdx", e.name.as_str());
-                let page_path = out_dir.join(&fname);
-                pages.push((
-                    page_path.clone(),
-                    render_enum(span, e, &item.docs, &ctx, name_to_page, &page_path, git_url),
-                ));
-            }
-
-            ItemKind::Udvt(u) => {
-                let fname = format!("type.{}.mdx", u.name.as_str());
-                let page_path = out_dir.join(&fname);
-                pages.push((
-                    page_path.clone(),
-                    render_udvt(span, u, &item.docs, &ctx, name_to_page, &page_path, git_url),
-                ));
-            }
-
-            ItemKind::Error(e) => {
-                let fname = format!("error.{}.mdx", e.name.as_str());
-                let page_path = out_dir.join(&fname);
-                pages.push((
-                    page_path.clone(),
-                    render_error(span, e, &item.docs, &ctx, name_to_page, &page_path, git_url),
-                ));
-            }
-
-            ItemKind::Event(e) => {
-                let fname = format!("event.{}.mdx", e.name.as_str());
-                let page_path = out_dir.join(&fname);
-                pages.push((
-                    page_path.clone(),
-                    render_event(span, e, &item.docs, &ctx, name_to_page, &page_path, git_url),
-                ));
-            }
-        }
-    }
-
-    for (name, overloads) in &free_fns {
-        let fname = format!("function.{name}.mdx");
-        let page_path = out_dir.join(&fname);
-        let content =
-            render_free_functions(name, overloads, &ctx, name_to_page, &page_path, git_url);
-        pages.push((page_path, content));
-    }
-
-    if !const_vars.is_empty() {
-        let fname = format!("constants.{stem}.mdx");
-        let page_path = out_dir.join(&fname);
-        let content = render_constants(stem, &const_vars, &ctx, name_to_page, &page_path, git_url);
-        pages.push((page_path, content));
-    }
-
-    pages
-}
 
 // ── rendering context ────────────────────────────────────────────────────────
 
@@ -180,11 +46,28 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// The link environment for one page, including its local member anchors.
+#[derive(Clone, Copy)]
+struct Links<'a> {
+    names: &'a NameToPage,
+    page: &'a Path,
+    local: Option<&'a hir_ext::LocalMembers>,
+}
+
+impl Links<'_> {
+    fn prose(self, text: &str) -> String {
+        hir_ext::replace_inline_links(text, self.names, self.page, self.local)
+    }
+
+    fn description(self, text: &str) -> String {
+        replace_description_links(text, self.names, self.page, self.local)
+    }
+}
+
 // ── contract ─────────────────────────────────────────────────────────────────
 
 #[allow(clippy::too_many_arguments)]
 fn render_contract<'ast, 'gcx>(
-    _span: Span,
     c: &'ast ItemContract<'ast>,
     docs: &'ast DocComments<'ast>,
     ctx: &Ctx<'_>,
@@ -199,7 +82,10 @@ fn render_contract<'ast, 'gcx>(
 
     // Index the members rendered as headings on this page so `{member}` and
     // `{Contract-member}` self-references resolve to anchor-only links.
-    let mut local = hir_ext::LocalMembers::new(name);
+    let mut local = hir_id.map_or_else(
+        || hir_ext::LocalMembers::new(name),
+        |id| hir_ext::LocalMembers::for_contract(gcx, id, name_to_page),
+    );
     for member in c.body.iter() {
         match &member.kind {
             ItemKind::Variable(v) => {
@@ -207,7 +93,12 @@ fn render_contract<'ast, 'gcx>(
                     local.insert(n.as_str());
                 }
             }
-            ItemKind::Function(f) => local.insert(&function_heading(f)),
+            ItemKind::Function(f) => {
+                local.insert(&function_heading(f));
+                if let Some(anchor) = function_signature_anchor(f, ctx) {
+                    local.insert_anchor(anchor);
+                }
+            }
             ItemKind::Event(e) => local.insert(e.name.as_str()),
             ItemKind::Error(e) => local.insert(e.name.as_str()),
             ItemKind::Struct(s) => local.insert(s.name.as_str()),
@@ -216,14 +107,10 @@ fn render_contract<'ast, 'gcx>(
             _ => {}
         }
     }
-    let local = Some(&local);
+    let links = Links { names: name_to_page, page: page_path, local: Some(&local) };
 
-    let comments = collect_comments(docs, name_to_page, page_path, local);
-    let mut out = String::new();
-    write_frontmatter(&mut out, name, first_notice(&comments).as_deref());
-    writeln!(out, "# {name}").unwrap();
-    writeln!(out).unwrap();
-    write_git_source(&mut out, git_url);
+    let comments = collect_comments(docs, links);
+    let mut out = write_page_header(name, first_notice(&comments), git_url);
     write_deployments_table(&mut out, deployments);
 
     // inheritance links.
@@ -240,11 +127,11 @@ fn render_contract<'ast, 'gcx>(
     let mut constants: Vec<(Span, &VariableDefinition<'_>, &DocComments<'_>)> = Vec::new();
     let mut state_vars: Vec<(Span, &VariableDefinition<'_>, &DocComments<'_>)> = Vec::new();
     let mut functions: Vec<(Span, &ItemFunction<'_>, &DocComments<'_>)> = Vec::new();
-    let mut events: Vec<(Span, &ItemEvent<'_>, &DocComments<'_>)> = Vec::new();
-    let mut errors: Vec<(Span, &ItemError<'_>, &DocComments<'_>)> = Vec::new();
-    let mut structs: Vec<(Span, &ItemStruct<'_>, &DocComments<'_>)> = Vec::new();
-    let mut enums: Vec<(Span, &ItemEnum<'_>, &DocComments<'_>)> = Vec::new();
-    let mut udvts: Vec<(Span, &ItemUdvt<'_>, &DocComments<'_>)> = Vec::new();
+    let mut events = Vec::new();
+    let mut errors = Vec::new();
+    let mut structs = Vec::new();
+    let mut enums = Vec::new();
+    let mut udvts = Vec::new();
 
     for member in c.body.iter() {
         let s = member.span;
@@ -258,11 +145,11 @@ fn render_contract<'ast, 'gcx>(
                 }
             }
             ItemKind::Function(f) => functions.push((s, f, &member.docs)),
-            ItemKind::Event(e) => events.push((s, e, &member.docs)),
-            ItemKind::Error(e) => errors.push((s, e, &member.docs)),
-            ItemKind::Struct(st) => structs.push((s, st, &member.docs)),
-            ItemKind::Enum(e) => enums.push((s, e, &member.docs)),
-            ItemKind::Udvt(u) => udvts.push((s, u, &member.docs)),
+            ItemKind::Event(_) => events.push(member),
+            ItemKind::Error(_) => errors.push(member),
+            ItemKind::Struct(_) => structs.push(member),
+            ItemKind::Enum(_) => enums.push(member),
+            ItemKind::Udvt(_) => udvts.push(member),
             _ => {}
         }
     }
@@ -273,49 +160,38 @@ fn render_contract<'ast, 'gcx>(
                 let vname = v.name.map(|n| n.as_str().to_string()).unwrap_or_default();
                 writeln!(out, "### {vname}").unwrap();
                 writeln!(out).unwrap();
-                let mut c = collect_comments(docs, name_to_page, page_path, local);
-                // Attempt @inheritdoc resolution for public state variables.
-                let inherited = inheritdoc_base(docs).and_then(|base| {
-                    hir_id.and_then(|cid| hir_ext::resolve_inheritdoc_var(gcx, cid, &vname, &base))
+                let mut c = collect_comments(docs, links);
+                // Explicit `@inheritdoc` merges into a partial local doc; implicit
+                // inheritance only runs when the variable has no local NatSpec at all.
+                let vid = hir_id.and_then(|cid| {
+                    gcx.hir.contract(cid).items.iter().find_map(|&item| match item {
+                        hir::ItemId::Variable(id) if gcx.hir.variable(id).span == *span => Some(id),
+                        _ => None,
+                    })
                 });
-                if let Some(ref base_doc) = inherited {
-                    let sanitize =
-                        |s: &str| hir_ext::replace_inline_links(s, name_to_page, page_path, local);
-                    if c.notices.is_empty() {
-                        let inherited_notices: Vec<String> =
-                            base_doc.notices.iter().map(|s| sanitize(s)).collect();
-                        let mut new_desc: Vec<Description> = inherited_notices
-                            .iter()
-                            .map(|s| Description { kind: DescKind::Notice, content: s.clone() })
-                            .collect();
-                        new_desc.append(&mut c.descriptions);
-                        c.descriptions = new_desc;
-                        c.notices.extend(inherited_notices);
-                    }
-                    if c.devs.is_empty() {
-                        let inherited_devs: Vec<String> =
-                            base_doc.devs.iter().map(|s| sanitize(s)).collect();
-                        c.descriptions.extend(
-                            inherited_devs
-                                .iter()
-                                .map(|s| Description { kind: DescKind::Dev, content: s.clone() }),
-                        );
-                        c.devs.extend(inherited_devs);
-                    }
-                    for (name, desc) in &base_doc.returns {
-                        if !c.returns.iter().any(|(n, _)| n == name) {
-                            c.returns.push((name.clone(), sanitize(desc)));
-                        }
-                    }
+                let inherited = vid.and_then(|id| {
+                    let explicit = has_inheritdoc(docs);
+                    (explicit || !has_local_natspec(docs))
+                        .then(|| hir_ext::natspec_doc(gcx, id.into(), !explicit))
+                        .flatten()
+                });
+                let sanitize = |s: &str| links.prose(s);
+                let sanitize_description = |s: &str| links.description(s);
+                if let Some(base_doc) = &inherited {
+                    c.inherit_descriptions(base_doc, &sanitize_description);
                 }
                 write_comment_block(out, &c);
                 write_code_block(out, &ctx.dedented_snippet(*span));
-                if !c.returns.is_empty() {
+                // When the documentation is inherited from the variable's generated getter,
+                // render the getter's parameter and return signature instead of the declared
+                // (possibly mapping) type.
+                let getter_doc = inherited.as_ref().filter(|d| !d.getter_returns.is_empty());
+                if let Some(base_doc) = getter_doc {
+                    write_getter_table(out, "Parameters", &base_doc.getter_params, &sanitize);
+                    write_getter_table(out, "Returns", &base_doc.getter_returns, &sanitize);
+                } else if !c.returns.is_empty() {
                     let ty = format!("`{}`", ctx.snippet(v.ty.span).trim());
-                    writeln!(out, "**Returns**").unwrap();
-                    writeln!(out).unwrap();
-                    writeln!(out, "| Name | Type | Description |").unwrap();
-                    writeln!(out, "| ---- | ---- | ----------- |").unwrap();
+                    write_signature_table_header(out, "Returns");
                     for (name, desc) in &c.returns {
                         // Solar parses `@return <first-word> <rest>` where the first word
                         // becomes `name` and the rest becomes `desc`. For unnamed returns the
@@ -330,122 +206,67 @@ fn render_contract<'ast, 'gcx>(
             }
         };
 
-    if !constants.is_empty() {
-        writeln!(out, "## Constants").unwrap();
-        writeln!(out).unwrap();
-        write_vars(&mut out, &constants);
-    }
-
-    if !state_vars.is_empty() {
-        writeln!(out, "## State Variables").unwrap();
-        writeln!(out).unwrap();
-        write_vars(&mut out, &state_vars);
+    for (heading, vars) in [("Constants", constants), ("State Variables", state_vars)] {
+        if !vars.is_empty() {
+            writeln!(out, "## {heading}\n").unwrap();
+            write_vars(&mut out, &vars);
+        }
     }
 
     if !functions.is_empty() {
         writeln!(out, "## Functions").unwrap();
         writeln!(out).unwrap();
         for (span, f, docs) in &functions {
-            let fn_name = f.header.name.map(|n| n.as_str().to_string());
-            // Attempt inheritdoc resolution.
+            let fn_name = match f.kind {
+                FunctionKind::Constructor => None,
+                FunctionKind::Fallback => Some("fallback".to_string()),
+                FunctionKind::Receive => Some("receive".to_string()),
+                FunctionKind::Function | FunctionKind::Modifier => {
+                    f.header.name.map(|name| name.as_str().to_string())
+                }
+            };
+            // Explicit `@inheritdoc` merges into a partial local doc; implicit inheritance
+            // only runs when the function has no local NatSpec at all.
             let inherited = fn_name.as_deref().and_then(|fname| {
-                let base = inheritdoc_base(docs)?;
-                let param_types = hir_id
-                    .and_then(|cid| {
-                        let fid = gcx.hir.contract(cid).items.iter().find_map(|&item| match item {
-                            hir::ItemId::Function(id) if gcx.hir.function(id).span == *span => {
-                                Some(id)
-                            }
-                            _ => None,
-                        });
-                        if fid.is_none() {
+                let fid = hir_id.and_then(|cid| {
+                    gcx.hir.contract(cid).items.iter().find_map(|&item| match item {
+                        hir::ItemId::Function(id) if gcx.hir.function(id).span == *span => Some(id),
+                        _ => None,
+                    })
+                });
+                match (has_inheritdoc(docs), has_local_natspec(docs)) {
+                    (true, _) => {
+                        if hir_id.is_some() && fid.is_none() {
                             let _ = sh_warn!(
                                 "forge doc: failed to find HIR function for `{}.{fname}` while resolving @inheritdoc",
                                 c.name
                             );
                         }
-                        fid
-                    })
-                    .and_then(|fid| hir_ext::function_param_types(gcx, fid));
-                hir_id.and_then(|cid| {
-                    hir_ext::resolve_inheritdoc(gcx, cid, fname, &base, param_types.as_deref())
-                })
+                        fid.and_then(|id| hir_ext::natspec_doc(gcx, id.into(), false))
+                    }
+                    (false, false) =>
+                        fid.and_then(|id| hir_ext::natspec_doc(gcx, id.into(), true)),
+                    (false, true) => None,
+                }
             });
-            render_function_section(
-                &mut out,
-                *span,
-                f,
-                docs,
-                ctx,
-                name_to_page,
-                page_path,
-                local,
-                inherited.as_ref(),
-            );
+            render_function_section(&mut out, *span, f, docs, ctx, links, inherited.as_ref());
         }
     }
 
-    if !events.is_empty() {
-        writeln!(out, "## Events").unwrap();
-        writeln!(out).unwrap();
-        for (span, e, docs) in &events {
-            writeln!(out, "### {}", e.name.as_str()).unwrap();
-            writeln!(out).unwrap();
-            let c = collect_comments(docs, name_to_page, page_path, local);
-            write_comment_block(&mut out, &c);
-            write_code_block(&mut out, &ctx.dedented_snippet(*span));
-            write_param_table(&mut out, "Parameters", &e.parameters, &c, ctx);
-        }
-    }
-
-    if !errors.is_empty() {
-        writeln!(out, "## Errors").unwrap();
-        writeln!(out).unwrap();
-        for (span, e, docs) in &errors {
-            writeln!(out, "### {}", e.name.as_str()).unwrap();
-            writeln!(out).unwrap();
-            let c = collect_comments(docs, name_to_page, page_path, local);
-            write_comment_block(&mut out, &c);
-            write_code_block(&mut out, &ctx.dedented_snippet(*span));
-            write_param_table(&mut out, "Parameters", &e.parameters, &c, ctx);
-        }
-    }
-
-    if !structs.is_empty() {
-        writeln!(out, "## Structs").unwrap();
-        writeln!(out).unwrap();
-        for (span, s, docs) in &structs {
-            writeln!(out, "### {}", s.name.as_str()).unwrap();
-            writeln!(out).unwrap();
-            let c = collect_comments(docs, name_to_page, page_path, local);
-            write_comment_block(&mut out, &c);
-            write_code_block(&mut out, &ctx.dedented_snippet(*span));
-            write_struct_properties_table(&mut out, s.fields, &c, ctx);
-        }
-    }
-
-    if !enums.is_empty() {
-        writeln!(out, "## Enums").unwrap();
-        writeln!(out).unwrap();
-        for (span, e, docs) in &enums {
-            writeln!(out, "### {}", e.name.as_str()).unwrap();
-            writeln!(out).unwrap();
-            let c = collect_comments(docs, name_to_page, page_path, local);
-            write_comment_block(&mut out, &c);
-            write_code_block(&mut out, &ctx.dedented_snippet(*span));
-            write_enum_variants_table(&mut out, e.variants, &c);
-        }
-    }
-
-    if !udvts.is_empty() {
-        writeln!(out, "## Custom Types").unwrap();
-        writeln!(out).unwrap();
-        for (span, u, docs) in &udvts {
-            writeln!(out, "### {}", u.name.as_str()).unwrap();
-            writeln!(out).unwrap();
-            let c = collect_comments(docs, name_to_page, page_path, local);
-            write_comment_block(&mut out, &c);
-            write_code_block(&mut out, &format!("{};", ctx.dedented_snippet(*span)));
+    for (heading, items) in [
+        ("Events", events),
+        ("Errors", errors),
+        ("Structs", structs),
+        ("Enums", enums),
+        ("Custom Types", udvts),
+    ] {
+        if !items.is_empty() {
+            writeln!(out, "## {heading}\n").unwrap();
+            for item in items {
+                writeln!(out, "### {}\n", item.name().unwrap()).unwrap();
+                let comments = collect_comments(&item.docs, links);
+                write_item_body(&mut out, item, &comments, ctx);
+            }
         }
     }
 
@@ -458,19 +279,14 @@ fn render_free_functions(
     name: &str,
     overloads: &[(Span, &ItemFunction<'_>, &DocComments<'_>)],
     ctx: &Ctx<'_>,
-    name_to_page: &NameToPage,
-    page_path: &Path,
+    links: Links<'_>,
     git_url: Option<&str>,
 ) -> String {
     let title = if name.is_empty() { "function" } else { name };
-    let first_comments = collect_comments(overloads[0].2, name_to_page, page_path, None);
-    let mut out = String::new();
-    write_frontmatter(&mut out, title, first_notice(&first_comments).as_deref());
-    writeln!(out, "# {title}").unwrap();
-    writeln!(out).unwrap();
-    write_git_source(&mut out, git_url);
+    let first_comments = collect_comments(overloads[0].2, links);
+    let mut out = write_page_header(title, first_notice(&first_comments), git_url);
     for (span, f, docs) in overloads {
-        render_function_section(&mut out, *span, f, docs, ctx, name_to_page, page_path, None, None);
+        render_function_section(&mut out, *span, f, docs, ctx, links, None);
     }
     out
 }
@@ -481,21 +297,16 @@ fn render_constants(
     stem: &str,
     vars: &[(Span, &VariableDefinition<'_>, &DocComments<'_>)],
     ctx: &Ctx<'_>,
-    name_to_page: &NameToPage,
-    page_path: &Path,
+    links: Links<'_>,
     git_url: Option<&str>,
 ) -> String {
     let title = format!("{stem} Constants");
-    let mut out = String::new();
-    write_frontmatter(&mut out, &title, None);
-    writeln!(out, "# {title}").unwrap();
-    writeln!(out).unwrap();
-    write_git_source(&mut out, git_url);
+    let mut out = write_page_header(&title, None, git_url);
     for (span, v, docs) in vars {
         let name = v.name.map(|n| n.as_str().to_string()).unwrap_or_else(|| "_".to_string());
         writeln!(out, "## {name}").unwrap();
         writeln!(out).unwrap();
-        let c = collect_comments(docs, name_to_page, page_path, None);
+        let c = collect_comments(docs, links);
         write_comment_block(&mut out, &c);
         write_code_block(&mut out, &ctx.dedented_snippet(*span));
     }
@@ -504,127 +315,36 @@ fn render_constants(
 
 // ── standalone items ──────────────────────────────────────────────────────────
 
-fn render_struct<'ast>(
-    span: Span,
-    s: &'ast ItemStruct<'ast>,
-    docs: &'ast DocComments<'ast>,
-    ctx: &Ctx<'_>,
-    name_to_page: &NameToPage,
-    page_path: &Path,
-    git_url: Option<&str>,
-) -> String {
-    let name = s.name.as_str();
-    let c = collect_comments(docs, name_to_page, page_path, None);
-    let mut out = String::new();
-    write_frontmatter(&mut out, name, first_notice(&c).as_deref());
-    writeln!(out, "# {name}").unwrap();
-    writeln!(out).unwrap();
-    write_git_source(&mut out, git_url);
-    write_comment_block(&mut out, &c);
-    write_code_block(&mut out, &ctx.dedented_snippet(span));
-    write_struct_properties_table(&mut out, s.fields, &c, ctx);
-    out
-}
-
-fn render_enum<'ast>(
-    span: Span,
-    e: &'ast ItemEnum<'ast>,
-    docs: &'ast DocComments<'ast>,
-    ctx: &Ctx<'_>,
-    name_to_page: &NameToPage,
-    page_path: &Path,
-    git_url: Option<&str>,
-) -> String {
-    let name = e.name.as_str();
-    let c = collect_comments(docs, name_to_page, page_path, None);
-    let mut out = String::new();
-    write_frontmatter(&mut out, name, first_notice(&c).as_deref());
-    writeln!(out, "# {name}").unwrap();
-    writeln!(out).unwrap();
-    write_git_source(&mut out, git_url);
-    write_comment_block(&mut out, &c);
-    write_code_block(&mut out, &ctx.dedented_snippet(span));
-    write_enum_variants_table(&mut out, e.variants, &c);
-    out
-}
-
-fn render_udvt<'ast>(
-    span: Span,
-    u: &'ast ItemUdvt<'ast>,
-    docs: &'ast DocComments<'ast>,
-    ctx: &Ctx<'_>,
-    name_to_page: &NameToPage,
-    page_path: &Path,
-    git_url: Option<&str>,
-) -> String {
-    let name = u.name.as_str();
-    let c = collect_comments(docs, name_to_page, page_path, None);
-    let mut out = String::new();
-    write_frontmatter(&mut out, name, first_notice(&c).as_deref());
-    writeln!(out, "# {name}").unwrap();
-    writeln!(out).unwrap();
-    write_git_source(&mut out, git_url);
-    write_comment_block(&mut out, &c);
-    write_code_block(&mut out, &format!("{};", ctx.dedented_snippet(span)));
-    out
-}
-
-fn render_error<'ast>(
-    span: Span,
-    e: &'ast ItemError<'ast>,
-    docs: &'ast DocComments<'ast>,
-    ctx: &Ctx<'_>,
-    name_to_page: &NameToPage,
-    page_path: &Path,
-    git_url: Option<&str>,
-) -> String {
-    let name = e.name.as_str();
-    let c = collect_comments(docs, name_to_page, page_path, None);
-    let mut out = String::new();
-    write_frontmatter(&mut out, name, first_notice(&c).as_deref());
-    writeln!(out, "# {name}").unwrap();
-    writeln!(out).unwrap();
-    write_git_source(&mut out, git_url);
-    write_comment_block(&mut out, &c);
-    write_code_block(&mut out, &ctx.dedented_snippet(span));
-    write_param_table(&mut out, "Parameters", &e.parameters, &c, ctx);
-    out
-}
-
-fn render_event<'ast>(
-    span: Span,
-    e: &'ast ItemEvent<'ast>,
-    docs: &'ast DocComments<'ast>,
-    ctx: &Ctx<'_>,
-    name_to_page: &NameToPage,
-    page_path: &Path,
-    git_url: Option<&str>,
-) -> String {
-    let name = e.name.as_str();
-    let c = collect_comments(docs, name_to_page, page_path, None);
-    let mut out = String::new();
-    write_frontmatter(&mut out, name, first_notice(&c).as_deref());
-    writeln!(out, "# {name}").unwrap();
-    writeln!(out).unwrap();
-    write_git_source(&mut out, git_url);
-    write_comment_block(&mut out, &c);
-    write_code_block(&mut out, &ctx.dedented_snippet(span));
-    write_param_table(&mut out, "Parameters", &e.parameters, &c, ctx);
-    out
+/// Render the common body of a struct, enum, event, error, or value type.
+fn write_item_body(out: &mut String, item: &Item<'_>, comments: &CommentData, ctx: &Ctx<'_>) {
+    write_comment_block(out, comments);
+    let mut snippet = ctx.dedented_snippet(item.span);
+    if matches!(item.kind, ItemKind::Udvt(_)) {
+        snippet.push(';');
+    }
+    write_code_block(out, &snippet);
+    match &item.kind {
+        ItemKind::Struct(s) => write_struct_properties_table(out, s.fields, comments, ctx),
+        ItemKind::Enum(e) => write_enum_variants_table(out, e.variants, comments),
+        ItemKind::Event(e) => {
+            write_param_table(out, "Parameters", &e.parameters, comments, None, ctx)
+        }
+        ItemKind::Error(e) => {
+            write_param_table(out, "Parameters", &e.parameters, comments, None, ctx)
+        }
+        _ => {}
+    }
 }
 
 // ── function section ──────────────────────────────────────────────────────────
-#[allow(clippy::too_many_arguments)]
 fn render_function_section(
     out: &mut String,
     span: Span,
     f: &ItemFunction<'_>,
     docs: &DocComments<'_>,
     ctx: &Ctx<'_>,
-    name_to_page: &NameToPage,
-    page_path: &Path,
-    local: Option<&hir_ext::LocalMembers>,
-    inherited: Option<&hir_ext::InheritedDoc>,
+    links: Links<'_>,
+    inherited: Option<&hir_ext::NatSpecDoc>,
 ) {
     let heading = function_heading(f);
     if let Some(anchor) = function_signature_anchor(f, ctx) {
@@ -633,43 +353,33 @@ fn render_function_section(
     }
     writeln!(out, "### {heading}").unwrap();
     writeln!(out).unwrap();
-    let mut c = collect_comments(docs, name_to_page, page_path, local);
+    let mut c = collect_comments(docs, links);
+    let mut inherited_params = None;
     // Merge inherited natspec for missing tags.
     if let Some(inherited) = inherited {
-        let sanitize = |s: &str| hir_ext::replace_inline_links(s, name_to_page, page_path, local);
-        let inherited_notices: Vec<String> =
-            inherited.notices.iter().map(|s| sanitize(s)).collect();
-        let inherited_devs: Vec<String> = inherited.devs.iter().map(|s| sanitize(s)).collect();
-        if c.notices.is_empty() {
-            let mut new_desc: Vec<Description> = inherited_notices
-                .iter()
-                .map(|s| Description { kind: DescKind::Notice, content: s.clone() })
-                .collect();
-            new_desc.append(&mut c.descriptions);
-            c.descriptions = new_desc;
-            c.notices.extend_from_slice(&inherited_notices);
-        }
-        if c.devs.is_empty() {
-            c.devs.extend_from_slice(&inherited_devs);
-            c.descriptions.extend(
-                inherited_devs
-                    .iter()
-                    .map(|s| Description { kind: DescKind::Dev, content: s.clone() }),
-            );
-        }
-        for (name, desc) in &inherited.params {
-            let name = inherited_param_name_for_current_function(
-                name,
-                &f.header.parameters,
-                &inherited.params,
-            );
-            if !c.params.iter().any(|(n, _)| n == &name) {
-                c.params.push((name, sanitize(desc)));
+        let sanitize = |s: &str| links.prose(s);
+        let sanitize_description = |s: &str| links.description(s);
+        c.inherit_descriptions(inherited, &sanitize_description);
+        if c.params.is_empty() {
+            let params = inherited.params.iter().map(|desc| sanitize(desc)).collect::<Vec<_>>();
+            for (index, desc) in params.iter().enumerate() {
+                if let Some(name) = f.header.parameters.get(index).and_then(|param| param.name) {
+                    c.params.push((name.as_str().to_string(), desc.clone()));
+                }
             }
+            inherited_params = Some(params);
         }
-        for (name, desc) in &inherited.returns {
-            if !c.returns.iter().any(|(n, _)| n == name) {
-                c.returns.push((name.clone(), sanitize(desc)));
+        if c.returns.is_empty() {
+            for (index, desc) in inherited.returns.iter().enumerate() {
+                let name = f
+                    .header
+                    .returns
+                    .as_ref()
+                    .and_then(|returns| returns.get(index))
+                    .and_then(|return_| return_.name)
+                    .map(|name| name.as_str().to_string())
+                    .unwrap_or_default();
+                c.returns.push((name, sanitize(desc)));
             }
         }
     }
@@ -677,48 +387,16 @@ fn render_function_section(
     let hspan = if f.header.span.lo() == f.header.span.hi() { span } else { f.header.span };
     let snippet = ctx.dedented_snippet(hspan);
     write_code_block(out, &format!("{snippet};"));
-    write_param_table(out, "Parameters", &f.header.parameters, &c, ctx);
+    write_param_table(
+        out,
+        "Parameters",
+        &f.header.parameters,
+        &c,
+        inherited_params.as_deref(),
+        ctx,
+    );
     if let Some(returns) = &f.header.returns {
-        write_param_table(out, "Returns", returns, &c, ctx);
-    }
-}
-
-fn inherited_param_name_for_current_function(
-    inherited_name: &str,
-    params: &ParameterList<'_>,
-    inherited_params: &[(String, String)],
-) -> String {
-    if params
-        .iter()
-        .any(|param| param.name.map(|name| name.as_str() == inherited_name).unwrap_or(false))
-    {
-        return inherited_name.to_string();
-    }
-
-    let normalized_inherited = inherited_name.trim_matches('_');
-    if normalized_inherited.is_empty() {
-        return inherited_name.to_string();
-    }
-
-    if inherited_params
-        .iter()
-        .filter(|(name, _)| name.trim_matches('_') == normalized_inherited)
-        .take(2)
-        .count()
-        != 1
-    {
-        return inherited_name.to_string();
-    }
-
-    let mut candidates = params.iter().filter_map(|param| {
-        let name = param.name?;
-        let name = name.as_str();
-        (name.trim_matches('_') == normalized_inherited).then(|| name.to_string())
-    });
-
-    match (candidates.next(), candidates.next()) {
-        (Some(name), None) => name,
-        _ => inherited_name.to_string(),
+        write_param_table(out, "Returns", returns, &c, None, ctx);
     }
 }
 
@@ -764,13 +442,10 @@ struct Description {
     content: String,
 }
 
+#[derive(Default)]
 struct CommentData {
     titles: Vec<String>,
     authors: Vec<String>,
-    /// Real `@notice` items (used for inheritdoc merging and frontmatter description).
-    notices: Vec<String>,
-    /// Real `@dev` items (used for inheritdoc merging).
-    devs: Vec<String>,
     /// All notice/dev text in source order, tagged with their kind, with continuation
     /// lines joined to their parent. Used for rendering to preserve correct paragraph
     /// ordering and to italicize `@dev` paragraphs as a whole.
@@ -782,29 +457,40 @@ struct CommentData {
     unnamed_param_names: Vec<String>,
 }
 
+impl CommentData {
+    /// Fill missing notice/dev tags, keeping inherited notices before local descriptions.
+    fn inherit_descriptions(
+        &mut self,
+        inherited: &hir_ext::NatSpecDoc,
+        sanitize: &impl Fn(&str) -> String,
+    ) {
+        if !self.descriptions.iter().any(|d| d.kind == DescKind::Notice) {
+            let mut descriptions = inherited
+                .notices
+                .iter()
+                .map(|s| Description { kind: DescKind::Notice, content: sanitize(s) })
+                .collect::<Vec<_>>();
+            descriptions.append(&mut self.descriptions);
+            self.descriptions = descriptions;
+        }
+        if !self.descriptions.iter().any(|d| d.kind == DescKind::Dev) {
+            self.descriptions.extend(
+                inherited
+                    .devs
+                    .iter()
+                    .map(|s| Description { kind: DescKind::Dev, content: sanitize(s) }),
+            );
+        }
+    }
+}
+
 /// Collect natspec from doc comments, applying inline link replacement.
 ///
 /// Solar emits each `///` line as a separate `DocComment`. Lines without a `@` tag become
-/// synthetic `@notice` items with leading whitespace in their raw content. We detect these
-/// continuation lines and join them to the previous description paragraph so that multi-line
-/// natspec tags appear as a single coherent block in the right source order.
-fn collect_comments(
-    docs: &DocComments<'_>,
-    name_to_page: &NameToPage,
-    page_path: &Path,
-    local: Option<&hir_ext::LocalMembers>,
-) -> CommentData {
-    let mut data = CommentData {
-        titles: Vec::new(),
-        authors: Vec::new(),
-        notices: Vec::new(),
-        devs: Vec::new(),
-        descriptions: Vec::new(),
-        params: Vec::new(),
-        returns: Vec::new(),
-        customs: Vec::new(),
-        unnamed_param_names: Vec::new(),
-    };
+/// synthetic `@notice` items. We join adjacent synthetic items to the previous rendered section
+/// so multi-line natspec tags form a single coherent block in source order.
+fn collect_comments(docs: &DocComments<'_>, links: Links<'_>) -> CommentData {
+    let mut data = CommentData::default();
 
     // Tags that are not user-facing natspec; do not warn on these.
     const FILTERED_CUSTOM: &[&str] = &["solidity", "src", "use-src", "ast-id"];
@@ -821,7 +507,6 @@ fn collect_comments(
         Return,
     }
     let mut last_section: Option<LastSection> = None;
-
     for doc in docs.iter() {
         if doc.natspec.is_empty() {
             prev_doc_was_blank = true;
@@ -835,11 +520,10 @@ fn collect_comments(
             let raw: &str =
                 if doc.kind == CommentKind::Block { &clean_block_doc_content(raw) } else { raw };
 
-            // Detect a solar "synthetic" @notice: a continuation line with no `@` tag.
-            // Solar produces these when a `///` line has no tag; the raw content starts
-            // with whitespace (the indentation after `///`).
-            let is_continuation = matches!(item.kind, NatSpecKind::Notice)
-                && raw.starts_with(|c: char| c.is_whitespace());
+            // Solar represents an untagged doc comment as a synthetic notice whose span is the
+            // whole comment. Treat it as a continuation when it follows a rendered section;
+            // this also joins adjacent line and block doc comments before fence detection.
+            let is_continuation = matches!(item.kind, NatSpecKind::Notice) && item.span == doc.span;
 
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -847,8 +531,9 @@ fn collect_comments(
                 continue;
             }
 
-            // Apply inline {Ident} -> markdown link replacement.
-            let content = hir_ext::replace_inline_links(trimmed, name_to_page, page_path, local);
+            // Keep descriptions raw until continuation lines have been joined. Only complete,
+            // standalone descriptions can safely identify fenced code blocks.
+            let content = trimmed.to_string();
 
             if is_continuation && !prev_doc_was_blank {
                 let appended = match last_section {
@@ -871,12 +556,10 @@ fn collect_comments(
                 NatSpecKind::Title => data.titles.push(content),
                 NatSpecKind::Author => data.authors.push(content),
                 NatSpecKind::Notice => {
-                    data.notices.push(content.clone());
                     data.descriptions.push(Description { kind: DescKind::Notice, content });
                     last_section = Some(LastSection::Desc);
                 }
                 NatSpecKind::Dev => {
-                    data.devs.push(content.clone());
                     data.descriptions.push(Description { kind: DescKind::Dev, content });
                     last_section = Some(LastSection::Desc);
                 }
@@ -898,6 +581,7 @@ fn collect_comments(
                         // Silently ignored.
                     } else if tag == "name" {
                         // `@custom:name <name>` -> unnamed param name (legacy parity).
+                        let content = links.prose(&content);
                         if let Some(first) = content.split_whitespace().next() {
                             data.unnamed_param_names.push(first.to_string());
                         }
@@ -914,6 +598,21 @@ fn collect_comments(
         }
     }
 
+    for content in data
+        .titles
+        .iter_mut()
+        .chain(&mut data.authors)
+        .chain(data.customs.iter_mut().map(|(_, content)| content))
+    {
+        *content = sanitize_description_prose(content, links.names, links.page, links.local);
+    }
+    for (_, content) in data.params.iter_mut().chain(&mut data.returns) {
+        *content = links.prose(content);
+    }
+    for description in &mut data.descriptions {
+        description.content = links.description(&description.content);
+    }
+
     data
 }
 
@@ -926,19 +625,51 @@ fn is_known_custom_tag(tag: &str) -> bool {
 }
 
 /// Returns the base contract name from `@inheritdoc Base`, or `None`.
-fn inheritdoc_base(docs: &DocComments<'_>) -> Option<String> {
-    for doc in docs.iter() {
-        for item in doc.natspec.iter() {
-            if let NatSpecKind::Inheritdoc { contract } = item.kind {
-                return Some(contract.as_str().to_string());
-            }
-        }
-    }
-    None
+/// Whether the declaration carries any local NatSpec item other than `@inheritdoc`. Solidity
+/// only auto-inherits documentation for a member with none, so implicit inheritance is gated
+/// on this being false; a local `@custom:*`, `@title` or `@author` counts as local
+/// documentation just like `@notice`/`@dev`/`@param`/`@return`.
+fn has_local_natspec(docs: &DocComments<'_>) -> bool {
+    docs.iter().any(|doc| {
+        doc.natspec.iter().any(|item| !matches!(item.kind, NatSpecKind::Inheritdoc { .. }))
+    })
 }
 
-fn first_notice(data: &CommentData) -> Option<String> {
-    data.notices.first().cloned()
+/// Render a getter signature table (`Parameters` or `Returns`) from its inherited rows.
+fn write_getter_table(
+    out: &mut String,
+    heading: &str,
+    fields: &[hir_ext::GetterField],
+    sanitize: &impl Fn(&str) -> String,
+) {
+    if fields.is_empty() {
+        return;
+    }
+    write_signature_table_header(out, heading);
+    for field in fields {
+        let name = field
+            .name
+            .as_deref()
+            .map(escape_table_cell)
+            .unwrap_or_else(|| "&lt;none&gt;".to_string());
+        let ty = escape_table_cell(&field.ty);
+        let desc = escape_table_cell(&sanitize(&field.description));
+        writeln!(out, "| {name} | `{ty}` | {desc} |").unwrap();
+    }
+    writeln!(out).unwrap();
+}
+
+fn has_inheritdoc(docs: &DocComments<'_>) -> bool {
+    docs.iter()
+        .flat_map(|doc| doc.natspec.iter())
+        .any(|item| matches!(item.kind, NatSpecKind::Inheritdoc { .. }))
+}
+
+fn first_notice(data: &CommentData) -> Option<&str> {
+    data.descriptions
+        .iter()
+        .find(|description| description.kind == DescKind::Notice)
+        .map(|description| description.content.as_str())
 }
 
 // ── markdown output helpers ───────────────────────────────────────────────────
@@ -987,36 +718,155 @@ fn italicize_dev(content: &str) -> String {
     if trimmed.is_empty() { String::new() } else { format!("<i>\n\n{trimmed}\n\n</i>") }
 }
 
+/// Replace inline links in a standalone notice or dev description while preserving complete,
+/// top-level fenced code blocks. Other NatSpec fields use `replace_inline_links` directly because
+/// their rendering context (notably table cells) cannot contain block-level Markdown.
+fn replace_description_links(
+    text: &str,
+    name_to_page: &NameToPage,
+    current_page: &Path,
+    local: Option<&hir_ext::LocalMembers>,
+) -> String {
+    let regions = fenced_description_regions(text);
+    let mut out = String::with_capacity(text.len());
+    let mut rendered_regions = Vec::with_capacity(regions.len());
+    let mut copied = 0;
+    for region in regions {
+        out.push_str(&sanitize_description_prose(
+            &text[copied..region.start],
+            name_to_page,
+            current_page,
+            local,
+        ));
+        let start = out.len();
+        out.push_str(&text[region.clone()]);
+        rendered_regions.push(start..out.len());
+        copied = region.end;
+    }
+    out.push_str(&sanitize_description_prose(&text[copied..], name_to_page, current_page, local));
+    let mdx_regions = code_regions(&out, &ParseOptions::mdx());
+    if rendered_regions.iter().all(|region| mdx_regions.contains(region)) {
+        out
+    } else {
+        sanitize_description_prose(text, name_to_page, current_page, local)
+    }
+}
+
+fn sanitize_description_prose(
+    text: &str,
+    name_to_page: &NameToPage,
+    current_page: &Path,
+    local: Option<&hir_ext::LocalMembers>,
+) -> String {
+    let text = hir_ext::replace_inline_links(text, name_to_page, current_page, local);
+    neutralize_fence_markers(&text)
+}
+
+/// Keep rejected or incomplete fence markers from changing the Markdown context of subsequent
+/// descriptions. Entities render as the original marker characters without acting as syntax.
+fn neutralize_fence_markers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let marker @ (b'`' | b'~') = bytes[i] {
+            let length = bytes[i..].iter().take_while(|&&byte| byte == marker).count();
+            if length >= 3 {
+                out.push_str(if marker == b'`' { "&#96;" } else { "&#126;" });
+                out.push_str(&text[i + 1..i + length]);
+                i += length;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Complete fenced code blocks that are direct children of the description document. Restricting
+/// preservation to root-level blocks keeps list, quote, table, and unclosed-fence behavior on the
+/// conservative escaping path.
+fn fenced_description_regions(text: &str) -> Vec<Range<usize>> {
+    let Ok(Node::Root(root)) = to_mdast(text, &ParseOptions::gfm()) else {
+        return Vec::new();
+    };
+    root.children
+        .iter()
+        .filter_map(|node| {
+            let Node::Code(_) = node else { return None };
+            let position = node.position()?;
+            let range = position.start.offset..position.end.offset;
+            is_complete_fence(&text[range.clone()]).then_some(range)
+        })
+        .collect()
+}
+
+fn is_complete_fence(text: &str) -> bool {
+    let mut lines = logical_lines(text);
+    let Some((_, first)) = lines.next() else { return false };
+    let Some((marker, length)) = fence_marker(first) else { return false };
+    let mut last = None;
+    for (_, line) in lines {
+        last = Some(line);
+    }
+    let Some(last) = last else { return false };
+    let indent = last.len() - last.trim_start_matches(' ').len();
+    if indent > 3 {
+        return false;
+    }
+    let last = &last[indent..];
+    let closing_length = last.chars().take_while(|&ch| ch == marker).count();
+    closing_length >= length && last[closing_length..].trim().is_empty()
+}
+
+fn fence_marker(line: &str) -> Option<(char, usize)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let line = &line[indent..];
+    let marker @ ('`' | '~') = line.chars().next()? else { return None };
+    let length = line.chars().take_while(|&ch| ch == marker).count();
+    (length >= 3).then_some((marker, length))
+}
+
 fn write_comment_block(out: &mut String, data: &CommentData) {
+    let mut block = String::new();
     if !data.titles.is_empty() {
         let label = if data.titles.len() == 1 { "Title" } else { "Titles" };
-        writeln!(out, "**{label}:** {}", data.titles.join(", ")).unwrap();
-        writeln!(out).unwrap();
+        writeln!(block, "**{label}:** {}", data.titles.join(", ")).unwrap();
+        writeln!(block).unwrap();
     }
     if !data.authors.is_empty() {
         let label = if data.authors.len() == 1 { "Author" } else { "Authors" };
-        writeln!(out, "**{label}:** {}", data.authors.join(", ")).unwrap();
-        writeln!(out).unwrap();
+        writeln!(block, "**{label}:** {}", data.authors.join(", ")).unwrap();
+        writeln!(block).unwrap();
     }
     // Render descriptions in source order (notices and devs interleaved, continuations joined).
     // `@dev` paragraphs are wrapped in `_..._` per paragraph so each multi-line block renders
     // as a single italic span (markdown emphasis cannot cross blank lines).
     for desc in &data.descriptions {
         match desc.kind {
-            DescKind::Notice => writeln!(out, "{}", desc.content).unwrap(),
-            DescKind::Dev => writeln!(out, "{}", italicize_dev(&desc.content)).unwrap(),
+            DescKind::Notice => writeln!(block, "{}", desc.content).unwrap(),
+            DescKind::Dev => writeln!(block, "{}", italicize_dev(&desc.content)).unwrap(),
         }
-        writeln!(out).unwrap();
+        writeln!(block).unwrap();
     }
     if !data.customs.is_empty() {
         let label = if data.customs.len() == 1 { "Note" } else { "Notes" };
-        writeln!(out, "**{label}:**").unwrap();
-        writeln!(out).unwrap();
+        writeln!(block, "**{label}:**").unwrap();
+        writeln!(block).unwrap();
         for (tag, content) in &data.customs {
-            writeln!(out, "- **{tag}:** {content}").unwrap();
+            writeln!(block, "- **{tag}:** {content}").unwrap();
         }
-        writeln!(out).unwrap();
+        writeln!(block).unwrap();
     }
+    // Neutralize the fully assembled block once: fence state stays continuous across the
+    // whole block, and every displayed line (authors, notices, custom notes), not just
+    // descriptions, is covered.
+    out.push_str(&neutralize_esm(&block));
 }
 
 fn write_code_block(out: &mut String, snippet: &str) {
@@ -1024,6 +874,15 @@ fn write_code_block(out: &mut String, snippet: &str) {
     writeln!(out, "{}", snippet.trim_end()).unwrap();
     writeln!(out, "```").unwrap();
     writeln!(out).unwrap();
+}
+
+fn write_page_header(title: &str, description: Option<&str>, git_url: Option<&str>) -> String {
+    let mut out = String::new();
+    write_frontmatter(&mut out, title, description);
+    writeln!(out, "# {title}").unwrap();
+    writeln!(out).unwrap();
+    write_git_source(&mut out, git_url);
+    out
 }
 
 /// Write link if `git_url` is set.
@@ -1066,15 +925,13 @@ fn write_param_table(
     heading: &str,
     params: &ParameterList<'_>,
     comments: &CommentData,
+    inherited_params: Option<&[String]>,
     ctx: &Ctx<'_>,
 ) {
     if params.is_empty() {
         return;
     }
-    writeln!(out, "**{heading}**").unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "| Name | Type | Description |").unwrap();
-    writeln!(out, "| ---- | ---- | ----------- |").unwrap();
+    write_signature_table_header(out, heading);
     let is_return = heading == "Returns";
     // Positional fall-back to `@custom:name <name>` for unnamed params
     // (parameters only, return names aren't substituted).
@@ -1089,7 +946,16 @@ fn write_param_table(
         let desc = if is_return {
             return_description(comments, index, var.name.map(|_| name.as_str()))
         } else {
-            comments.params.iter().find(|(n, _)| n == &name).map(|(_, d)| d.as_str()).unwrap_or("")
+            let named = comments.params.iter().find(|(n, _)| n == &name).map(|(_, d)| d.as_str());
+            if var.name.is_none() {
+                inherited_params
+                    .and_then(|params| params.get(index))
+                    .map(String::as_str)
+                    .or(named)
+                    .unwrap_or("")
+            } else {
+                named.unwrap_or("")
+            }
         };
         let name = escape_table_cell(&name);
         let desc = escape_table_cell(desc);
@@ -1119,7 +985,7 @@ fn return_description<'a>(
 
     match return_name {
         Some(return_name) => desc.strip_prefix(return_name).and_then(strip_one_ws).unwrap_or(desc),
-        None => split_first_word(desc).map(|(_, desc)| desc).unwrap_or(desc),
+        None => desc,
     }
 }
 
@@ -1127,13 +993,6 @@ fn strip_one_ws(s: &str) -> Option<&str> {
     let mut chars = s.char_indices();
     let (_, first) = chars.next()?;
     first.is_whitespace().then(|| chars.next().map(|(idx, _)| &s[idx..]).unwrap_or(""))
-}
-
-fn split_first_word(s: &str) -> Option<(&str, &str)> {
-    let trimmed = s.trim_start();
-    let split = trimmed.find(char::is_whitespace)?;
-    let (first, rest) = trimmed.split_at(split);
-    Some((first, rest.trim_start()))
 }
 
 fn write_struct_properties_table(
@@ -1145,10 +1004,7 @@ fn write_struct_properties_table(
     if fields.is_empty() {
         return;
     }
-    writeln!(out, "**Properties**").unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "| Name | Type | Description |").unwrap();
-    writeln!(out, "| ---- | ---- | ----------- |").unwrap();
+    write_signature_table_header(out, "Properties");
     for field in fields {
         let name = field.name.map(|n| n.as_str().to_string()).unwrap_or_else(|| "_".to_string());
         let ty = format!("`{}`", ctx.snippet(field.ty.span).trim());
@@ -1180,13 +1036,10 @@ fn write_enum_variants_table(out: &mut String, variants: &[Ident], comments: &Co
     writeln!(out).unwrap();
 }
 
-const fn contract_kind_str(kind: ContractKind) -> &'static str {
-    match kind {
-        ContractKind::Contract => "contract",
-        ContractKind::AbstractContract => "abstract",
-        ContractKind::Interface => "interface",
-        ContractKind::Library => "library",
-    }
+/// Common layout for parameters, returns, and struct properties.
+fn write_signature_table_header(out: &mut String, heading: &str) {
+    writeln!(out, "**{heading}**\n\n| Name | Type | Description |\n| ---- | ---- | ----------- |")
+        .unwrap();
 }
 
 /// Find the HIR `ContractId` for a contract by name, requiring the contract to
@@ -1226,4 +1079,339 @@ fn dedent(s: &str) -> String {
         .map(|l| if l.len() >= indent { &l[indent..] } else { l.trim() })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+// ── public entry point ───────────────────────────────────────────────────────
+
+/// Render a single Solidity source file as a list of `(relative_output_path, mdx_content)` pairs.
+#[allow(clippy::too_many_arguments)]
+pub fn source<'ast, 'gcx>(
+    ast: &'ast SourceUnit<'ast>,
+    file: &Arc<SourceFile>,
+    rel_sol_path: &Path,
+    abs_sol_path: &Path,
+    gcx: Gcx<'gcx>,
+    name_to_page: &NameToPage,
+    git_url: Option<&str>,
+    deployments: &[Deployment],
+) -> Vec<(PathBuf, String)> {
+    let stem = rel_sol_path.file_stem().and_then(|s| s.to_str()).unwrap_or("constants");
+
+    let src_text = file.src.as_str();
+    let src_start = file.start_pos.to_usize();
+    let ctx = Ctx { src_text, src_start };
+
+    let mut pages: Vec<(PathBuf, String)> = Vec::new();
+    let mut const_vars: Vec<(Span, &VariableDefinition<'_>, &DocComments<'_>)> = Vec::new();
+    let mut free_fns: std::collections::BTreeMap<
+        String,
+        Vec<(Span, &ItemFunction<'_>, &DocComments<'_>)>,
+    > = Default::default();
+
+    for item in ast.items.iter() {
+        let span = item.span;
+        match &item.kind {
+            ItemKind::Pragma(_) | ItemKind::Import(_) | ItemKind::Using(_) => (),
+            ItemKind::Contract(c) => {
+                let kind_str = contract_kind_str(c.kind);
+                let page_path = page_path(rel_sol_path, kind_str, c.name.as_str());
+                // Look up HIR contract id for inheritance/inheritdoc.
+                let hir_id = find_contract_id(gcx, c.name.as_str(), abs_sol_path);
+                // Deployments only apply to non-abstract, non-interface, non-library contracts.
+                let contract_deployments = if matches!(c.kind, ContractKind::Contract)
+                    && rel_sol_path.file_stem().and_then(|s| s.to_str()) == Some(c.name.as_str())
+                {
+                    deployments
+                } else {
+                    &[]
+                };
+                let content = render_contract(
+                    c,
+                    &item.docs,
+                    &ctx,
+                    gcx,
+                    hir_id,
+                    name_to_page,
+                    &page_path,
+                    git_url,
+                    contract_deployments,
+                );
+                pages.push((page_path, content));
+            }
+
+            ItemKind::Function(f) => {
+                let name = f.header.name.map(|n| n.as_str().to_string()).unwrap_or_default();
+                free_fns.entry(name).or_default().push((span, f, &item.docs));
+            }
+
+            ItemKind::Variable(v) => {
+                const_vars.push((span, v, &item.docs));
+            }
+
+            ItemKind::Struct(_)
+            | ItemKind::Enum(_)
+            | ItemKind::Udvt(_)
+            | ItemKind::Error(_)
+            | ItemKind::Event(_) => {
+                let prefix = match &item.kind {
+                    ItemKind::Struct(_) => "struct",
+                    ItemKind::Enum(_) => "enum",
+                    ItemKind::Udvt(_) => "type",
+                    ItemKind::Error(_) => "error",
+                    ItemKind::Event(_) => "event",
+                    _ => unreachable!(),
+                };
+                let name = item.name().unwrap();
+                let page_path = page_path(rel_sol_path, prefix, name.as_str());
+                let comments = collect_comments(
+                    &item.docs,
+                    Links { names: name_to_page, page: &page_path, local: None },
+                );
+                let mut content =
+                    write_page_header(name.as_str(), first_notice(&comments), git_url);
+                write_item_body(&mut content, item, &comments, &ctx);
+                pages.push((page_path, content));
+            }
+        }
+    }
+
+    for (name, overloads) in &free_fns {
+        let page_path = page_path(rel_sol_path, "function", name);
+        let content = render_free_functions(
+            name,
+            overloads,
+            &ctx,
+            Links { names: name_to_page, page: &page_path, local: None },
+            git_url,
+        );
+        pages.push((page_path, content));
+    }
+
+    if !const_vars.is_empty() {
+        let page_path = page_path(rel_sol_path, "constants", stem);
+        let content = render_constants(
+            stem,
+            &const_vars,
+            &ctx,
+            Links { names: name_to_page, page: &page_path, local: None },
+            git_url,
+        );
+        pages.push((page_path, content));
+    }
+
+    pages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use markdown::MdxSignal;
+
+    fn parse_mdx(text: &str) -> Node {
+        let mut options = ParseOptions::mdx();
+        options.mdx_esm_parse = Some(Box::new(|_| MdxSignal::Ok));
+        to_mdast(text, &options).unwrap()
+    }
+
+    fn contains_mdx_esm(node: &Node) -> bool {
+        matches!(node, Node::MdxjsEsm(_))
+            || node.children().is_some_and(|children| children.iter().any(contains_mdx_esm))
+    }
+
+    fn contains_mdx_expression(node: &Node) -> bool {
+        matches!(node, Node::MdxFlowExpression(_) | Node::MdxTextExpression(_))
+            || node.children().is_some_and(|children| children.iter().any(contains_mdx_expression))
+    }
+
+    #[test]
+    fn preserves_complete_top_level_description_fences() {
+        let input = "Before < and {\n~~~solidity\nif (a < b) { revert(); }\n~~~\nAfter < and {";
+        let output = replace_description_links(
+            input,
+            &NameToPage::new(),
+            Path::new("src/contract.Foo.mdx"),
+            None,
+        );
+
+        assert_eq!(
+            output,
+            "Before &lt; and &#123;\n~~~solidity\nif (a < b) { revert(); }\n~~~\nAfter &lt; and &#123;"
+        );
+    }
+
+    #[test]
+    fn conservatively_escapes_non_standalone_fences() {
+        for (input, expected) in [
+            (
+                "- ~~~\n  example <\n  ~~~\nOutside < and {",
+                "- &#126;~~\n  example &lt;\n  &#126;~~\nOutside &lt; and &#123;",
+            ),
+            ("~~~\nexample < and {", "&#126;~~\nexample &lt; and &#123;"),
+        ] {
+            assert_eq!(
+                replace_description_links(
+                    input,
+                    &NameToPage::new(),
+                    Path::new("src/contract.Foo.mdx"),
+                    None,
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn rejected_fences_cannot_change_later_mdx_context() {
+        let name_to_page = NameToPage::new();
+        let path = Path::new("src/contract.Foo.mdx");
+        let first = replace_description_links("~~~", &name_to_page, path, None);
+        let second = replace_description_links("~~~\n{1+1}\n~~~", &name_to_page, path, None);
+        let output = format!("{first}\n\n{second}");
+        assert_eq!(output, "&#126;~~\n\n~~~\n{1+1}\n~~~");
+        assert!(!contains_mdx_expression(&parse_mdx(&output)));
+
+        let output =
+            replace_description_links("~~~\n    ~~~\n{1+1}\n~~~", &name_to_page, path, None);
+        assert_eq!(output, "&#126;~~\n    &#126;~~\n`1+1`\n&#126;~~");
+        assert!(!contains_mdx_expression(&parse_mdx(&output)));
+
+        let notice = replace_description_links("~~~\n{1+1}\n~~~", &name_to_page, path, None);
+        for prefix in ["**Title:**", "**Author:**", "- **note:**"] {
+            let metadata = sanitize_description_prose("metadata\n~~~", &name_to_page, path, None);
+            let output = format!("{prefix} {metadata}\n\n{notice}");
+            assert!(!contains_mdx_expression(&parse_mdx(&output)), "{output}");
+        }
+    }
+
+    #[test]
+    fn preserves_line_endings_while_neutralizing_esm() {
+        assert_eq!(
+            neutralize_esm("Intro.\r\rexport const afterCarriageReturn = 1"),
+            "Intro.\r\r&#101;xport const afterCarriageReturn = 1"
+        );
+        for (input, expected) in [
+            (
+                "```\rimport inside\r```\rexport outside",
+                "```\rimport inside\r```\r&#101;xport outside",
+            ),
+            (
+                "```\r\nimport inside\r\n```\r\nexport outside",
+                "```\r\nimport inside\r\n```\r\n&#101;xport outside",
+            ),
+            (
+                "`example:\rimport inside`\rexport outside",
+                "`example:\rimport inside`\r&#101;xport outside",
+            ),
+            (
+                "`example:\r\nimport inside`\r\nexport outside",
+                "`example:\r\nimport inside`\r\n&#101;xport outside",
+            ),
+            (
+                "    ```\r    import inside\r    ```\rexport outside",
+                "    ```\r    import inside\r    ```\r&#101;xport outside",
+            ),
+            ("```\rinside\r    ```\rexport outside", "```\rinside\r    ```\r&#101;xport outside"),
+        ] {
+            assert_eq!(neutralize_esm(input), expected);
+        }
+        assert_eq!(
+            neutralize_esm("Intro.\r\nimport outside"),
+            "Intro.\r\n&#105;&#109;port outside"
+        );
+        assert_eq!(
+            neutralize_esm("export first\r\npréface `span:\rimport inside`\r\nimport last"),
+            "&#101;xport first\r\npréface `span:\rimport inside`\r\n&#105;&#109;port last"
+        );
+    }
+
+    #[test]
+    fn traverses_sorted_code_regions() {
+        let input = "`first`\n    ```\n    import inside fence\n    ```\n`last`\nexport outside";
+        let expected =
+            "`first`\n    ```\n    import inside fence\n    ```\n`last`\n&#101;xport outside";
+        assert_eq!(neutralize_esm(input), expected);
+    }
+
+    #[test]
+    fn preserves_code_across_mdx_edge_cases() {
+        for (input, expected) in [
+            (
+                "```\nimport inside\n```\nexport outside",
+                "```\nimport inside\n```\n&#101;xport outside",
+            ),
+            (
+                "```\n~~~\nimport inside\n```\nexport outside",
+                "```\n~~~\nimport inside\n```\n&#101;xport outside",
+            ),
+            (
+                "````\n```\nimport inside\n```\n````\nexport outside",
+                "````\n```\nimport inside\n```\n````\n&#101;xport outside",
+            ),
+            (
+                "```\nimport inside\n```suffix\nexport inside\n```\nimport outside",
+                "```\nimport inside\n```suffix\nexport inside\n```\n&#105;&#109;port outside",
+            ),
+            (
+                "`example:\nimport inside`\nexport outside",
+                "`example:\nimport inside`\n&#101;xport outside",
+            ),
+            (
+                "```\ninside\n    ```\n```\nimport inside second\n```\nexport outside",
+                "```\ninside\n    ```\n```\nimport inside second\n```\n&#101;xport outside",
+            ),
+            (
+                "- ```\n  import inside list\n  ```\n\nexport outside",
+                "- ```\n  import inside list\n  ```\n\n&#101;xport outside",
+            ),
+            (
+                "    ```\n    import inside indented\n    ```\nexport outside",
+                "    ```\n    import inside indented\n    ```\n&#101;xport outside",
+            ),
+            ("    ```\n    import inside unclosed", "    ```\n    import inside unclosed"),
+        ] {
+            assert_eq!(neutralize_esm(input), expected, "input:\n{input}");
+        }
+    }
+
+    #[test]
+    fn neutralized_output_contains_no_mdx_esm() {
+        let input = "import injected from \"x\"\n\n```js\nexport const example = 1\n```";
+        assert!(contains_mdx_esm(&parse_mdx(input)));
+
+        let output = neutralize_esm(input);
+        assert_eq!(
+            output,
+            "&#105;&#109;port injected from \"x\"\n\n```js\nexport const example = 1\n```"
+        );
+
+        let tree = parse_mdx(&output);
+        assert!(!contains_mdx_esm(&tree), "{tree:#?}");
+        assert!(tree.children().is_some_and(|children| {
+            children.iter().any(
+                |node| matches!(node, Node::Code(code) if code.value == "export const example = 1"),
+            )
+        }));
+    }
+
+    #[test]
+    fn leaves_non_esm_prefixes_unchanged() {
+        let input = "important\nexporter\nimport_\nexport$\nImport value\nExport value\n    import value\n\t export value\nimport(value)\nexport: value\nimport\tvalue";
+        assert_eq!(neutralize_esm(input), input);
+    }
+
+    #[test]
+    fn neutralizes_only_exact_mdx_esm_prefixes() {
+        assert_eq!(
+            neutralize_esm("import value\nexport value\nimport  value\nexport  value"),
+            "&#105;&#109;port value\n&#101;xport value\n&#105;&#109;port  value\n&#101;xport  value"
+        );
+    }
+
+    #[test]
+    fn neutralizes_many_candidates_across_many_code_regions() {
+        let input = "`code`\nexport outside\n".repeat(10_000);
+        let output = neutralize_esm(&input);
+        assert_eq!(output.matches("`code`").count(), 10_000);
+        assert_eq!(output.matches("&#101;xport outside").count(), 10_000);
+    }
 }

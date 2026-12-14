@@ -14,7 +14,7 @@
 //! java-tron source citations).
 
 use alloy_evm::{
-    Database, EthEvm, EthEvmFactory, Evm, EvmEnv, EvmFactory, eth::EthEvmContext,
+    Database, EthEvm, EthEvmFactory, EvmEnv, EvmFactory, eth::EthEvmContext,
     precompiles::PrecompilesMap,
 };
 use alloy_primitives::U256;
@@ -23,18 +23,17 @@ use revm::{
     Inspector,
     bytecode::opcode,
     context::{
-        BlockEnv, ContextTr, DBErrorMarker, Evm as RevmEvm, LocalContextTr, TxEnv,
+        BlockEnv, DBErrorMarker, Evm as RevmEvm, Journal, TxEnv,
         result::{EVMError, HaltReason, ResultAndState},
     },
     context_interface::Host,
     handler::{
-        EthFrame, EvmTr, FrameResult, Handler, MainnetHandler, instructions::EthInstructions,
+        EthFrame, EvmTr, FrameResult, MainnetHandler, instructions::EthInstructions,
     },
     inspector::{InspectorHandler, NoOpInspector},
     interpreter::{
         FrameInput, Instruction, InstructionContext, InstructionResult, InterpreterTypes,
-        SharedMemory, interpreter::EthInterpreter, interpreter_action::FrameInit,
-        interpreter_types::StackTr,
+        interpreter::EthInterpreter, interpreter_types::StackTr,
     },
     primitives::hardfork::SpecId,
 };
@@ -42,7 +41,7 @@ use revm::{
 use crate::{
     FoundryContextExt, FoundryInspectorExt,
     backend::{DatabaseExt, JournaledState},
-    evm::{FoundryEvmFactory, NestedEvm},
+    evm::{FoundryEvmFactory, NestedEvm, NestedEvmFor, run_inspected_frame},
 };
 
 mod create;
@@ -288,6 +287,7 @@ pub type TronRevmEvm<'db, I> = RevmEvm<
 >;
 
 impl FoundryEvmFactory for TronEvmFactory {
+    type Chain = ();
     type FoundryContext<'db> = EthEvmContext<&'db mut dyn DatabaseExt<Self>>;
 
     type FoundryEvm<'db, I: FoundryInspectorExt<Self::FoundryContext<'db>>> =
@@ -301,16 +301,18 @@ impl FoundryEvmFactory for TronEvmFactory {
     ) -> Self::FoundryEvm<'db, I> {
         let mut tron_evm = Self.create_evm_with_inspector(db, evm_env, inspector);
         tron_evm.cfg.tx_chain_id_check = true;
-        tron_evm.inspector().get_networks().inject_precompiles(tron_evm.precompiles_mut());
         tron_evm
     }
 
-    fn create_foundry_nested_evm<'db>(
+    fn create_nested_evm_with_inspector<'db, I>(
         &self,
         db: &'db mut dyn DatabaseExt<Self>,
         evm_env: EvmEnv,
-        inspector: &'db mut dyn FoundryInspectorExt<Self::FoundryContext<'db>>,
-    ) -> Box<dyn NestedEvm<Spec = SpecId, Block = BlockEnv, Tx = TxEnv> + 'db> {
+        inspector: I,
+    ) -> NestedEvmFor<'db, Self>
+    where
+        I: FoundryInspectorExt<Self::FoundryContext<'db>> + 'db,
+    {
         Box::new(self.create_foundry_evm_with_inspector(db, evm_env, inspector).into_inner())
     }
 }
@@ -321,30 +323,34 @@ impl<'db, I: FoundryInspectorExt<EthEvmContext<&'db mut dyn DatabaseExt<TronEvmF
     type Spec = SpecId;
     type Block = BlockEnv;
     type Tx = TxEnv;
+    type Chain = ();
+    type Journal = Journal<&'db mut dyn DatabaseExt<TronEvmFactory>>;
+
+    fn tx_mut(&mut self) -> &mut Self::Tx {
+        self.ctx_mut().tx_mut()
+    }
 
     fn journal_inner_mut(&mut self) -> &mut JournaledState {
         &mut self.ctx_mut().journaled_state.inner
     }
 
-    fn run_execution(&mut self, frame: FrameInput) -> Result<FrameResult, EVMError<DatabaseError>> {
-        let mut handler = TronEvmHandler::<I>::default();
-        let reservoir = frame.reservoir();
-
-        // Create first frame.
-        let memory =
-            SharedMemory::new_with_buffer(self.ctx_ref().local().shared_memory_buffer().clone());
-        let first_frame_input = FrameInit { depth: 0, memory, frame_input: frame };
-
-        // Run execution loop.
-        let mut frame_result = handler.inspect_run_exec_loop(self, first_frame_input)?;
-
-        // Handle last frame result.
-        handler.last_frame_result(self, reservoir, &mut frame_result)?;
-
-        Ok(frame_result)
+    fn chain_mut(&mut self) -> &mut Self::Chain {
+        &mut self.ctx_mut().chain
     }
 
-    fn transact_raw(&mut self, tx: Self::Tx) -> Result<ResultAndState, EVMError<DatabaseError>> {
+    fn precompiles_mut(&mut self) -> &mut alloy_evm::precompiles::PrecompilesMap {
+        &mut self.precompiles
+    }
+
+    fn journal_mut(&mut self) -> &mut Self::Journal {
+        &mut self.ctx_mut().journaled_state
+    }
+
+    fn run_execution(&mut self, frame: FrameInput) -> Result<FrameResult, EVMError<DatabaseError>> {
+        run_inspected_frame(self, TronEvmHandler::<I>::default(), frame)
+    }
+
+    fn transact_raw(&mut self, tx: Self::Tx) -> eyre::Result<ResultAndState> {
         self.set_tx(tx);
 
         let result = TronEvmHandler::<I>::default().inspect_run(self)?;
@@ -360,6 +366,7 @@ impl<'db, I: FoundryInspectorExt<EthEvmContext<&'db mut dyn DatabaseExt<TronEvmF
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_evm::Evm;
     use alloy_primitives::{TxKind, hex};
     use revm::database::{CacheDB, EmptyDB};
 

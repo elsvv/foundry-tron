@@ -24,6 +24,9 @@ const COMPILATION_RESTRICTIONS_KEYS: &[&str] = &[
 const SETTINGS_OVERRIDES_KEYS: &[&str] =
     &["name", "via_ir", "evm_version", "optimizer", "optimizer_runs", "bytecode_hash"];
 
+/// Allowed keys for external compiler adapter entries.
+const EXTERNAL_COMPILER_KEYS: &[&str] = &["id", "command", "args", "roots", "settings"];
+
 /// Allowed keys for VyperConfig.
 /// Required because VyperConfig uses `skip_serializing_if = "Option::is_none"` on all fields,
 /// causing the default serialization to produce an empty dict.
@@ -41,8 +44,10 @@ const VYPER_KEYS: &[&str] = &[
 
 /// Allowed keys for DocConfig.
 /// Required because DocConfig uses `skip_serializing_if = "Option::is_none"` on some fields
-/// (`repository`, `path`), whose defaults are `None` and thus excluded from serialization.
-const DOC_KEYS: &[&str] = &["out", "title", "book", "homepage", "repository", "path", "ignore"];
+/// (`repository`, `commit`, `path`), whose defaults are `None` and thus excluded from
+/// serialization.
+const DOC_KEYS: &[&str] =
+    &["out", "title", "book", "homepage", "repository", "commit", "path", "ignore"];
 
 /// Allowed keys for SymbolicConfig.
 /// Required because some compatibility aliases and empty length collections are skipped by default
@@ -53,6 +58,7 @@ const SYMBOLIC_KEYS: &[&str] = &[
     "use_fuzz_corpus",
     "corpus_seed_limit",
     "use_fuzz_frontiers",
+    "check_invariant_frontiers",
     "frontier_limit",
     "frontier_ids",
     "frontier_pcs",
@@ -81,14 +87,36 @@ const SYMBOLIC_KEYS: &[&str] = &[
     "storage_layout",
 ];
 
+/// Allowed keys for TracingConfig.
+/// Required because empty labels and optional trace depth are skipped by default serialization,
+/// but they are still valid user-facing config keys.
+const TRACING_KEYS: &[&str] = &[
+    "verbosity",
+    "labels",
+    "disable_labels",
+    "compact_labels",
+    "trace_depth",
+    "decode_internal",
+    "external_identification_timeout",
+];
+
 /// Reserved keys that should not trigger unknown key warnings.
 const RESERVED_KEYS: &[&str] = &["extends"];
 
 /// Keys kept for backward compatibility that should not trigger unknown key warnings.
 ///
-/// `tempo` and `optimism` are legacy aliases for `network = "tempo"` / `network = "optimism"` —
-/// still accepted on input but no longer serialized in the default config.
-const BACKWARD_COMPATIBLE_KEYS: &[&str] = &["solc_version", "tempo", "optimism"];
+/// Network flags are legacy aliases for canonical `network = "..."` values. They remain accepted
+/// when the corresponding network support is compiled, but are no longer serialized.
+const BACKWARD_COMPATIBLE_KEYS: &[&str] = &[
+    "solc_version",
+    "tempo",
+    "optimism",
+    #[cfg(feature = "monad")]
+    "monad",
+];
+
+const LABELS_KEY: &str = "labels";
+const TRACING_LABELS_KEY: &str = "tracing.labels";
 
 /// Generate warnings for unknown sections and deprecated keys
 pub struct WarningsProvider<P> {
@@ -113,7 +141,7 @@ impl<P: Provider> WarningsProvider<P> {
     pub fn for_figment(provider: P, figment: &Figment) -> Self {
         let old_warnings = {
             let warnings_res = figment.extract_inner(Self::WARNINGS_KEY);
-            if warnings_res.as_ref().err().map(|err| err.missing()).unwrap_or(false) {
+            if warnings_res.as_ref().err().is_some_and(|err| err.missing()) {
                 Ok(vec![])
             } else {
                 warnings_res
@@ -157,12 +185,14 @@ impl<P: Provider> WarningsProvider<P> {
             })
             .collect::<BTreeSet<_>>();
         out.extend(deprecated_profile_keys.into_iter().filter_map(deprecated_key_warning));
+        self.collect_deprecated_label_warnings(&data, profiles.clone(), &mut out);
 
         // Add warning for unknown keys within profiles (root keys only here).
         if let Ok(default_map) = figment::providers::Serialized::defaults(&Config::default()).data()
             && let Some(default_dict) = default_map.get(&Config::DEFAULT_PROFILE)
         {
-            let allowed_keys: BTreeSet<String> = default_dict.keys().cloned().collect();
+            let mut allowed_keys: BTreeSet<String> = default_dict.keys().cloned().collect();
+            allowed_keys.insert("external_compilers".to_string());
             for profile_map in profiles.clone() {
                 for (profile, value) in profile_map {
                     let Some(profile_dict) = value.as_dict() else {
@@ -176,8 +206,7 @@ impl<P: Provider> WarningsProvider<P> {
                         .map(|s| s.to_string())
                         .unwrap_or(Config::FILE_NAME.to_string());
                     for key in profile_dict.keys() {
-                        let is_not_deprecated =
-                            !DEPRECATIONS.iter().any(|(deprecated_key, _)| *deprecated_key == key);
+                        let is_not_deprecated = !Self::is_deprecated_profile_key(key);
                         let is_not_allowed = !allowed_keys.contains(key)
                             && !allowed_keys.contains(&key.to_snake_case());
                         let is_not_reserved =
@@ -243,6 +272,10 @@ impl<P: Provider> WarningsProvider<P> {
                 VYPER_KEYS.iter().map(|s| s.to_string()).collect()
             } else if *section_name == "doc" {
                 DOC_KEYS.iter().map(|s| s.to_string()).collect()
+            } else if *section_name == "tracing" {
+                TRACING_KEYS.iter().map(|s| s.to_string()).collect()
+            } else if *section_name == "symbolic" {
+                SYMBOLIC_KEYS.iter().map(|s| s.to_string()).collect()
             } else {
                 let Some(default_section_value) = default_dict.get(*section_name) else {
                     continue;
@@ -317,6 +350,8 @@ impl<P: Provider> WarningsProvider<P> {
                 DOC_KEYS.iter().map(|s| s.to_string()).collect()
             } else if key == "symbolic" {
                 SYMBOLIC_KEYS.iter().map(|s| s.to_string()).collect()
+            } else if key == "tracing" {
+                TRACING_KEYS.iter().map(|s| s.to_string()).collect()
             } else {
                 let Some(default_value) = default_dict.get(key) else {
                     continue;
@@ -350,8 +385,42 @@ impl<P: Provider> WarningsProvider<P> {
             "additional_compiler_profiles" => {
                 SETTINGS_OVERRIDES_KEYS.iter().map(|s| s.to_string()).collect()
             }
+            "external_compilers" => EXTERNAL_COMPILER_KEYS.iter().map(|s| s.to_string()).collect(),
             _ => BTreeSet::new(),
         }
+    }
+
+    fn collect_deprecated_label_warnings<'a>(
+        &self,
+        data: &Map<Profile, Dict>,
+        profiles: impl Iterator<Item = &'a Dict>,
+        out: &mut Vec<Warning>,
+    ) {
+        if data.contains_key(&Profile::new(LABELS_KEY)) {
+            out.push(Self::deprecated_label_warning("[labels]", "[tracing.labels]"));
+        }
+
+        if profiles
+            .flat_map(BTreeMap::values)
+            .filter_map(Value::as_dict)
+            .any(|dict| dict.contains_key(LABELS_KEY))
+        {
+            out.push(Self::deprecated_label_warning(LABELS_KEY, TRACING_LABELS_KEY));
+        }
+
+        if let Some(dict) = data.get(&self.profile)
+            && dict.contains_key(LABELS_KEY)
+        {
+            out.push(Self::deprecated_label_warning(LABELS_KEY, TRACING_LABELS_KEY));
+        }
+    }
+
+    fn deprecated_label_warning(old: &str, new: &str) -> Warning {
+        Warning::DeprecatedKey { old: old.to_string(), new: new.to_string() }
+    }
+
+    fn is_deprecated_profile_key(key: &str) -> bool {
+        key == LABELS_KEY || DEPRECATIONS.iter().any(|(deprecated_key, _)| *deprecated_key == key)
     }
 }
 

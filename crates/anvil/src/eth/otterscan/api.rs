@@ -75,6 +75,7 @@ impl EthApi<FoundryNetwork> {
             .backend
             .trace_transaction(hash)
             .await?
+            .unwrap_or_default()
             .into_iter()
             .filter_map(|trace| TraceEntry::from_transaction_trace(&trace.trace))
             .collect();
@@ -278,7 +279,10 @@ impl EthApi<FoundryNetwork> {
     pub async fn ots_get_contract_creator(&self, addr: Address) -> Result<Option<ContractCreator>> {
         node_info!("ots_getContractCreator");
 
-        let from = self.get_fork().map(|f| f.block_number()).unwrap_or_default();
+        let from = self
+            .get_fork()
+            .map(|f| f.block_number())
+            .unwrap_or_else(|| self.backend.genesis_number());
         let to = self.backend.best_number();
 
         // loop in reverse, since we want the latest deploy to the address
@@ -373,6 +377,9 @@ impl EthApi<FoundryNetwork> {
             return Err(BlockchainError::DataUnavailable);
         }
 
+        // Preserve the total transaction count before pagination.
+        let transaction_count = block.transactions().len();
+
         block.transactions = match block.transactions() {
             BlockTransactions::Full(txs) => BlockTransactions::Full(
                 txs.iter().skip(page * page_size).take(page_size).cloned().collect(),
@@ -400,7 +407,6 @@ impl EthApi<FoundryNetwork> {
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
 
-        let transaction_count = block.transactions().len();
         let fullblock = OtsBlock { block: block.inner.clone(), transaction_count };
 
         let ots_block_txs = OtsBlockTransactions { fullblock, receipts };

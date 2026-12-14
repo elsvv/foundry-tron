@@ -4,9 +4,13 @@ use crate::Config;
 use alloy_primitives::U256;
 use figment::value::Value;
 use foundry_compilers::artifacts::remappings::{Remapping, RemappingError};
-use serde::{Deserialize, Deserializer, Serializer, de::Error};
+use serde::{
+    Deserialize, Deserializer, Serializer,
+    de::{DeserializeOwned, Error, IgnoredAny, MapAccess, Visitor},
+};
 use std::{
-    io,
+    fmt, fs,
+    io::{self, BufReader},
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -108,7 +112,7 @@ pub fn to_array_value(val: &str) -> Result<Value, figment::Error> {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .split(',')
-            .map(|s| s.to_string())
+            .map(|s| s.trim().to_string())
             .collect::<Vec<_>>()
             .into(),
         Value::Empty(_, _) => Vec::<Value>::new().into(),
@@ -144,10 +148,36 @@ pub fn foundry_toml_dirs(root: impl AsRef<Path>) -> Vec<PathBuf> {
         .max_depth(1)
         .into_iter()
         .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_dir())
-        .filter_map(|e| dunce::canonicalize(e.path()).ok())
-        .filter(|p| p.join(Config::FILE_NAME).exists())
+        .filter(|entry| entry.file_type().is_dir())
+        .filter_map(|entry| dunce::canonicalize(entry.path()).ok())
+        .filter(|path| path.join(Config::FILE_NAME).exists())
         .collect()
+}
+
+/// A depth-one dependency path and the canonical directory it resolves to.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FoundryTomlDir {
+    /// The canonical directory used to identify the dependency config.
+    pub canonical: PathBuf,
+    /// The lexical path under the configured dependency directory.
+    pub path: PathBuf,
+}
+
+/// Returns depth-one dependency entries that resolve to directories containing `foundry.toml`.
+pub(crate) fn foundry_toml_dir_entries(root: impl AsRef<Path>) -> Vec<FoundryTomlDir> {
+    let mut dirs = walkdir::WalkDir::new(root)
+        .max_depth(1)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let canonical = dunce::canonicalize(entry.path()).ok()?;
+            (canonical.is_dir() && canonical.join(Config::FILE_NAME).exists())
+                .then(|| FoundryTomlDir { path: entry.path().to_path_buf(), canonical })
+        })
+        .collect::<Vec<_>>();
+    dirs.sort_unstable_by(|a, b| a.canonical.cmp(&b.canonical).then_with(|| a.path.cmp(&b.path)));
+    dirs.dedup();
+    dirs
 }
 
 /// Returns a remapping for the given dir
@@ -295,5 +325,137 @@ impl FromStr for Numeric {
         } else {
             U256::from_str(s).map(Numeric::U256).map_err(|err| err.to_string())
         }
+    }
+}
+
+/// Reads the compiler `input` of the build info at `path`, or `None` if the build info leaves it
+/// out, as build infos do unless `build_info` is set. A JSON object with neither an `id` nor an
+/// `input` is not a build info and fails.
+///
+/// The read stops after the input, which build infos write before the much larger output.
+pub fn read_build_info_input<T: DeserializeOwned>(path: &Path) -> eyre::Result<Option<T>> {
+    let mut input = None;
+    let reader = BufReader::new(fs::File::open(path)?);
+    let read =
+        serde_json::Deserializer::from_reader(reader).deserialize_map(BuildInfoInput(&mut input));
+    match (input, read) {
+        (Some(input), _) => Ok(Some(input)),
+        (None, Ok(())) => Ok(None),
+        (None, Err(error)) => Err(error.into()),
+    }
+}
+
+/// Reads the `input` of a build info into `input`.
+struct BuildInfoInput<'a, T>(&'a mut Option<T>);
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for BuildInfoInput<'_, T> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a build info")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut id = false;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "input" {
+                *self.0 = Some(map.next_value()?);
+                // An error is the only way to stop the deserializer before the end of the map.
+                return Err(A::Error::custom("stopped after the input"));
+            }
+            id |= key == "id";
+            map.next_value::<IgnoredAny>()?;
+        }
+        if id { Ok(()) } else { Err(A::Error::custom("not a build info")) }
+    }
+}
+
+/// A value that is there, deserialized without reading it. [`read_build_info_input`] stops after
+/// the input, so `read_build_info_input::<Present>` only checks that a build info has one.
+pub(crate) struct Present;
+
+impl<'de> Deserialize<'de> for Present {
+    fn deserialize<D: Deserializer<'de>>(_deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{FoundryTomlDir, foundry_toml_dir_entries, foundry_toml_dirs};
+    use std::{fs, os::unix::fs::symlink};
+    use tempfile::tempdir;
+
+    #[test]
+    fn finds_physical_foundry_toml_dirs_without_recursing() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("lib");
+        let dependency = root.join("dependency");
+        let nested = dependency.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(dependency.join("foundry.toml"), "").unwrap();
+        fs::write(nested.join("foundry.toml"), "").unwrap();
+
+        assert_eq!(foundry_toml_dirs(&root), vec![dunce::canonicalize(dependency).unwrap()]);
+    }
+
+    #[test]
+    fn preserves_sorted_aliases_for_the_same_canonical_dependency() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("lib");
+        let dependency = temp.path().join("dependency");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&dependency).unwrap();
+        fs::write(dependency.join("foundry.toml"), "").unwrap();
+        symlink(&dependency, root.join("z-alias")).unwrap();
+        symlink(&dependency, root.join("a-alias")).unwrap();
+
+        let canonical = dunce::canonicalize(dependency).unwrap();
+        assert_eq!(
+            foundry_toml_dir_entries(&root),
+            vec![
+                FoundryTomlDir { path: root.join("a-alias"), canonical: canonical.clone() },
+                FoundryTomlDir { path: root.join("z-alias"), canonical },
+            ]
+        );
+    }
+
+    #[test]
+    fn sorts_distinct_dependencies_by_canonical_path() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("lib");
+        let dependency_a = temp.path().join("dependency-a");
+        let dependency_z = temp.path().join("dependency-z");
+        fs::create_dir_all(&root).unwrap();
+        for dependency in [&dependency_z, &dependency_a] {
+            fs::create_dir_all(dependency).unwrap();
+            fs::write(dependency.join("foundry.toml"), "").unwrap();
+        }
+        symlink(&dependency_z, root.join("a-alias")).unwrap();
+        symlink(&dependency_a, root.join("z-alias")).unwrap();
+
+        let canonical = foundry_toml_dir_entries(&root)
+            .into_iter()
+            .map(|entry| entry.canonical)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            canonical,
+            vec![
+                dunce::canonicalize(dependency_a).unwrap(),
+                dunce::canonicalize(dependency_z).unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_broken_and_cyclic_symlinks() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("lib");
+        fs::create_dir_all(&root).unwrap();
+        symlink("missing", root.join("broken")).unwrap();
+        symlink("cycle-b", root.join("cycle-a")).unwrap();
+        symlink("cycle-a", root.join("cycle-b")).unwrap();
+
+        assert!(foundry_toml_dir_entries(&root).is_empty());
     }
 }

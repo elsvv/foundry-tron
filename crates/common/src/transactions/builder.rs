@@ -1,23 +1,26 @@
-use std::num::NonZeroU64;
-
 use alloy_consensus::{
     BlobTransactionSidecar, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant,
 };
 use alloy_eips::{Encodable2718, eip7702::SignedAuthorization};
-use alloy_network::{AnyNetwork, Ethereum, Network, NetworkTransactionBuilder};
+use alloy_network::{AnyNetwork, Ethereum, Network, NetworkTransactionBuilder, NetworkWallet};
 use alloy_primitives::{Address, B256, Signature, TxKind, U256};
 use alloy_provider::Provider;
-use alloy_signer::Signer;
+use alloy_rpc_types::{TransactionRequest, serde_helpers::WithOtherFields};
 use eyre::Result;
+use foundry_wallets::TempoAccountsWallet;
+use std::num::NonZeroU64;
+use tempo_alloy::{TempoNetwork, rpc::TempoTransactionRequest};
+use tempo_primitives::{SignatureType, TempoTxType, transaction::Call};
+
+#[cfg(feature = "base")]
+use base_common_network::Base;
+#[cfg(feature = "base")]
+use base_common_rpc_types::BaseTransactionRequest;
+
 #[cfg(feature = "optimism")]
 use op_alloy_network::Optimism;
 #[cfg(feature = "optimism")]
 use op_alloy_rpc_types::OpTransactionRequest;
-use tempo_alloy::{TempoNetwork, provider::TempoProviderExt};
-use tempo_primitives::{
-    TempoSignature, TempoTxType,
-    transaction::{Call, KeychainSignature, PrimitiveSignature, SignedKeyAuthorization},
-};
 
 /// Composite transaction builder trait for Foundry transactions.
 ///
@@ -164,6 +167,11 @@ pub trait FoundryTransactionBuilder<N: Network>: NetworkTransactionBuilder<N> {
         false
     }
 
+    /// Returns true when this request type can pay fees in a Tempo fee token.
+    fn supports_fee_token(&self) -> bool {
+        false
+    }
+
     /// Set the fee token for a Tempo transaction.
     fn set_fee_token(&mut self, _fee_token: Address) {}
 
@@ -185,6 +193,17 @@ pub trait FoundryTransactionBuilder<N: Network>: NetworkTransactionBuilder<N> {
     fn with_nonce_key(mut self, nonce_key: U256) -> Self {
         self.set_nonce_key(nonce_key);
         self
+    }
+
+    /// Clone this request and prepare it for browser-wallet gas estimation.
+    ///
+    /// Complete signer hints are preserved. Missing or incomplete hints default to a conservative
+    /// WebAuthn signature size.
+    fn browser_wallet_gas_estimation_request(&self) -> Self
+    where
+        Self: Clone,
+    {
+        self.clone()
     }
 
     /// Get the access key ID for a Tempo transaction.
@@ -255,28 +274,18 @@ pub trait FoundryTransactionBuilder<N: Network>: NetworkTransactionBuilder<N> {
         None
     }
 
-    /// Set the key authorization for a Tempo transaction.
-    ///
-    /// Embeds a [`SignedKeyAuthorization`] in the transaction body, provisioning the access key
-    /// on-chain as part of this transaction.
-    fn set_key_authorization(&mut self, _key_authorization: SignedKeyAuthorization) {}
-
-    /// Embeds key authorization before gas estimation/signing if the access key is not yet
-    /// provisioned on-chain.
-    ///
-    /// This mirrors the mutation performed by [`Self::sign_with_access_key`], but makes the final
-    /// transaction body available before fee-payer sponsor digests are computed.
-    fn prepare_access_key_authorization<'a>(
+    /// Prepare a Tempo access-key wallet before gas estimation or sponsorship.
+    fn prepare_with_tempo_wallet<'a>(
         &'a mut self,
         _provider: &'a impl Provider<N>,
-        _wallet_address: Address,
-        _key_address: Address,
-        _key_authorization: Option<&'a SignedKeyAuthorization>,
-    ) -> impl Future<Output = Result<()>> + Send + 'a
+        _wallet: &'a TempoAccountsWallet,
+    ) -> impl Future<Output = Result<TempoAccountsWallet>> + Send + 'a
     where
         Self: Send,
     {
-        async { Ok(()) }
+        std::future::ready(Err(eyre::eyre!(
+            "Tempo access-key wallets are not supported for this network"
+        )))
     }
 
     /// Converts a CREATE transaction into an AA-compatible call entry.
@@ -294,25 +303,18 @@ pub trait FoundryTransactionBuilder<N: Network>: NetworkTransactionBuilder<N> {
     /// No-op for non-Tempo networks.
     fn clear_batch_to(&mut self) {}
 
-    /// Signs the transaction using an access key (keychain mode).
-    ///
-    /// If `key_authorization` is provided and the key is not yet provisioned on-chain,
-    /// embeds the authorization in the transaction before signing.
-    ///
-    /// The default implementation returns an error. Only `TempoNetwork` supports this.
-    fn sign_with_access_key(
+    /// Sign a prepared request using a Tempo access-key wallet.
+    fn sign_with_tempo_wallet(
         self,
-        _provider: &impl Provider<N>,
-        _signer: &(impl Signer + Sync),
-        _wallet_address: Address,
-        _key_address: Address,
-        _key_authorization: Option<&SignedKeyAuthorization>,
+        _wallet: &TempoAccountsWallet,
     ) -> impl Future<Output = Result<Vec<u8>>> + Send {
-        async { eyre::bail!("access key signing is not supported for this network") }
+        std::future::ready(Err(eyre::eyre!(
+            "Tempo access-key wallets are not supported for this network"
+        )))
     }
 }
 
-impl FoundryTransactionBuilder<Ethereum> for <Ethereum as Network>::TransactionRequest {
+impl FoundryTransactionBuilder<Ethereum> for TransactionRequest {
     fn reset_gas_limit(&mut self) {
         self.gas = None;
     }
@@ -351,7 +353,7 @@ impl FoundryTransactionBuilder<Ethereum> for <Ethereum as Network>::TransactionR
     }
 }
 
-impl FoundryTransactionBuilder<AnyNetwork> for <AnyNetwork as Network>::TransactionRequest {
+impl FoundryTransactionBuilder<AnyNetwork> for WithOtherFields<TransactionRequest> {
     fn reset_gas_limit(&mut self) {
         self.gas = None;
     }
@@ -387,6 +389,21 @@ impl FoundryTransactionBuilder<AnyNetwork> for <AnyNetwork as Network>::Transact
 
     fn set_authorization_list(&mut self, authorization_list: Vec<SignedAuthorization>) {
         self.authorization_list = Some(authorization_list);
+    }
+}
+
+#[cfg(feature = "base")]
+impl FoundryTransactionBuilder<Base> for BaseTransactionRequest {
+    fn reset_gas_limit(&mut self) {
+        self.as_mut().gas = None;
+    }
+
+    fn authorization_list(&self) -> Option<&Vec<SignedAuthorization>> {
+        self.as_ref().authorization_list.as_ref()
+    }
+
+    fn set_authorization_list(&mut self, authorization_list: Vec<SignedAuthorization>) {
+        self.as_mut().authorization_list = Some(authorization_list);
     }
 }
 
@@ -405,7 +422,13 @@ impl FoundryTransactionBuilder<Optimism> for OpTransactionRequest {
     }
 }
 
-impl FoundryTransactionBuilder<TempoNetwork> for <TempoNetwork as Network>::TransactionRequest {
+/// Viem's Tempo formatter uses a 1,400-byte WebAuthn placeholder when the signature is not yet
+/// available. Tempo RPC encodes that size as a two-byte big-endian `keyData` value (`0x0578`).
+///
+/// See <https://github.com/wevm/viem/blob/61a40ec943652a09ee6622e2349c5fedca97ed5e/src/tempo/Formatters.ts#L148-L159>.
+const TEMPO_BROWSER_WEBAUTHN_DATA_SIZE: u16 = 1_400;
+
+impl FoundryTransactionBuilder<TempoNetwork> for TempoTransactionRequest {
     fn reset_gas_limit(&mut self) {
         self.gas = None;
     }
@@ -440,6 +463,10 @@ impl FoundryTransactionBuilder<TempoNetwork> for <TempoNetwork as Network>::Tran
         NetworkTransactionBuilder::<TempoNetwork>::output_tx_type(self) == TempoTxType::AA
     }
 
+    fn supports_fee_token(&self) -> bool {
+        true
+    }
+
     fn set_fee_token(&mut self, fee_token: Address) {
         self.fee_token = Some(fee_token);
     }
@@ -450,6 +477,20 @@ impl FoundryTransactionBuilder<TempoNetwork> for <TempoNetwork as Network>::Tran
 
     fn set_nonce_key(&mut self, nonce_key: U256) {
         self.nonce_key = Some(nonce_key);
+    }
+
+    fn browser_wallet_gas_estimation_request(&self) -> Self {
+        let mut request = self.clone();
+        if request.key_type.is_none() {
+            request.key_type = Some(SignatureType::WebAuthn);
+            request.key_data = Some(TEMPO_BROWSER_WEBAUTHN_DATA_SIZE.to_be_bytes().into());
+        } else if matches!(request.key_type, Some(SignatureType::WebAuthn))
+            && request.key_data.is_none()
+        {
+            request.key_data = Some(TEMPO_BROWSER_WEBAUTHN_DATA_SIZE.to_be_bytes().into());
+        }
+        request.convert_create_to_call();
+        request
     }
 
     fn key_id(&self) -> Option<Address> {
@@ -489,37 +530,15 @@ impl FoundryTransactionBuilder<TempoNetwork> for <TempoNetwork as Network>::Tran
         Some(tx.fee_payer_signature_hash(from))
     }
 
-    fn set_key_authorization(&mut self, key_authorization: SignedKeyAuthorization) {
-        self.key_authorization = Some(key_authorization);
-    }
-
-    fn prepare_access_key_authorization<'a>(
+    async fn prepare_with_tempo_wallet<'a>(
         &'a mut self,
         provider: &'a impl Provider<TempoNetwork>,
-        wallet_address: Address,
-        key_address: Address,
-        key_authorization: Option<&'a SignedKeyAuthorization>,
-    ) -> impl Future<Output = Result<()>> + Send + 'a
+        wallet: &'a TempoAccountsWallet,
+    ) -> Result<TempoAccountsWallet>
     where
         Self: Send,
     {
-        let auth = key_authorization.cloned();
-
-        async move {
-            if let Some(auth) = auth {
-                let is_provisioned = provider
-                    .get_keychain_key(wallet_address, key_address)
-                    .await
-                    .map(|info| info.keyId != Address::ZERO)
-                    .unwrap_or(false);
-
-                if !is_provisioned {
-                    self.set_key_authorization(auth);
-                }
-            }
-
-            Ok(())
-        }
+        wallet.prepare_request(provider, self).await.map_err(Into::into)
     }
 
     fn convert_create_to_call(&mut self) {
@@ -540,47 +559,7 @@ impl FoundryTransactionBuilder<TempoNetwork> for <TempoNetwork as Network>::Tran
         }
     }
 
-    fn sign_with_access_key(
-        mut self,
-        provider: &impl Provider<TempoNetwork>,
-        signer: &(impl Signer + Sync),
-        wallet_address: Address,
-        key_address: Address,
-        key_authorization: Option<&SignedKeyAuthorization>,
-    ) -> impl Future<Output = Result<Vec<u8>>> + Send {
-        let auth = key_authorization.cloned();
-        let provisioning_fut = provider.get_keychain_key(wallet_address, key_address);
-
-        async move {
-            if let Some(auth) = auth {
-                let is_provisioned =
-                    provisioning_fut.await.map(|info| info.keyId != Address::ZERO).unwrap_or(false);
-
-                if !is_provisioned && self.key_authorization.is_none() {
-                    if self.fee_payer_signature.is_some() {
-                        eyre::bail!(
-                            "cannot add Tempo key authorization after fee payer signature was attached"
-                        );
-                    }
-                    self.set_key_authorization(auth);
-                }
-            }
-
-            let tempo_tx = self
-                .build_aa()
-                .map_err(|e| eyre::eyre!("failed to build Tempo AA transaction: {e}"))?;
-
-            let sig_hash = tempo_tx.signature_hash();
-            let signing_hash = KeychainSignature::signing_hash(sig_hash, wallet_address);
-            let raw_sig = signer.sign_hash(&signing_hash).await?;
-
-            let keychain_sig =
-                KeychainSignature::new(wallet_address, PrimitiveSignature::Secp256k1(raw_sig));
-            let aa_signed = tempo_tx.into_signed(TempoSignature::Keychain(keychain_sig));
-
-            let mut buf = Vec::new();
-            aa_signed.encode_2718(&mut buf);
-            Ok(buf)
-        }
+    async fn sign_with_tempo_wallet(self, wallet: &TempoAccountsWallet) -> Result<Vec<u8>> {
+        wallet.sign_request(self).await.map(|envelope| envelope.encoded_2718()).map_err(Into::into)
     }
 }

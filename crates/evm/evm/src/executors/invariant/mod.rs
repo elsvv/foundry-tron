@@ -1,18 +1,33 @@
 use crate::{
     executors::{
         DURATION_BETWEEN_METRICS_REPORT, EarlyExit, EvmError, Executor, RawCallResult,
+        campaign::{
+            CampaignCallKind, CampaignControl, CampaignEvent, CampaignSequenceOutcome,
+            FuzzCampaign, FuzzCampaignMode,
+        },
         corpus::{
             CorpusInsertionMode, DynamicTargetCtx, ReplayTarget, WorkerCorpus, WorkerCorpusSeed,
+            persist_campaign_optimization,
         },
+        fuzz::{
+            FuzzBranchFrontier, FuzzFrontierRecorder, StatefulFuzzBranchFrontierArtifact,
+            merge_frontiers, write_frontier_artifact,
+        },
+        worker_seed,
     },
     inspectors::Fuzzer,
 };
-use alloy_json_abi::Function;
+use alloy_dyn_abi::{DynSolValue, JsonAbiExt};
+use alloy_json_abi::{Function, StateMutability};
 use alloy_primitives::{
-    Address, Bytes, FixedBytes, I256, Selector, U256, keccak256,
-    map::{AddressMap, hash_map::Entry as AddressMapEntry},
+    Address, Bytes, FixedBytes, I256, Selector, U256,
+    map::{AddressMap, AddressSet, HashMap, hash_map::Entry as AddressMapEntry},
 };
 use alloy_sol_types::{SolCall, sol};
+use campaign::{
+    InvariantCampaignAggregator, InvariantCampaignSpec, InvariantCampaignState,
+    InvariantWorkerOutput, InvariantWorkerPlan,
+};
 use eyre::{ContextCompat, Result, eyre};
 use foundry_common::{
     TestFunctionExt,
@@ -21,35 +36,33 @@ use foundry_common::{
 };
 use foundry_config::{FuzzCorpusConfig, InvariantConfig, InvariantDepthMode, InvariantWorkers};
 use foundry_evm_core::{
-    FoundryBlock,
     constants::{
         CALLER, CHEATCODE_ADDRESS, DEFAULT_CREATE2_DEPLOYER, HARDHAT_CONSOLE_ADDRESS, MAGIC_ASSUME,
     },
     evm::FoundryEvmNetwork,
     precompiles::PRECOMPILES,
 };
+use foundry_evm_coverage::HitMaps;
 use foundry_evm_fuzz::{
-    BasicTxDetails, FuzzCase, FuzzFixtures,
+    BasicTxDetails, FuzzCase, FuzzFixtures, ObservedCall,
     invariant::{
-        ArtifactFilters, FuzzRunIdentifiedContracts, InvariantContract, InvariantSettings,
-        RandomCallGenerator, SenderFilters, TargetedContract, TargetedContracts,
+        ArtifactFilters, FuzzRunIdentifiedContracts, InvariantContract, RandomCallGenerator,
+        SenderFilters, TargetedContract, TargetedContracts,
     },
-    strategies::{EvmFuzzState, InvariantFuzzState, invariant_strat, override_call_strat},
+    strategies::{EvmFuzzState, FuzzState, TxGenerator, override_call_strat},
 };
 use foundry_evm_traces::{CallTraceArena, SparsedTraceArena};
 use indicatif::ProgressBar;
 use parking_lot::RwLock;
 use proptest::{
     prelude::Rng,
-    strategy::Strategy,
     test_runner::{RngAlgorithm, TestRng, TestRunner},
 };
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-pub(crate) use result::did_fail_on_assert;
 use result::{assert_after_invariant, can_continue, invariant_preflight_check};
-use revm::{context::Block, state::Account};
+use revm::state::Account;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{HashMap as Map, HashSet, btree_map::Entry},
     sync::Arc,
@@ -60,21 +73,15 @@ mod error;
 pub(crate) use error::snapshot_edge_fingerprint;
 pub use error::{
     FailureKey, HandlerAssertionFailure, InvariantFailures, InvariantFuzzError,
-    handler_site_already_minimal,
+    handler_edge_fingerprint, handler_site_already_minimal,
 };
-use foundry_evm_coverage::HitMaps;
-
 mod campaign;
-use campaign::{
-    InvariantCampaignAggregator, InvariantCampaignSpec, InvariantCampaignState,
-    InvariantWorkerOutput, InvariantWorkerPlan,
-};
 
 mod replay;
-pub use replay::{replay_error, replay_run};
+pub use replay::{ReplayErrorResult, replay_error, replay_run};
 
 mod result;
-pub use result::InvariantFuzzTestResult;
+pub use result::{InvariantFuzzTestResult, did_fail_on_assert};
 
 mod shrink;
 pub use shrink::{
@@ -293,16 +300,6 @@ fn invariant_focus_worker_index(worker_id: u32, worker_count: usize) -> Option<u
         .then(|| worker_id - first_focus_worker)
 }
 
-#[cfg(test)]
-fn campaign_seed_for_worker(
-    campaign_seed: &InvariantCampaignSeed,
-    plan: InvariantWorkerPlan,
-    worker_count: usize,
-) -> InvariantCampaignSeed {
-    focused_campaign_seed_for_worker(campaign_seed, plan, worker_count, None)
-        .unwrap_or_else(|| campaign_seed.clone())
-}
-
 fn focused_campaign_seed_for_worker(
     campaign_seed: &InvariantCampaignSeed,
     plan: InvariantWorkerPlan,
@@ -373,15 +370,6 @@ fn focused_targeted_contracts(
     Some(focused)
 }
 
-fn invariant_worker_seed(seed: U256, worker_id: u32) -> U256 {
-    if worker_id == 0 {
-        seed
-    } else {
-        let seed_data = [&seed.to_be_bytes::<32>()[..], &worker_id.to_be_bytes()[..]].concat();
-        U256::from_be_bytes(keccak256(seed_data).0)
-    }
-}
-
 fn should_continue_invariant_worker(
     campaign_state: &InvariantCampaignState,
     runs: u32,
@@ -400,7 +388,7 @@ fn invariant_worker_runner(
     seed: Option<U256>,
 ) -> TestRunner {
     if let Some(seed) = seed {
-        let worker_seed = invariant_worker_seed(seed, worker_id);
+        let worker_seed = worker_seed(seed, worker_id);
         trace!(target: "forge::test", ?worker_seed, "deterministic seed for invariant worker {worker_id}");
         let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &worker_seed.to_be_bytes::<32>());
         TestRunner::new_with_rng(runner.config().clone(), rng)
@@ -423,20 +411,6 @@ fn invariant_focus_seed(
         let mut rng = runner.new_rng();
         Some(U256::from_be_bytes(rng.random::<[u8; 32]>()))
     })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InvariantCorpusPersistence {
-    /// Preserve the legacy single-worker behavior: each interesting input is written immediately.
-    Live,
-    /// Parallel workers return interesting inputs to the campaign coordinator for merged writes.
-    Deferred,
-}
-
-impl InvariantCorpusPersistence {
-    const fn is_deferred(self) -> bool {
-        matches!(self, Self::Deferred)
-    }
 }
 
 /// Converts a cumulative campaign total into an average per-second rate.
@@ -478,6 +452,32 @@ impl InvariantFailureMetrics {
         });
         let _ = sh_eprintln!("{}", serde_json::to_string(&event).unwrap_or_default());
     }
+
+    /// Records a handler assertion and emits a structured JSON `"failure"` event.
+    fn record_handler_failure(&mut self, target: Address, selector: Selector, reason: &str) {
+        self.broken_handlers += 1;
+
+        let timestamp =
+            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let event = build_handler_failure_event(timestamp, target, selector, reason);
+        let _ = sh_eprintln!("{}", serde_json::to_string(&event).unwrap_or_default());
+    }
+}
+
+fn build_handler_failure_event(
+    timestamp_secs: u64,
+    target: Address,
+    selector: Selector,
+    reason: &str,
+) -> Value {
+    json!({
+        "timestamp": timestamp_secs,
+        "event": "failure",
+        "failure_type": "handler_assertion",
+        "target": target,
+        "selector": selector,
+        "reason": reason,
+    })
 }
 
 /// Bridges newly-recorded invariant breaks from `failures.errors` into the pulse
@@ -566,10 +566,10 @@ struct InvariantTestData {
     // Line coverage information collected from all fuzzed calls.
     line_coverage: Option<HitMaps>,
     // Metrics for each fuzzed selector.
-    metrics: Map<String, InvariantMetrics>,
+    metrics: HashMap<String, InvariantMetrics>,
     // Cache from fuzzed (target, selector) to its metric key. Only resolved keys are cached and
     // they are invalidated when targets change (see `invalidate_metric_key_cache`).
-    metric_key_cache: Map<(Address, Selector), String>,
+    metric_key_cache: HashMap<(Address, Selector), String>,
 
     // Proptest runner to query for random values.
     // The strategy only comes with the first `input`. We fill the rest of the `inputs`
@@ -586,7 +586,7 @@ struct InvariantTestData {
 /// Contains invariant test data.
 struct InvariantTest {
     // Fuzz state of invariant test.
-    fuzz_state: InvariantFuzzState,
+    fuzz_state: FuzzState,
     // Contracts fuzzed by the invariant test.
     targeted_contracts: FuzzRunIdentifiedContracts,
     // Data collected during invariant runs.
@@ -596,7 +596,7 @@ struct InvariantTest {
 impl InvariantTest {
     /// Instantiates an invariant test.
     fn new(
-        fuzz_state: InvariantFuzzState,
+        fuzz_state: FuzzState,
         targeted_contracts: FuzzRunIdentifiedContracts,
         failures: InvariantFailures,
         branch_runner: TestRunner,
@@ -608,8 +608,8 @@ impl InvariantTest {
             last_run_inputs: vec![],
             gas_report_traces: vec![],
             line_coverage: None,
-            metrics: Map::default(),
-            metric_key_cache: Map::default(),
+            metrics: HashMap::default(),
+            metric_key_cache: HashMap::default(),
             branch_runner,
             optimization_best_value: None,
             optimization_best_sequence: vec![],
@@ -736,10 +736,20 @@ struct InvariantTestRun<FEN: FoundryEvmNetwork> {
     rejects: u32,
     // Whether new coverage was discovered during this run.
     new_coverage: bool,
+    // Line coverage staged until the run is accepted.
+    line_coverage: Option<HitMaps>,
+    // Whether this run's inputs should become the reported last run.
+    save_last_run_inputs: bool,
     // For optimization mode: the best value found during this run (if any).
     optimization_value: Option<I256>,
     // For optimization mode: the length of the input prefix that produced the best value.
     optimization_prefix_len: usize,
+}
+
+/// Recorded call sequence used by corpus feedback and frontier recording.
+struct RecordedCallSequence {
+    inputs: Vec<BasicTxDetails>,
+    cmp_seq: Vec<Vec<crate::inspectors::CmpOperands>>,
 }
 
 /// Immutable state selected once for a logical invariant campaign and cloned into each worker.
@@ -767,6 +777,8 @@ impl<FEN: FoundryEvmNetwork> InvariantTestRun<FEN> {
             depth: 0,
             rejects: 0,
             new_coverage: false,
+            line_coverage: None,
+            save_last_run_inputs: false,
             optimization_value: None,
             optimization_prefix_len: 0,
         }
@@ -812,25 +824,6 @@ pub struct InvariantExecutor<'a, FEN: FoundryEvmNetwork> {
 }
 
 impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
-    /// Instantiates a fuzzed executor EVM given a testrunner
-    pub fn new(
-        executor: Executor<FEN>,
-        runner: TestRunner,
-        config: InvariantConfig,
-        setup_contracts: &'a ContractsByAddress,
-        project_contracts: &'a ContractsByArtifact,
-    ) -> Self {
-        Self::new_with_fuzz_seed(
-            executor,
-            runner,
-            None,
-            config,
-            setup_contracts,
-            project_contracts,
-            1,
-        )
-    }
-
     /// Instantiates an invariant executor with the configured fuzz seed for deterministic worker
     /// runner derivation.
     pub fn new_with_fuzz_seed(
@@ -856,6 +849,12 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
 
     pub fn config(&self) -> InvariantConfig {
         self.config.clone()
+    }
+
+    /// Retains corpus replay and result aggregation without starting fresh invariant runs.
+    pub const fn skip_fresh_runs(&mut self) {
+        self.config.runs = 0;
+        self.config.timeout = None;
     }
 
     /// Refs for tracking contracts deployed mid-sequence during corpus replay.
@@ -903,20 +902,36 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             invariant_worker_collects_evm_cmp_log(&self.config, 0, actual_worker_count),
         );
         let dynamic = self.dynamic_target_ctx();
-        let corpus_seed = WorkerCorpusSeed::load_from_disk(
+        let mut corpus_seed = WorkerCorpusSeed::load_from_disk(
             &self.config.corpus,
+            None,
             Some(&corpus_replay_executor),
             ReplayTarget {
                 stateless: None,
                 fuzzed_contracts: Some(&replay_targets),
                 dynamic: Some(&dynamic),
+                senders: Some(&campaign_seed.sender_filters),
             },
         )?;
-        let corpus_persistence = if actual_worker_count > 1 {
-            InvariantCorpusPersistence::Deferred
-        } else {
-            InvariantCorpusPersistence::Live
-        };
+        if invariant_contract.is_optimization()
+            && let Some(best_value) = corpus_seed.optimization_best_value
+        {
+            let sequence = (0..corpus_seed.optimization_best_sequence.len()).collect::<Vec<_>>();
+            let replayed = check_sequence_value(
+                self.executor.clone(),
+                &corpus_seed.optimization_best_sequence,
+                &sequence,
+                invariant_contract.address,
+                invariant_contract.anchor_calldata(),
+                self.config.fail_on_revert,
+                &campaign_seed.targeted_contracts.keys().copied().collect::<Vec<_>>(),
+            );
+            if !matches!(replayed, Ok(Some(value)) if value == best_value) {
+                // Keep the sequence in the mutation corpus, but do not report its stale value.
+                corpus_seed.optimization_best_value = None;
+                corpus_seed.optimization_best_sequence.clear();
+            }
+        }
         let mut runner = self.runner.clone();
         let config = self.config.clone();
         let setup_contracts = self.setup_contracts;
@@ -926,7 +941,12 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         let campaign_state =
             Arc::new(InvariantCampaignState::new(early_exit.clone(), self.config.timeout));
 
-        let worker_outputs = if corpus_persistence.is_deferred() {
+        let frontier_test = self
+            .config
+            .corpus
+            .capture_branch_frontiers()
+            .then(|| invariant_contract.anchor().clone());
+        let mut worker_outputs = if actual_worker_count > 1 {
             let worker_jobs = worker_plans
                 .into_iter()
                 .map(|worker_plan| {
@@ -974,10 +994,12 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                         &campaign_state,
                         worker_campaign_seed,
                         worker_corpus_seed,
-                        corpus_persistence,
                         actual_worker_count,
                         gas_report_samples,
                     );
+                    if output.is_err() {
+                        campaign_state.request_terminal_stop();
+                    }
                     debug!("finished in {:?}", timer.elapsed());
                     output
                 })
@@ -1015,37 +1037,46 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                 &campaign_state,
                 worker_campaign_seed,
                 worker_corpus_seed,
-                corpus_persistence,
                 actual_worker_count,
                 gas_report_samples,
             )?]
         };
 
+        let frontier_limit = self.config.corpus.frontier_limit;
+        if let (Some(frontier_dir), Some(frontier_test)) =
+            (&self.config.corpus.frontier_dir, frontier_test.as_ref())
+        {
+            let frontiers = merge_frontiers(
+                frontier_limit,
+                worker_outputs.iter_mut().flat_map(|(_, frontiers)| frontiers.drain(..)),
+            );
+            if !frontiers.is_empty() {
+                let artifact = StatefulFuzzBranchFrontierArtifact::new(
+                    frontier_test,
+                    frontier_limit,
+                    frontiers,
+                );
+                if let Err(err) = write_frontier_artifact(frontier_dir, &artifact) {
+                    warn!(%err, path = ?frontier_dir, "failed to write fuzz branch frontier artifact");
+                }
+            }
+        }
+
         let mut aggregator = InvariantCampaignAggregator::new(campaign_spec);
-        for worker_output in worker_outputs {
+        for (worker_output, _) in worker_outputs {
             aggregator.push(worker_output);
         }
-        let (result, corpus_entries) = if campaign_state.is_timed_campaign() {
-            aggregator.finish_partial_with_corpus_entries()?
+        let mut result = if campaign_state.is_timed_campaign() {
+            aggregator.finish_partial()?
         } else {
-            aggregator.finish_with_corpus_entries()?
+            aggregator.finish_campaign()?
         };
-        if corpus_persistence.is_deferred() {
-            let dynamic_target_ctx = self.dynamic_target_ctx();
-            corpus_seed.persist_filtered_campaign_outputs(
-                &self.config.corpus,
-                corpus_entries,
-                &self.executor,
-                ReplayTarget {
-                    stateless: None,
-                    fuzzed_contracts: Some(&replay_targets),
-                    dynamic: Some(&dynamic_target_ctx),
-                },
-                result
-                    .optimization_best_value
-                    .map(|value| (value, result.optimization_best_sequence.as_slice())),
-            )?;
-        }
+        result.interrupted = campaign_state.interrupted(result.runs, self.config.runs);
+        persist_campaign_optimization(
+            &self.config.corpus,
+            result.optimization_best_value,
+            &result.optimization_best_sequence,
+        );
         Ok(result)
     }
 
@@ -1065,14 +1096,22 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         campaign_state: &InvariantCampaignState,
         campaign_seed: InvariantCampaignSeed,
         corpus_seed: WorkerCorpusSeed,
-        corpus_persistence: InvariantCorpusPersistence,
         worker_count: usize,
         gas_report_samples: usize,
-    ) -> Result<InvariantWorkerOutput> {
+    ) -> Result<(InvariantWorkerOutput, Vec<FuzzBranchFrontier>)> {
         // Note: invariant function signatures (no inputs) are validated upstream in the
         // suite runner so parameterized `invariant_*` functions are rejected with a per-test
         // failure entry before any campaign runs.
         let config = invariant_worker_config(config, plan.worker_id, worker_count);
+        let frontier_limit = if config.corpus.capture_branch_frontiers()
+            && invariant_worker_collects_evm_cmp_log(&config, plan.worker_id, worker_count)
+        {
+            config.corpus.frontier_limit
+        } else {
+            0
+        };
+        let mut frontier_recorder = FuzzFrontierRecorder::new(frontier_limit);
+        executor.inspector_mut().set_execution_cancellation(campaign_state.cancellation().clone());
 
         let (mut invariant_test, mut corpus_manager) = Self::prepare_worker(
             &mut executor,
@@ -1086,10 +1125,17 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             &campaign_seed,
             corpus_seed,
         )?;
-        let mut corpus_entries = Vec::new();
-
         let mut runs = 0;
+        // Where the next view harvesting window starts; kept across runs so it keeps rotating.
+        let mut view_cursor = 0;
         campaign_state.sync_handler_failures(&invariant_test.test_data.failures);
+        // Report invariants that already fail in the initial state. Later runs only report
+        // failures that they add.
+        record_new_invariant_failures(
+            campaign_state,
+            &invariant_contract,
+            &invariant_test.test_data.failures,
+        );
 
         // Invariant runs with edge coverage if corpus dir is set or showing edge coverage.
         let edge_coverage_enabled = config.corpus.collect_edge_coverage();
@@ -1097,16 +1143,29 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         'stop: while should_continue_invariant_worker(campaign_state, runs, plan) {
             // Per-run failure count snapshot used to gate `afterInvariant` below.
             let failures_before_run = invariant_test.test_data.failures.invariant_count();
+            let failures_checkpoint = invariant_test.test_data.failures.clone();
+            let failures_revision = failures_checkpoint.revision();
             let mut stop_after_run = false;
+            let mut run_cancelled = false;
+            let mut observed_call_entries = Vec::<(Vec<ObservedCall>, BasicTxDetails)>::new();
 
-            let initial_seq = corpus_manager.new_inputs(
-                &mut invariant_test.test_data.branch_runner,
-                &invariant_test.fuzz_state,
-                &invariant_test.targeted_contracts,
-            )?;
+            let call_campaign = FuzzCampaign::new(FuzzCampaignMode::Invariant {
+                check_interval: config.check_interval,
+                optimization: invariant_contract.is_optimization(),
+            });
+
+            let sequence_plan =
+                corpus_manager.new_sequence(&mut invariant_test.test_data.branch_runner)?;
+            let initial_seq = sequence_plan.initial();
 
             let run_depth =
                 invariant_run_depth(&config, &mut invariant_test.test_data.branch_runner);
+
+            let mut corpus_run = Option::<RecordedCallSequence>::None;
+            let mut frontier_run = (frontier_limit > 0).then(|| RecordedCallSequence {
+                inputs: Vec::with_capacity(run_depth as usize),
+                cmp_seq: Vec::with_capacity(run_depth as usize),
+            });
 
             // Create current invariant run data.
             let mut current_run = InvariantTestRun::new(
@@ -1122,328 +1181,398 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                 return Err(eyre!("call reverted"));
             }
 
-            while current_run.depth < run_depth {
-                // Check if the timeout has been reached.
-                if campaign_state.should_stop() {
-                    // Since we never record a revert here the test is still considered
-                    // successful even though it timed out. We *want*
-                    // this behavior for now, so that's ok, but
-                    // future developers should be aware of this.
-                    break 'stop;
-                }
-
-                // Snapshot `(target, selector)` so `can_continue` can borrow `&mut current_run`
-                // later without cloning the full `BasicTxDetails`.
-                let (handler_target, handler_selector) = {
-                    let last = current_run
-                        .inputs
-                        .last()
-                        .ok_or_else(|| eyre!("no input generated to call fuzzed target."))?;
-                    let sel_bytes: [u8; 4] = last
-                        .call_details
-                        .calldata
-                        .get(..4)
-                        .and_then(|s| s.try_into().ok())
-                        .unwrap_or_default();
-                    (last.call_details.target, Selector::from(sel_bytes))
-                };
-
-                // Execute call from the randomly generated sequence without committing state.
-                // State is committed only if call is not a magic assume.
-                let mut call_result = execute_tx(
-                    &mut current_run.executor,
-                    current_run.inputs.last().expect("checked above"),
-                )?;
-                if let Some(fuzzer) = current_run.executor.inspector_mut().fuzzer.as_mut() {
-                    invariant_test.fuzz_state.collect_fuzzer_values(fuzzer);
-                }
-                // Capture per-call EVM cmp operands for I2S corpus mutation. Kept parallel
-                // to `current_run.inputs`; populated unconditionally so dropped calls (magic
-                // assumes / pops below) get zero-length entries that the corpus side filters out.
-                let call_cmp_values = call_result.evm_cmp_values.take().unwrap_or_default();
-                let discarded = call_result.result.as_ref() == MAGIC_ASSUME;
-                if config.show_metrics {
-                    invariant_test.record_metrics(
-                        current_run.inputs.last().expect("checked above"),
-                        call_result.reverted,
-                        discarded,
-                    );
-                }
-
-                // Collect line coverage from last fuzzed call.
-                invariant_test.merge_line_coverage(call_result.line_coverage.take());
-                // Snapshot the edge fingerprint before `merge_edge_coverage` zeroes the
-                // buffer. Gate on `assertion_failure` to skip keccak on plain reverts.
-                let assertion_failure =
-                    !discarded && did_fail_on_assert(&call_result, &call_result.state_changeset);
-                let pre_merge_edges_hash = if assertion_failure {
-                    error::snapshot_edge_fingerprint(&call_result)
-                } else {
-                    None
-                };
-                // Collect edge coverage and set the flag in the current run.
-                let new_call_coverage = corpus_manager.merge_edge_coverage(&mut call_result);
-                if new_call_coverage {
-                    current_run.new_coverage = true;
-                }
-                let observed_calls = std::mem::take(&mut call_result.observed_calls);
-                if new_call_coverage
-                    && let Some(entry) = corpus_manager.hoist_observed_calls(
-                        &observed_calls,
-                        current_run.inputs.last().expect("checked above"),
-                        &invariant_test.targeted_contracts,
-                        if corpus_persistence.is_deferred() {
-                            CorpusInsertionMode::Deferred
-                        } else {
-                            CorpusInsertionMode::Live
-                        },
-                    )
-                {
-                    corpus_entries.push(entry);
-                }
-
-                if discarded {
-                    current_run.inputs.pop();
-                    current_run.rejects += 1;
-                    if current_run.rejects > config.max_assume_rejects {
-                        invariant_test.set_error(
-                            invariant_contract.anchor(),
-                            InvariantFuzzError::MaxAssumeRejects(config.max_assume_rejects),
-                        );
-                        campaign_state.request_terminal_stop();
-                        break 'stop;
-                    }
-                } else {
-                    // Commit executed call result.
-                    current_run.executor.commit(&mut call_result);
-
-                    // Collect data for fuzzing from the state changeset.
-                    // This step updates the state dictionary and therefore invalidates the
-                    // ValueTree in use by the current run. This manifestsitself in proptest
-                    // observing a different input case than what it was called with, and creates
-                    // inconsistencies whenever proptest tries to use the input case after test
-                    // execution.
-                    // See <https://github.com/foundry-rs/foundry/issues/9764>.
-                    let mut state_changeset = std::mem::take(&mut call_result.state_changeset);
-                    if !call_result.reverted {
-                        let mapping_slots = current_run
-                            .executor
-                            .inspector()
-                            .fuzzer
-                            .as_ref()
-                            .and_then(|fuzzer| fuzzer.mapping_slots.as_ref());
-                        collect_data(
-                            &invariant_test,
-                            &mut state_changeset,
-                            current_run.inputs.last().expect("checked above"),
-                            &call_result,
-                            run_depth,
-                            mapping_slots,
-                        );
-                    }
-
-                    // Collect created contracts and add to fuzz targets only if targeted contracts
-                    // are updatable.
-                    let created_before = current_run.created_contracts.len();
-                    if let Err(error) =
-                        &invariant_test.targeted_contracts.collect_created_contracts(
-                            &state_changeset,
-                            project_contracts,
-                            setup_contracts,
-                            &campaign_seed.artifact_filters,
-                            &mut current_run.created_contracts,
-                        )
-                    {
-                        warn!(target: "forge::test", "{error}");
-                    }
-                    // Drop cached metric keys for newly added targets (reused address).
-                    invariant_test.invalidate_metric_key_cache(
-                        &current_run.created_contracts[created_before..],
-                    );
-                    current_run
-                        .fuzz_runs
-                        .push(FuzzCase { gas: call_result.gas_used, stipend: call_result.stipend });
-                    campaign_state.record_call(call_result.gas_used);
-
-                    // Determine if test can continue or should exit.
-                    // Check invariants based on check_interval to improve deep run performance.
-                    // - check_interval=0: only assert on the last call
-                    // - check_interval=1 (default): assert after every call
-                    // - check_interval=N: assert every N calls AND always on the last call
-                    let is_last_call = current_run.depth == run_depth - 1;
-                    // In optimization mode, always evaluate the invariant to track
-                    // the best value at every prefix — check_interval only gates
-                    // boolean invariant assertions.
-                    let is_optimization = invariant_contract.is_optimization();
-                    let should_check_invariant = is_optimization
-                        || if config.check_interval == 0 {
-                            is_last_call
-                        } else {
-                            config.check_interval == 1
-                                || (current_run.depth + 1).is_multiple_of(config.check_interval)
-                                || is_last_call
-                        };
-
-                    let errors_before_check = invariant_test.test_data.failures.invariant_count();
-                    let (continues, broken) = if should_check_invariant {
-                        let outcome = can_continue(
-                            &invariant_contract,
-                            &mut invariant_test,
-                            &mut current_run,
-                            &config,
-                            call_result,
-                            &state_changeset,
-                            handler_target,
-                            handler_selector,
-                            assertion_failure,
-                            pre_merge_edges_hash,
-                        )
-                        .map_err(|e| eyre!(e.to_string()))?;
-                        (outcome.continues, outcome.broken)
-                    } else {
-                        // Skip invariant check but still track reverts
-                        if call_result.reverted {
-                            invariant_test.test_data.failures.reverts += 1;
-                        }
-                        if assertion_failure {
-                            // Handler-side assertion: deduped by `(reverter, selector)` site;
-                            // campaign keeps running to surface more bugs.
-                            let call_reverted = call_result.reverted;
-                            error::record_handler_assertion_bug(
-                                &invariant_contract,
-                                &config,
-                                &invariant_test.targeted_contracts,
-                                &mut invariant_test.test_data.failures,
-                                &mut current_run.inputs,
-                                handler_target,
-                                handler_selector,
-                                pre_merge_edges_hash,
-                                call_result,
-                                call_reverted,
-                                invariant_contract.is_optimization(),
-                            );
-                            (true, None)
-                        } else if call_result.reverted && config.fail_on_revert {
-                            // Plain revert under fail_on_revert: attribute to the anchor.
-                            let anchor = invariant_contract.anchor();
-                            let case_data = error::InvariantRunCtx {
-                                contract: &invariant_contract,
-                                config: &config,
-                                targeted_contracts: &invariant_test.targeted_contracts,
-                                calldata: &current_run.inputs,
+            let mut call_cmp_values = Vec::new();
+            let mut call_new_coverage = false;
+            let mut coverage_prefix_len = 0;
+            let mut assertion_failure = false;
+            let mut pre_merge_edges_hash = None;
+            let mut handler = None;
+            let mut abort_campaign = false;
+            let sequence_outcome = call_campaign.run_sequence(
+                &mut current_run,
+                run_depth,
+                |run| {
+                    let tx = run.inputs.last_mut().expect("campaign always has a current input");
+                    (&mut run.executor, tx)
+                },
+                |run| run.depth,
+                |_| campaign_state.should_stop(),
+                |current_run, event| {
+                    match event {
+                        CampaignEvent::Feedback(call_result) => {
+                            let current_tx = current_run.inputs.last().ok_or_else(|| {
+                                eyre!("no input generated to call fuzzed target.")
+                            })?;
+                            let sel_bytes: [u8; 4] = current_tx
+                                .call_details
+                                .calldata
+                                .get(..4)
+                                .and_then(|selector| selector.try_into().ok())
+                                .unwrap_or_default();
+                            handler =
+                                Some((current_tx.call_details.target, Selector::from(sel_bytes)));
+                            if let Some(fuzzer) =
+                                current_run.executor.inspector_mut().fuzzer.as_mut()
+                            {
+                                invariant_test.fuzz_state.collect_fuzzer_values(fuzzer);
                             }
-                            .failed_case(
-                                anchor,
-                                config.fail_on_revert,
-                                false,
-                                call_result,
-                                &[],
+                            call_cmp_values = call_result.evm_cmp_values.take().unwrap_or_default();
+                            let discarded = call_result.result.as_ref() == MAGIC_ASSUME;
+                            if config.show_metrics {
+                                invariant_test.record_metrics(
+                                    current_tx,
+                                    call_result.reverted,
+                                    discarded,
+                                );
+                            }
+                            HitMaps::merge_opt(
+                                &mut current_run.line_coverage,
+                                call_result.line_coverage.take(),
                             );
-                            invariant_test
-                                .test_data
-                                .failures
-                                .record_failure(anchor, InvariantFuzzError::Revert(case_data));
-                            (false, Some(anchor))
-                        } else if call_result.reverted
-                            && !invariant_contract.is_optimization()
-                            && !config.has_delay()
-                        {
-                            // Delay campaigns keep reverted calls so warp/roll survives shrinking.
-                            current_run.inputs.pop();
-                            (true, None)
-                        } else {
-                            (true, None)
+                            assertion_failure = !discarded
+                                && did_fail_on_assert(call_result, &call_result.state_changeset);
+                            pre_merge_edges_hash = assertion_failure
+                                .then(|| error::snapshot_edge_fingerprint(call_result))
+                                .flatten();
+                            call_new_coverage = corpus_manager.merge_edge_coverage(call_result);
+                            if call_new_coverage {
+                                current_run.new_coverage = true;
+                            }
+                            let observed_calls = std::mem::take(&mut call_result.observed_calls);
+                            if call_new_coverage && !observed_calls.is_empty() {
+                                observed_call_entries.push((observed_calls, current_tx.clone()));
+                            }
                         }
-                    };
+                        CampaignEvent::Check { result, kind, should_check } => {
+                            let mut result =
+                                result.take().expect("campaign check result is available");
+                            if kind == CampaignCallKind::AssumptionRejected {
+                                current_run.inputs.pop();
+                                current_run.rejects += 1;
+                                if current_run.rejects > config.max_assume_rejects {
+                                    invariant_test.set_error(
+                                        invariant_contract.anchor(),
+                                        InvariantFuzzError::MaxAssumeRejects(
+                                            config.max_assume_rejects,
+                                        ),
+                                    );
+                                    campaign_state.request_terminal_stop();
+                                    abort_campaign = true;
+                                    return Ok(CampaignControl::Stop);
+                                }
+                                return Ok(CampaignControl::Continue);
+                            }
+                            debug_assert_eq!(kind, CampaignCallKind::Accepted);
+                            if let Some(frontier_run) = &mut frontier_run {
+                                frontier_run.inputs.push(
+                                    current_run
+                                        .inputs
+                                        .last()
+                                        .expect("accepted call has a campaign input")
+                                        .clone(),
+                                );
+                                frontier_run.cmp_seq.push(call_cmp_values.clone());
+                            }
+                            if config.corpus.is_coverage_guided() {
+                                let preserve_revert =
+                                    invariant_contract.is_optimization() || config.has_delay();
+                                let retain_for_corpus =
+                                    !result.reverted || preserve_revert || call_new_coverage;
+                                if let Some(corpus_run) = &mut corpus_run {
+                                    if retain_for_corpus {
+                                        corpus_run.inputs.push(
+                                            current_run
+                                                .inputs
+                                                .last()
+                                                .expect("accepted call has a campaign input")
+                                                .clone(),
+                                        );
+                                        corpus_run
+                                            .cmp_seq
+                                            .push(std::mem::take(&mut call_cmp_values));
+                                    }
+                                } else if result.reverted && !preserve_revert && call_new_coverage {
+                                    let mut cmp_seq = std::mem::take(&mut current_run.cmp_seq);
+                                    cmp_seq.push(std::mem::take(&mut call_cmp_values));
+                                    corpus_run = Some(RecordedCallSequence {
+                                        inputs: current_run.inputs.clone(),
+                                        cmp_seq,
+                                    });
+                                } else if !result.reverted || preserve_revert {
+                                    current_run.cmp_seq.push(std::mem::take(&mut call_cmp_values));
+                                }
+                                if call_new_coverage {
+                                    coverage_prefix_len = corpus_run
+                                        .as_ref()
+                                        .map_or(current_run.inputs.len(), |history| {
+                                            history.inputs.len()
+                                        });
+                                }
+                            }
+                            let (handler_target, handler_selector) =
+                                handler.take().expect("feedback precedes campaign checks");
+                            let mut state_changeset = std::mem::take(&mut result.state_changeset);
+                            if !result.reverted {
+                                let mapping_slots = current_run
+                                    .executor
+                                    .inspector()
+                                    .fuzzer
+                                    .as_ref()
+                                    .and_then(|fuzzer| fuzzer.mapping_slots.as_ref());
+                                collect_data(
+                                    &invariant_test,
+                                    &mut state_changeset,
+                                    current_run.inputs.last().expect("checked above"),
+                                    &result,
+                                    run_depth,
+                                    mapping_slots,
+                                );
+                                if config.dictionary.include_view_values {
+                                    collect_view_values(
+                                        &invariant_test,
+                                        &current_run.executor,
+                                        &state_changeset,
+                                        current_run.inputs.last().expect("checked above"),
+                                        run_depth,
+                                        &mut view_cursor,
+                                    );
+                                }
+                            }
 
-                    // Keep `cmp_seq` parallel to `inputs`: only push when the input survived the
-                    // pop branch above.
-                    if current_run.cmp_seq.len() < current_run.inputs.len() {
-                        current_run.cmp_seq.push(call_cmp_values);
-                    }
+                            let created_before = current_run.created_contracts.len();
+                            if let Err(error) =
+                                &invariant_test.targeted_contracts.collect_created_contracts(
+                                    &state_changeset,
+                                    project_contracts,
+                                    setup_contracts,
+                                    &campaign_seed.artifact_filters,
+                                    &mut current_run.created_contracts,
+                                )
+                            {
+                                warn!(target: "forge::test", "{error}");
+                            }
+                            invariant_test.invalidate_metric_key_cache(
+                                &current_run.created_contracts[created_before..],
+                            );
+                            current_run
+                                .fuzz_runs
+                                .push(FuzzCase { gas: result.gas_used, stipend: result.stipend });
 
-                    if !continues || current_run.depth == run_depth - 1 {
-                        invariant_test.set_last_run_inputs(&current_run.inputs);
-                    }
-                    // Bridge newly-recorded predicate breaks into `failure_metrics` even when
-                    // `continues == true` in multi-predicate campaigns.
-                    if invariant_test.test_data.failures.invariant_count() > errors_before_check
-                        || broken.is_some()
-                    {
-                        record_new_invariant_failures(
-                            campaign_state,
-                            &invariant_contract,
-                            &invariant_test.test_data.failures,
-                        );
-                    }
-                    if !continues {
-                        if invariant_contract.invariant_fns.len() > 1 && !config.fail_on_revert {
-                            break;
+                            let continues = if should_check {
+                                let outcome = can_continue(
+                                    &invariant_contract,
+                                    &mut invariant_test,
+                                    current_run,
+                                    &config,
+                                    result,
+                                    &state_changeset,
+                                    handler_target,
+                                    handler_selector,
+                                    assertion_failure,
+                                    pre_merge_edges_hash,
+                                )
+                                .map_err(|error| eyre!(error.to_string()))?;
+                                run_cancelled = outcome.cancelled;
+                                outcome.continues
+                            } else {
+                                if result.reverted {
+                                    invariant_test.test_data.failures.reverts += 1;
+                                }
+                                if assertion_failure {
+                                    let call_reverted = result.reverted;
+                                    error::record_handler_assertion_bug(
+                                        &invariant_contract,
+                                        &config,
+                                        &invariant_test.targeted_contracts,
+                                        &mut invariant_test.test_data.failures,
+                                        &mut current_run.inputs,
+                                        handler_target,
+                                        handler_selector,
+                                        pre_merge_edges_hash,
+                                        result,
+                                        call_reverted,
+                                        invariant_contract.is_optimization(),
+                                    );
+                                    true
+                                } else if result.reverted && config.fail_on_revert {
+                                    let anchor = invariant_contract.anchor();
+                                    let case_data = error::InvariantRunCtx {
+                                        contract: &invariant_contract,
+                                        config: &config,
+                                        targeted_contracts: &invariant_test.targeted_contracts,
+                                        calldata: &current_run.inputs,
+                                    }
+                                    .failed_case(anchor, config.fail_on_revert, false, result, &[]);
+                                    invariant_test.test_data.failures.record_failure(
+                                        anchor,
+                                        InvariantFuzzError::Revert(case_data),
+                                    );
+                                    false
+                                } else {
+                                    if result.reverted
+                                        && !invariant_contract.is_optimization()
+                                        && !config.has_delay()
+                                    {
+                                        current_run.inputs.pop();
+                                    }
+                                    true
+                                }
+                            };
+
+                            if run_cancelled {
+                                return Ok(CampaignControl::Stop);
+                            }
+                            if !continues || current_run.depth == run_depth - 1 {
+                                current_run.save_last_run_inputs = true;
+                            }
+                            if !continues {
+                                if invariant_contract.invariant_fns.len() == 1
+                                    || config.fail_on_revert
+                                {
+                                    campaign_state.request_terminal_stop();
+                                    stop_after_run = true;
+                                }
+                                return Ok(CampaignControl::Stop);
+                            }
                         }
-                        campaign_state.request_terminal_stop();
-                        stop_after_run = true;
-                        break;
+                        CampaignEvent::Advance => current_run.depth += 1,
+                        CampaignEvent::Next { discarded, depth } => {
+                            current_run.inputs.push(sequence_plan.next(
+                                &mut invariant_test.test_data.branch_runner,
+                                discarded,
+                                depth as usize,
+                            )?);
+                        }
+                        CampaignEvent::PostCheck => {
+                            // Multi-predicate campaigns keep running after earlier failures, but
+                            // the hook must still execute on subsequent clean runs.
+                            if !abort_campaign
+                                && !run_cancelled
+                                && invariant_contract.call_after_invariant
+                                && invariant_test.test_data.failures.invariant_count()
+                                    == failures_before_run
+                            {
+                                let (broken, hook_cancelled) = assert_after_invariant(
+                                    &invariant_contract,
+                                    &mut invariant_test,
+                                    current_run,
+                                    &config,
+                                )
+                                .map_err(|_| eyre!("Failed to call afterInvariant"))?;
+                                if hook_cancelled {
+                                    run_cancelled = true;
+                                } else if broken.is_some() {
+                                    current_run.save_last_run_inputs = true;
+                                }
+                            }
+                        }
                     }
-                    current_run.depth += 1;
-                }
-
-                current_run.inputs.push(corpus_manager.generate_next_input(
-                    &mut invariant_test.test_data.branch_runner,
-                    &initial_seq,
-                    discarded,
-                    current_run.depth as usize,
-                )?);
+                    Ok(CampaignControl::Continue)
+                },
+            )?;
+            if sequence_outcome == CampaignSequenceOutcome::Cancelled {
+                // A timed-out partial run remains successful, matching the previous worker
+                // behavior, but it must not be persisted or counted.
+                run_cancelled = true;
+            }
+            if abort_campaign {
+                break 'stop;
             }
 
-            // Extend corpus with current run data.
-            // Materialize the optimization best prefix once at run end (avoids
-            // cloning inputs on every new in-run max).
-            let optimization = current_run.optimization_value.map(|v| {
-                let prefix = current_run.inputs[..current_run.optimization_prefix_len].to_vec();
-                (v, prefix)
-            });
-            if corpus_persistence.is_deferred() {
-                if let Some(input) = corpus_manager.process_inputs_for_campaign(
-                    &current_run.inputs,
-                    &current_run.cmp_seq,
-                    current_run.new_coverage,
-                    optimization,
-                ) {
-                    corpus_entries.push(input);
-                }
-            } else {
-                corpus_manager.process_inputs(
-                    &current_run.inputs,
-                    &current_run.cmp_seq,
-                    current_run.new_coverage,
-                    optimization,
-                );
+            // The worker which requested a terminal stop for its own failure still owns a
+            // complete failing run. All other campaign stops discard the partial run before any
+            // corpus persistence or accounting.
+            if campaign_state.should_stop() && !stop_after_run {
+                run_cancelled = true;
             }
 
-            // Call `afterInvariant` only if declared and the current run produced no new
-            // failure. Multi-predicate campaigns keep running after earlier failures, but the
-            // hook must still execute on subsequent runs.
-            if invariant_contract.call_after_invariant
-                && invariant_test.test_data.failures.invariant_count() == failures_before_run
-            {
-                let broken = assert_after_invariant(
-                    &invariant_contract,
-                    &mut invariant_test,
-                    &current_run,
-                    &config,
-                )
-                .map_err(|_| eyre!("Failed to call afterInvariant"))?;
-                if broken.is_some() {
-                    // Bridge breaks into pulse metrics, mirroring the in-run path above.
+            if run_cancelled {
+                let completed_finding =
+                    invariant_test.test_data.failures.revision() != failures_revision;
+                if completed_finding {
                     record_new_invariant_failures(
                         campaign_state,
                         &invariant_contract,
                         &invariant_test.test_data.failures,
                     );
+                    campaign_state.sync_handler_failures(&invariant_test.test_data.failures);
+                } else {
+                    invariant_test.test_data.failures.clone_from(&failures_checkpoint);
                 }
+                break 'stop;
+            }
+
+            if invariant_test.test_data.failures.invariant_count() > failures_before_run {
+                record_new_invariant_failures(
+                    campaign_state,
+                    &invariant_contract,
+                    &invariant_test.test_data.failures,
+                );
+            }
+            if invariant_test.test_data.failures.handler_count()
+                > failures_checkpoint.handler_count()
+            {
+                campaign_state.sync_handler_failures(&invariant_test.test_data.failures);
+            }
+
+            for (observed_calls, parent_tx) in observed_call_entries {
+                corpus_manager.hoist_observed_calls(
+                    &observed_calls,
+                    &parent_tx,
+                    &invariant_test.targeted_contracts,
+                    &campaign_seed.sender_filters,
+                    CorpusInsertionMode::Live,
+                );
+            }
+
+            // Extend corpus only after the run and its optional hook have completed.
+            if let Some(frontier_run) = &frontier_run {
+                frontier_recorder.capture_sequence(&frontier_run.inputs, &frontier_run.cmp_seq);
+            }
+            let optimization = current_run.optimization_value.map(|v| {
+                let prefix = current_run.inputs[..current_run.optimization_prefix_len].to_vec();
+                (v, prefix)
+            });
+            let mut corpus_inputs = corpus_run
+                .as_ref()
+                .map_or(current_run.inputs.as_slice(), |history| history.inputs.as_slice());
+            let mut corpus_cmp_seq = corpus_run
+                .as_ref()
+                .map_or(current_run.cmp_seq.as_slice(), |history| history.cmp_seq.as_slice());
+            if current_run.new_coverage && !invariant_contract.is_optimization() {
+                corpus_inputs = &corpus_inputs[..coverage_prefix_len];
+                corpus_cmp_seq = &corpus_cmp_seq[..coverage_prefix_len];
+            }
+            if worker_count > 1 {
+                corpus_manager.process_inputs_for_campaign(
+                    corpus_inputs,
+                    corpus_cmp_seq,
+                    current_run.new_coverage,
+                    optimization,
+                );
+            } else {
+                corpus_manager.process_inputs(
+                    corpus_inputs,
+                    corpus_cmp_seq,
+                    current_run.new_coverage,
+                    optimization,
+                );
             }
 
             // End current invariant test run.
+            if current_run.save_last_run_inputs {
+                invariant_test.set_last_run_inputs(&current_run.inputs);
+            }
+            if let Some(value) = current_run.optimization_value {
+                invariant_test.update_optimization_value(
+                    value,
+                    &current_run.inputs[..current_run.optimization_prefix_len],
+                );
+            }
+            invariant_test.merge_line_coverage(current_run.line_coverage.take());
+            for fuzz_run in &current_run.fuzz_runs {
+                campaign_state.record_call(fuzz_run.gas);
+            }
             current_run.drop_corpus_payloads();
             invariant_test.end_run(current_run, gas_report_samples);
             runs += 1;
@@ -1491,11 +1620,8 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
                         }
                         msg.push_str(&format!("⚠ {handler_bugs} handler bug(s)"));
                     }
-                    let msg = if corpus_persistence.is_deferred() {
-                        format!("[w{}] {msg}", plan.worker_id)
-                    } else {
-                        msg
-                    };
+                    let msg =
+                        if worker_count > 1 { format!("[w{}] {msg}", plan.worker_id) } else { msg };
                     progress.set_message(msg);
                 }
             } else if edge_coverage_enabled
@@ -1531,6 +1657,8 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         trace!(?fuzz_fixtures);
         invariant_test.fuzz_state.log_stats();
 
+        // Campaign-local terminal stops and deadlines must not suppress post-campaign shrinking.
+        executor.inspector_mut().set_early_exit(campaign_state.early_exit().clone());
         Self::shrink_handler_failures(
             &config,
             &executor,
@@ -1555,7 +1683,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             result.last_run_inputs,
             result.gas_report_traces,
             result.line_coverage,
-            result.metrics,
+            result.metrics.into_iter().collect(),
             if plan.worker_id == 0 { corpus_manager.failed_replays } else { 0 },
             1,
             result.optimization_best_value,
@@ -1570,7 +1698,10 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             // `first_global_run` offsets were computed from the original partition.
             plan
         };
-        Ok(InvariantWorkerOutput { plan: reported_plan, result: worker_result, corpus_entries })
+        Ok((
+            InvariantWorkerOutput { plan: reported_plan, result: worker_result },
+            frontier_recorder.into_frontiers(),
+        ))
     }
 
     fn shrink_handler_failures(
@@ -1666,14 +1797,13 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         ));
 
         // Creates the invariant strategy.
-        let strategy = invariant_strat(
+        let generator = TxGenerator::invariant(
             fuzz_state.clone(),
             campaign_seed.sender_filters.clone(),
             targeted_contracts.clone(),
             config.clone(),
             fuzz_fixtures.clone(),
-        )
-        .no_shrink();
+        );
 
         // If any of the targeted contracts have the storage layout enabled then we can sample
         // mapping values. To accomplish, we need to record the mapping storage slots and keys.
@@ -1686,8 +1816,10 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         // Set up fuzzer WITHOUT call_generator initially.
         // We defer call_override until after the initial invariant check to avoid
         // injecting random calls during setup which would break the invariant assertion.
+        let extra_cheatcode_addresses = executor.inspector().extra_cheatcode_addresses();
         executor.inspector_mut().set_fuzzer(
             Fuzzer::new(config.dictionary.max_fuzz_dictionary_values, mapping_slots)
+                .with_extra_cheatcode_addresses(extra_cheatcode_addresses)
                 .with_call_recording(config.corpus.is_coverage_guided()),
         );
 
@@ -1712,16 +1844,26 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
             fuzz_state.collect_fuzzer_values(fuzzer);
             let _ = fuzzer.take_observed_calls();
         }
+        let generator = foundry_evm_fuzz::sequence::SequenceGenerator::invariant_with_fixtures(
+            generator,
+            fuzz_state.clone(),
+            fuzz_fixtures.clone(),
+            targeted_contracts.clone(),
+            &config.corpus,
+        )?;
         let mut worker = WorkerCorpus::from_seed(
             plan.worker_id as usize,
             config.corpus.clone(),
-            strategy.boxed(),
+            generator,
             corpus_seed,
         )?;
 
-        if let Err(err) =
-            worker.seed_from_test_traces(invariant_contract, &targeted_contracts, executor)
-        {
+        if let Err(err) = worker.seed_from_test_traces(
+            invariant_contract,
+            &targeted_contracts,
+            &campaign_seed.sender_filters,
+            executor,
+        ) {
             debug!(target: "corpus", %err, "failed to seed corpus from test traces");
         }
 
@@ -1733,7 +1875,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
 
             // Collect handler addresses - these are the contracts we want to inject
             // reentrancy into (simulating malicious receive() functions).
-            let handler_addresses: std::collections::HashSet<Address> =
+            let handler_addresses: AddressSet =
                 targeted_contracts.targets().keys().copied().collect();
             let override_targets = targeted_contracts
                 .targets()
@@ -1930,6 +2072,7 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         self.target_interfaces(to, &mut contracts)?;
 
         self.select_selectors(to, &mut contracts)?;
+        self.exclude_default_storage_hook_callbacks(&mut contracts)?;
 
         // There should be at least one contract identified as target for fuzz runs.
         if contracts.is_empty() {
@@ -1940,6 +2083,39 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         }
 
         Ok((sender_filters, FuzzRunIdentifiedContracts::new(contracts, selected.is_empty())))
+    }
+
+    /// Excludes registered storage-hook callbacks from implicit invariant targets.
+    ///
+    /// Explicit selector filters take precedence, so users can still target a callback
+    /// intentionally.
+    fn exclude_default_storage_hook_callbacks(
+        &self,
+        targeted_contracts: &mut TargetedContracts,
+    ) -> Result<()> {
+        let Some(cheatcodes) = self.executor.inspector().cheatcodes.as_deref() else {
+            return Ok(());
+        };
+        let callbacks =
+            cheatcodes
+                .storage_load_hooks()
+                .chain(cheatcodes.storage_store_hooks())
+                .map(|(_, hook)| (hook.callback_target, Selector::from(hook.callback_selector)))
+                .chain(cheatcodes.mapping_storage_store_hooks().map(|(_, _, hook)| {
+                    (hook.callback_target, Selector::from(hook.callback_selector))
+                }))
+                .collect::<HashSet<_>>();
+
+        for (target, selector) in callbacks {
+            let Some(contract) = targeted_contracts.get_mut(&target) else { continue };
+            if !contract.targeted_functions.is_empty()
+                || contract.function_by_selector(selector).is_none()
+            {
+                continue;
+            }
+            contract.add_selectors([selector], true)?;
+        }
+        Ok(())
     }
 
     /// Extends the contracts and selectors to fuzz with the addresses and ABIs specified in
@@ -2099,18 +2275,6 @@ impl<'a, FEN: FoundryEvmNetwork> InvariantExecutor<'a, FEN> {
         contract.add_selectors(selectors.iter().copied(), should_exclude)?;
         Ok(())
     }
-
-    /// Computes the current invariant settings for the given invariant contract address.
-    ///
-    /// This extracts the target contracts, selectors, senders, and failure settings
-    /// that are used to determine if a persisted counterexample is still valid.
-    pub fn compute_settings(&mut self, invariant_address: Address) -> Result<InvariantSettings> {
-        self.select_contract_artifacts(invariant_address)?;
-        let (sender_filters, targeted_contracts) =
-            self.select_contracts_and_senders(invariant_address)?;
-        let targets = targeted_contracts.targets();
-        Ok(InvariantSettings::new(&targets, &sender_filters, self.config.fail_on_revert))
-    }
 }
 
 /// Collects data from call for fuzzing. However, it first verifies that the sender is not an EOA
@@ -2159,6 +2323,79 @@ fn collect_data<FEN: FoundryEvmNetwork>(
     }
 }
 
+/// Maximum number of view calls made to harvest dictionary values after one invariant call.
+const MAX_VIEW_CALLS_PER_TX: usize = 32;
+
+/// Calls the view functions of targeted contracts that the successful call accessed (read or
+/// written), and adds their decoded results to the fuzz dictionary, whole structs included.
+///
+/// Eligible views take no inputs or only addresses, which are bound to the call's sender, so
+/// values such as `balanceOf(sender)` or a getter's struct describe the state the next calls
+/// act on. Calls run against the committed state without changing it; reverted calls are ignored.
+///
+/// At most [`MAX_VIEW_CALLS_PER_TX`] views are called. When more are eligible, `view_cursor`
+/// starts each call's window where the previous one ended, so views past the first window are
+/// reached too; with a stable set of eligible views, every one is called in turn.
+fn collect_view_values<FEN: FoundryEvmNetwork>(
+    invariant_test: &InvariantTest,
+    executor: &Executor<FEN>,
+    state_changeset: &AddressMap<Account>,
+    tx: &BasicTxDetails,
+    run_depth: u32,
+    view_cursor: &mut usize,
+) {
+    let calls = {
+        let targets = invariant_test.targeted_contracts.targets();
+        let mut candidates = targets
+            .iter()
+            .filter(|(address, _)| state_changeset.contains_key(*address))
+            .flat_map(|(address, contract)| {
+                contract
+                    .abi
+                    .functions()
+                    .filter(|function| is_harvestable_view(function))
+                    .map(move |function| (*address, function))
+            })
+            .collect::<Vec<_>>();
+        if candidates.len() > MAX_VIEW_CALLS_PER_TX {
+            let start = *view_cursor % candidates.len();
+            candidates.rotate_left(start);
+            candidates.truncate(MAX_VIEW_CALLS_PER_TX);
+            *view_cursor = start + MAX_VIEW_CALLS_PER_TX;
+        }
+        candidates
+            .into_iter()
+            .map(|(address, function)| (address, function.clone()))
+            .collect::<Vec<_>>()
+    };
+
+    for (address, function) in calls {
+        let args = vec![DynSolValue::Address(tx.sender); function.inputs.len()];
+        let Ok(calldata) = function.abi_encode_input(&args) else { continue };
+        let Ok(call_result) = executor.call_raw(tx.sender, address, calldata.into(), U256::ZERO)
+        else {
+            continue;
+        };
+        if !call_result.reverted {
+            invariant_test.fuzz_state.collect_values_from_view(
+                &function,
+                &call_result.result,
+                run_depth,
+            );
+        }
+    }
+}
+
+/// Returns whether a function is a view whose result can be harvested without fuzzed inputs.
+fn is_harvestable_view(function: &Function) -> bool {
+    matches!(function.state_mutability, StateMutability::View | StateMutability::Pure)
+        && !function.outputs.is_empty()
+        && function.inputs.iter().all(|input| input.ty == "address")
+        && !function.name.starts_with("invariant")
+        && !function.name.starts_with("target")
+        && !function.name.starts_with("exclude")
+}
+
 /// Calls the `afterInvariant()` function on a contract.
 /// Returns call result and if call succeeded.
 /// The state after the call is not persisted.
@@ -2203,57 +2440,12 @@ pub fn execute_tx<FEN: FoundryEvmNetwork>(
     executor: &mut Executor<FEN>,
     tx: &BasicTxDetails,
 ) -> Result<RawCallResult<FEN>> {
-    let warp = tx.warp.unwrap_or_default();
-    let roll = tx.roll.unwrap_or_default();
-
-    if warp > 0 || roll > 0 {
-        let needs_cheatcode_block = executor
-            .inspector()
-            .cheatcodes
-            .as_ref()
-            .is_some_and(|cheatcodes| cheatcodes.block.is_none());
-
-        // Apply pre-call block adjustments to the executor's env.
-        let block_env = {
-            let block_env = &mut executor.evm_env_mut().block_env;
-            let ts = block_env.timestamp();
-            let num = block_env.number();
-            block_env.set_timestamp(ts + warp);
-            block_env.set_number(num + roll);
-            needs_cheatcode_block.then(|| block_env.clone())
-        };
-
-        // Also update the inspector's cheatcodes.block if set.
-        // The inspector's block may override the env during interpreter initialization,
-        // so we need to add our warp/roll on top of any existing cheatcode-set values.
-        if let Some(cheatcodes) = executor.inspector_mut().cheatcodes.as_mut() {
-            if let Some(block) = cheatcodes.block.as_mut() {
-                let bts = block.timestamp();
-                let bnum = block.number();
-                block.set_timestamp(bts + warp);
-                block.set_number(bnum + roll);
-            } else {
-                cheatcodes.block = Some(block_env.unwrap());
-            }
-        }
-    }
-
-    // Bound requested value by sender's available balance so payable paths still get
-    // exercised when the requested value exceeds balance, instead of collapsing to zero.
-    let value = match tx.call_details.value {
-        Some(requested_value) if !requested_value.is_zero() => {
-            requested_value.min(executor.get_balance(tx.sender)?)
-        }
-        _ => U256::ZERO,
-    };
-    executor
-        .call_raw(tx.sender, tx.call_details.target, tx.call_details.calldata.clone(), value)
-        .map_err(|e| eyre!(format!("Could not make raw evm call: {e}")))
+    super::campaign::execute_invariant_tx(executor, &mut tx.clone())
 }
 
 /// Executes an invariant replay call on a validation executor and registers created targets.
 ///
-/// This mirrors sequence replay's non-reverted commit behavior while allowing callers to update
+/// This uses live campaign acceptance and commit behavior while allowing callers to update
 /// updatable target sets before validating later calls in the same artifact.
 pub fn execute_tx_and_register_created<FEN: FoundryEvmNetwork>(
     executor: &mut Executor<FEN>,
@@ -2262,25 +2454,42 @@ pub fn execute_tx_and_register_created<FEN: FoundryEvmNetwork>(
     dynamic_target_ctx: &DynamicTargetCtx<'_>,
     created_contracts: &mut Vec<Address>,
 ) -> Result<()> {
-    let mut call_result = execute_tx(executor, tx)?;
-    if !call_result.reverted {
-        targeted_contracts.collect_created_contracts(
-            &call_result.state_changeset,
-            dynamic_target_ctx.project_contracts,
-            dynamic_target_ctx.setup_contracts,
-            dynamic_target_ctx.artifact_filters,
-            created_contracts,
-        )?;
-        executor.commit(&mut call_result);
+    let (kind, call_result) = super::campaign::execute_invariant_replay_tx(executor, tx)?;
+    if kind == CampaignCallKind::AssumptionRejected {
+        return Err(eyre!("invariant replay prefix rejected by vm.assume"));
     }
+    targeted_contracts.collect_created_contracts(
+        &call_result.state_changeset,
+        dynamic_target_ctx.project_contracts,
+        dynamic_target_ctx.setup_contracts,
+        dynamic_target_ctx.artifact_filters,
+        created_contracts,
+    )?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
-    use proptest::{prelude::any, strategy::ValueTree, test_runner::Config};
+    use crate::executors::ExecutorBuilder;
+    use alloy_evm::EvmEnv;
+    use foundry_cheatcodes::CheatsConfig;
+    use foundry_config::FuzzDictionaryConfig;
+    use foundry_evm_core::{backend::Backend, evm::EthEvmNetwork};
+    use foundry_evm_fuzz::CallDetails;
+    use proptest::{
+        prelude::any,
+        strategy::{Strategy, ValueTree},
+        test_runner::Config,
+    };
+    use revm::{
+        bytecode::Bytecode,
+        context::{Block, TxEnv},
+        database::InMemoryDB,
+    };
     use serde_json::json;
+    use std::{sync::mpsc, thread};
 
     fn first_generated_u64(runner: &mut TestRunner) -> u64 {
         any::<u64>().new_tree(runner).unwrap().current()
@@ -2297,13 +2506,81 @@ mod tests {
     }
 
     #[test]
-    fn invariant_worker_seed_preserves_master_seed_and_derives_workers() {
-        let seed = U256::from(0x1234);
+    fn assumption_rejection_restores_delayed_block_environment() {
+        let backend = Backend::<EthEvmNetwork>::spawn(None).unwrap();
+        let mut executor = ExecutorBuilder::default()
+            .inspectors(|stack| stack.cheatcodes(Arc::new(CheatsConfig::default())))
+            .gas_limit(1 << 24)
+            .build(EvmEnv::default(), TxEnv::default(), backend, Default::default());
+        let target = Address::repeat_byte(0x11);
+        let mut code = vec![0x6e]; // PUSH15.
+        code.extend_from_slice(MAGIC_ASSUME);
+        code.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x0f, 0x60, 0x11, 0xf3]);
+        executor.set_code(target, Bytecode::new_raw(Bytes::from(code))).unwrap();
 
-        assert_eq!(invariant_worker_seed(seed, 0), seed);
-        assert_ne!(invariant_worker_seed(seed, 1), seed);
-        assert_ne!(invariant_worker_seed(seed, 1), invariant_worker_seed(seed, 2));
-        assert_ne!(invariant_worker_seed(seed, 1), invariant_worker_seed(U256::from(0x5678), 1));
+        let initial_block = executor.evm_env().block_env.clone();
+        let initial_cheatcode_block =
+            executor.inspector().cheatcodes.as_ref().unwrap().block.clone();
+        let expected_timestamp = initial_block.timestamp() + U256::from(10);
+        let expected_number = initial_block.number() + U256::from(5);
+        let tx = BasicTxDetails {
+            warp: Some(U256::from(10)),
+            roll: Some(U256::from(5)),
+            sender: Address::ZERO,
+            call_details: CallDetails { target, calldata: Bytes::new(), value: None },
+        };
+        let mut state = (executor, tx);
+        let campaign = FuzzCampaign::new(FuzzCampaignMode::Invariant {
+            check_interval: 1,
+            optimization: false,
+        });
+
+        let outcome = campaign
+            .run_sequence(
+                &mut state,
+                1,
+                |state| (&mut state.0, &mut state.1),
+                |_| 0,
+                |_| false,
+                |state, event| {
+                    match event {
+                        CampaignEvent::Feedback(_) => {
+                            let block = &state.0.evm_env().block_env;
+                            assert_eq!(block.timestamp(), expected_timestamp);
+                            assert_eq!(block.number(), expected_number);
+                            let block = state
+                                .0
+                                .inspector()
+                                .cheatcodes
+                                .as_ref()
+                                .unwrap()
+                                .block
+                                .as_ref()
+                                .unwrap();
+                            assert_eq!(block.timestamp(), expected_timestamp);
+                            assert_eq!(block.number(), expected_number);
+                        }
+                        CampaignEvent::Check { kind, .. } => {
+                            assert_eq!(kind, CampaignCallKind::AssumptionRejected);
+                            return Ok(CampaignControl::Stop);
+                        }
+                        _ => {}
+                    }
+                    Ok(CampaignControl::Continue)
+                },
+            )
+            .unwrap();
+
+        assert_eq!(outcome, CampaignSequenceOutcome::Stopped);
+        assert_eq!(state.0.evm_env().block_env, initial_block);
+        assert_eq!(state.0.inspector().cheatcodes.as_ref().unwrap().block, initial_cheatcode_block);
+
+        let (kind, _) =
+            crate::executors::campaign::execute_invariant_replay_tx(&mut state.0, &state.1)
+                .unwrap();
+        assert_eq!(kind, CampaignCallKind::AssumptionRejected);
+        assert_eq!(state.0.evm_env().block_env, initial_block);
+        assert_eq!(state.0.inspector().cheatcodes.as_ref().unwrap().block, initial_cheatcode_block);
     }
 
     #[test]
@@ -2347,8 +2624,8 @@ mod tests {
 
     #[test]
     fn invariant_focus_seed_uses_parent_rng_when_unconfigured() {
-        let mut parent = seeded_test_runner(U256::from(1));
-        let mut matching_parent = seeded_test_runner(U256::from(1));
+        let mut parent = seeded_test_runner(U256::ONE);
+        let mut matching_parent = seeded_test_runner(U256::ONE);
         let mut different_parent = seeded_test_runner(U256::from(2));
 
         let focus_seed = invariant_focus_seed(&mut parent, None, 2).unwrap();
@@ -2620,6 +2897,121 @@ mod tests {
     }
 
     #[test]
+    fn campaign_terminal_stop_interrupts_handler_without_accepting_run() {
+        const GAS_LIMIT: u64 = 1 << 24;
+        let invariant_address = Address::repeat_byte(0x11);
+        let handler_address = Address::repeat_byte(0x22);
+        let backend = Backend::<EthEvmNetwork>::spawn(None).unwrap();
+        let mut executor = ExecutorBuilder::default().gas_limit(GAS_LIMIT).build(
+            EvmEnv::default(),
+            TxEnv::default(),
+            backend,
+            Default::default(),
+        );
+        // Return ABI-encoded `true` for the invariant predicate.
+        executor
+            .set_code(
+                invariant_address,
+                Bytecode::new_raw(Bytes::from_static(&[
+                    0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+                ])),
+            )
+            .unwrap();
+        // JUMPDEST; PUSH1 0; JUMP loops until the campaign stop reaches the inspector.
+        executor
+            .set_code(
+                handler_address,
+                Bytecode::new_raw(Bytes::from_static(&[0x5b, 0x60, 0x00, 0x56])),
+            )
+            .unwrap();
+
+        let (handler_entered_tx, handler_entered_rx) = mpsc::channel();
+        let (handler_release_tx, handler_release_rx) = mpsc::channel();
+        executor.inspector_mut().set_early_exit_test_gate(
+            handler_entered_tx,
+            handler_release_rx,
+            0,
+        );
+
+        let invariant = function("invariant_ok() view returns (bool)");
+        let mut invariant_abi = alloy_json_abi::JsonAbi::new();
+        invariant_abi.functions.entry(invariant.name.clone()).or_default().push(invariant.clone());
+        let invariant_contract = InvariantContract::new(
+            invariant_address,
+            "InvariantTest",
+            vec![(&invariant, false)],
+            0,
+            false,
+            &invariant_abi,
+        );
+
+        let handler = function("loopForever()");
+        let mut handler_contract = targeted_contract("Handler", vec![handler.clone()]);
+        handler_contract.targeted_functions = vec![handler];
+        let mut targeted_contracts = TargetedContracts::new();
+        targeted_contracts.insert(handler_address, handler_contract);
+        let campaign_seed = InvariantCampaignSeed {
+            artifact_filters: ArtifactFilters::default(),
+            sender_filters: SenderFilters::new(vec![CALLER], Vec::new()),
+            targeted_contracts,
+            targets_are_updatable: false,
+            initial_handler_failures: Map::default(),
+        };
+
+        let config =
+            InvariantConfig { runs: 1, depth: 1, show_metrics: false, ..Default::default() };
+        let campaign_state = InvariantCampaignState::new(EarlyExit::new(false), None);
+        let fuzz_state =
+            EvmFuzzState::new(&[], &InMemoryDB::default(), FuzzDictionaryConfig::default(), None);
+        let setup_contracts = ContractsByAddress::default();
+        let project_contracts = ContractsByArtifact::default();
+        let (result_tx, result_rx) = mpsc::channel();
+
+        let (handler_entered, result) = thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let result = InvariantExecutor::<EthEvmNetwork>::run_invariant_worker(
+                    executor,
+                    test_runner(),
+                    config,
+                    &setup_contracts,
+                    &project_contracts,
+                    InvariantWorkerPlan { worker_id: 0, first_global_run: 0, runs: 1 },
+                    invariant_contract,
+                    &FuzzFixtures::default(),
+                    fuzz_state,
+                    None,
+                    &campaign_state,
+                    campaign_seed,
+                    WorkerCorpusSeed::default(),
+                    1,
+                    1,
+                );
+                let _ = result_tx.send(result);
+            });
+
+            let handler_entered = handler_entered_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+            campaign_state.request_terminal_stop();
+            let _ = handler_release_tx.send(());
+
+            let result = result_rx.recv_timeout(Duration::from_secs(1));
+            handle.join().unwrap();
+            (handler_entered, result)
+        });
+        assert!(handler_entered, "invariant handler did not begin EVM execution");
+        let (output, _) = result.expect("invariant campaign did not observe early exit").unwrap();
+        assert_eq!(output.result.runs, 0);
+        assert_eq!(output.result.calls, 0);
+        assert_eq!(campaign_state.total_runs(), 0);
+        assert_eq!(campaign_state.throughput_totals(), (0, 0));
+        assert!(output.result.errors.is_empty());
+        assert!(output.result.handler_errors.is_empty());
+        assert!(output.result.last_run_inputs.is_empty());
+        assert!(output.result.line_coverage.is_none());
+        assert!(output.result.metrics.is_empty());
+        assert!(output.result.optimization_best_value.is_none());
+    }
+
+    #[test]
     fn invariant_focus_workers_stay_before_exploratory_tail_worker() {
         assert_eq!(invariant_focus_worker_count(1), 0);
         assert_eq!(invariant_focus_worker_count(2), 1);
@@ -2640,7 +3032,7 @@ mod tests {
 
     #[test]
     fn invariant_focus_narrows_to_one_effective_selector() {
-        let target = Address::from([0x11; 20]);
+        let target = Address::repeat_byte(0x11);
         let first = function("first(uint256)");
         let second = function("second(uint256)");
         let second_selector = second.selector();
@@ -2660,7 +3052,7 @@ mod tests {
 
     #[test]
     fn invariant_focus_seed_rotates_effective_selector() {
-        let target = Address::from([0x55; 20]);
+        let target = Address::repeat_byte(0x55);
         let first = function("first(uint256)");
         let second = function("second(uint256)");
         let third = function("third(uint256)");
@@ -2681,7 +3073,7 @@ mod tests {
 
     #[test]
     fn invariant_focus_freezes_dynamic_target_updates() {
-        let target = Address::from([0x44; 20]);
+        let target = Address::repeat_byte(0x44);
         let first = function("first(uint256)");
         let second = function("second(uint256)");
         let mut contract = targeted_contract("Target", vec![first.clone(), second.clone()]);
@@ -2697,16 +3089,24 @@ mod tests {
             initial_handler_failures: Map::default(),
         };
 
-        let normal_worker = campaign_seed_for_worker(
+        let normal_worker = campaign_seed_and_corpus_seed_for_worker(
             &campaign_seed,
+            &WorkerCorpusSeed::default(),
             InvariantWorkerPlan { worker_id: 0, first_global_run: 0, runs: 1 },
             2,
-        );
-        let focus_worker = campaign_seed_for_worker(
+            false,
+            None,
+        )
+        .0;
+        let focus_worker = campaign_seed_and_corpus_seed_for_worker(
             &campaign_seed,
+            &WorkerCorpusSeed::default(),
             InvariantWorkerPlan { worker_id: 1, first_global_run: 1, runs: 1 },
             2,
-        );
+            false,
+            None,
+        )
+        .0;
 
         assert!(normal_worker.targets_are_updatable);
         assert!(!focus_worker.targets_are_updatable);
@@ -2714,7 +3114,7 @@ mod tests {
 
     #[test]
     fn invariant_focus_does_not_widen_target_selectors() {
-        let target = Address::from([0x22; 20]);
+        let target = Address::repeat_byte(0x22);
         let allowed = function("allowed(uint256)");
         let hidden = function("hidden(uint256)");
         let mut contract = targeted_contract("Target", vec![allowed.clone(), hidden]);
@@ -2728,7 +3128,7 @@ mod tests {
 
     #[test]
     fn invariant_focus_skips_excluded_selectors() {
-        let target = Address::from([0x33; 20]);
+        let target = Address::repeat_byte(0x33);
         let first = function("aaa(uint256)");
         let second = function("bbb(uint256)");
         let excluded = function("ccc(uint256)");
@@ -2748,7 +3148,7 @@ mod tests {
 
     #[test]
     fn invariant_focus_skips_excluded_targeted_selectors() {
-        let target = Address::from([0x66; 20]);
+        let target = Address::repeat_byte(0x66);
         let first = function("aaa(uint256)");
         let second = function("bbb(uint256)");
         let excluded = function("ccc(uint256)");
@@ -2931,6 +3331,24 @@ mod tests {
         assert_eq!(payload["metrics"]["broken_invariants"], json!(2));
         assert_eq!(payload["metrics"]["broken_assertions"], json!(7));
         assert!(payload["metrics"].get("broken_handlers").is_none());
+    }
+
+    #[test]
+    fn handler_assertion_failure_event_includes_site_and_reason() {
+        let target = Address::repeat_byte(0x11);
+        let selector = Selector::from([0xde, 0xad, 0xbe, 0xef]);
+
+        assert_eq!(
+            build_handler_failure_event(123, target, selector, "assertion failed"),
+            json!({
+                "timestamp": 123,
+                "event": "failure",
+                "failure_type": "handler_assertion",
+                "target": target,
+                "selector": "0xdeadbeef",
+                "reason": "assertion failed",
+            })
+        );
     }
 
     #[test]

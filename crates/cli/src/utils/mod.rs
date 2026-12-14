@@ -9,7 +9,8 @@ use path_slash::PathExt;
 use regex::Regex;
 use serde::de::DeserializeOwned;
 use std::{
-    ffi::OsStr,
+    collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     str::FromStr,
@@ -45,9 +46,13 @@ pub const STATIC_FUZZ_SEED: [u8; 32] = [
     0x5d, 0x64, 0x0b, 0x19, 0xad, 0xf0, 0xe3, 0x57, 0xb8, 0xd4, 0xbe, 0x7d, 0x49, 0xee, 0x70, 0xe6,
 ];
 
-/// Regex used to parse `.gitmodules` file and capture the submodule path and branch.
-pub static SUBMODULE_BRANCH_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\[submodule "([^"]+)"\](?:[^\[]*?branch = ([^\s]+))"#).unwrap());
+/// Applies an optional percentage multiplier to a gas estimate.
+pub fn apply_gas_estimate_multiplier(estimate: u64, multiplier: Option<u64>) -> Result<u64> {
+    let Some(multiplier) = multiplier else { return Ok(estimate) };
+    let adjusted = u128::from(estimate) * u128::from(multiplier) / 100;
+    adjusted.try_into().map_err(|_| eyre::eyre!("multiplied gas estimate exceeds u64"))
+}
+
 /// Regex used to parse `git submodule status` output.
 pub static SUBMODULE_STATUS_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[\s+-]?([a-f0-9]+)\s+([^\s]+)(?:\s+\([^)]+\))?$").unwrap());
@@ -190,35 +195,48 @@ pub fn now() -> Duration {
 }
 
 /// Common setup for all CLI tools. Does not include [tracing subscriber](subscriber).
-pub fn common_setup() {
+pub fn common_setup() -> Vec<String> {
     install_crypto_provider();
     crate::handler::install();
-    load_dotenv();
+    let warnings = load_dotenv();
     enable_paint();
+    warnings
 }
 
-/// Loads a dotenv file, from the cwd and the project root, ignoring potential failure.
-///
-/// We could use `warn!` here, but that would imply that the dotenv file can't configure
-/// the logging behavior of Foundry.
-///
-/// Similarly, we could just use `eprintln!`, but colors are off limits otherwise dotenv is implied
-/// to not be able to configure the colors. It would also mess up the JSON output.
-pub fn load_dotenv() {
-    let load = |p: &Path| {
-        dotenvy::from_path(p.join(".env")).ok();
-    };
-
+/// Loads dotenv files from the cwd and project root, deferring diagnostics until shell setup.
+pub fn load_dotenv() -> Vec<String> {
     // we only want the .env file of the cwd and project root
     // `find_project_root` calls `current_dir` internally so both paths are either both `Ok` or
     // both `Err`
-    if let (Ok(cwd), Ok(prj_root)) = (std::env::current_dir(), find_project_root(None)) {
-        load(&prj_root);
-        if cwd != prj_root {
-            // prj root and cwd can be identical
-            load(&cwd);
+    let mut paths = Vec::new();
+    if let (Ok(cwd), Ok(project_root)) = (std::env::current_dir(), find_project_root(None)) {
+        let project_env = project_root.join(".env");
+        if project_env.is_file() {
+            paths.push(project_env);
         }
-    };
+        if cwd != project_root {
+            // prj root and cwd can be identical
+            let cwd_env = cwd.join(".env");
+            if cwd_env.is_file() {
+                paths.push(cwd_env);
+            }
+        }
+    }
+
+    let mut warnings = Vec::new();
+    for path in paths {
+        if let Err(err) = dotenvy::from_path(&path) {
+            // Parse errors contain the source line, which may include secrets.
+            let reason = match err {
+                dotenvy::Error::LineParse(..) => {
+                    "invalid syntax; remaining variables were not loaded".to_string()
+                }
+                _ => err.to_string(),
+            };
+            warnings.push(format!("Failed to load {}: {}", path.display(), reason));
+        }
+    }
+    warnings
 }
 
 /// Sets the default [`yansi`] color output condition.
@@ -245,17 +263,45 @@ pub fn install_crypto_provider() {
 }
 
 /// Fetches the ABI of a contract from Etherscan.
+///
+/// If `follow_proxy` is set and Etherscan reports the contract as a proxy, the ABI of its
+/// implementation is appended after the proxy's own. Failing to fetch the implementation only
+/// produces a warning.
 pub async fn fetch_abi_from_etherscan(
     address: Address,
     config: &foundry_config::Config,
+    follow_proxy: bool,
 ) -> Result<Vec<(JsonAbi, String)>> {
     let chain = config.chain.unwrap_or_default();
     let client = config
         .get_etherscan_config_with_chain(Some(chain))?
         .ok_or_else(|| eyre::eyre!("No Etherscan API key configured for chain {chain}"))?
         .into_client_with_no_proxy(config.eth_rpc_no_proxy)?;
-    let source = client.contract_source_code(address).await?;
-    source.items.into_iter().map(|item| Ok((item.abi()?, item.contract_name))).collect()
+    let fetch_abis = async |address| -> Result<_> {
+        let source = client.contract_source_code(address).await?;
+        let implementation = source
+            .items
+            .first()
+            .filter(|item| item.proxy != 0)
+            .and_then(|item| item.implementation);
+        let abis = source
+            .abis()?
+            .into_iter()
+            .zip(source.items.into_iter().map(|item| item.contract_name))
+            .collect::<Vec<_>>();
+        Ok((abis, implementation))
+    };
+    let (mut abis, implementation) = fetch_abis(address).await?;
+    if follow_proxy && let Some(implementation) = implementation {
+        sh_status!(
+            "Contract at {address} is a proxy, fetching implementation at {implementation}..."
+        )?;
+        match fetch_abis(implementation).await {
+            Ok((implementation, _)) => abis.extend(implementation),
+            Err(err) => sh_warn!("Could not fetch implementation ABI: {err}")?,
+        }
+    }
+    Ok(abis)
 }
 
 /// Useful extensions to [`std::process::Command`].
@@ -346,25 +392,6 @@ impl<'a> Git<'a> {
         Ok(PathBuf::from(output))
     }
 
-    pub fn clone_with_branch(
-        shallow: bool,
-        from: impl AsRef<OsStr>,
-        branch: impl AsRef<OsStr>,
-        to: Option<impl AsRef<OsStr>>,
-    ) -> Result<()> {
-        Self::cmd_no_root()
-            .stderr(Stdio::inherit())
-            .args(["clone", "--recurse-submodules"])
-            .args(shallow.then_some("--depth=1"))
-            .args(shallow.then_some("--shallow-submodules"))
-            .arg("-b")
-            .arg(branch)
-            .arg(from)
-            .args(to)
-            .exec()
-            .map(drop)
-    }
-
     pub fn clone(
         shallow: bool,
         from: impl AsRef<OsStr>,
@@ -412,10 +439,13 @@ impl<'a> Git<'a> {
     }
 
     pub fn checkout(self, recursive: bool, tag: impl AsRef<OsStr>) -> Result<()> {
+        let tag = tag.as_ref();
+        validate_checkout_ref(tag)?;
         self.cmd()
             .arg("checkout")
             .args(recursive.then_some("--recurse-submodules"))
             .arg(tag)
+            .arg("--")
             .exec()
             .map(drop)
     }
@@ -426,7 +456,9 @@ impl<'a> Git<'a> {
     }
 
     pub fn checkout_at(self, tag: impl AsRef<OsStr>, at: &Path) -> Result<()> {
-        self.cmd_at(at).arg("checkout").arg(tag).exec().map(drop)
+        let tag = tag.as_ref();
+        validate_checkout_ref(tag)?;
+        self.cmd_at(at).arg("checkout").arg(tag).arg("--").exec().map(drop)
     }
 
     pub fn init(self) -> Result<()> {
@@ -447,6 +479,10 @@ impl<'a> Git<'a> {
         S: AsRef<OsStr>,
     {
         self.cmd().arg("add").args(paths).exec().map(drop)
+    }
+
+    pub fn add_literal(self, path: &Path) -> Result<()> {
+        self.cmd().args(["--literal-pathspecs", "add", "--"]).arg(path).exec().map(drop)
     }
 
     pub fn reset(self, hard: bool, tree: impl AsRef<OsStr>) -> Result<()> {
@@ -472,6 +508,14 @@ impl<'a> Git<'a> {
         S: AsRef<OsStr>,
     {
         self.cmd().arg("rm").args(force.then_some("--force")).args(paths).exec().map(drop)
+    }
+
+    pub fn remove_index_path(self, path: &Path) -> Result<()> {
+        self.cmd()
+            .args(["--literal-pathspecs", "rm", "--cached", "--force", "--"])
+            .arg(path)
+            .exec()
+            .map(drop)
     }
 
     pub fn commit(self, msg: &str) -> Result<()> {
@@ -507,6 +551,14 @@ impl<'a> Git<'a> {
 
     pub fn is_clean(self) -> Result<bool> {
         self.cmd().args(["status", "--porcelain"]).exec().map(|out| out.stdout.is_empty())
+    }
+
+    pub fn is_path_clean(self, path: &Path) -> Result<bool> {
+        self.cmd()
+            .args(["--literal-pathspecs", "status", "--porcelain", "--"])
+            .arg(path)
+            .exec()
+            .map(|out| out.stdout.is_empty())
     }
 
     pub fn has_branch(self, branch: impl AsRef<OsStr>, at: &Path) -> Result<bool> {
@@ -592,14 +644,24 @@ ignore them in the `.gitignore` file."
         at: &Path,
         lib: &OsStr,
     ) -> Result<HashMap<PathBuf, String>> {
-        // Read the .gitmodules file
-        let gitmodules = foundry_common::fs::read_to_string(at.join(".gitmodules"))?;
+        // Let Git decode config quoting, escapes, whitespace, and comments.
+        let gitmodules = self
+            .cmd_at(at)
+            .args(["config", "--null", "--list", "--file", ".gitmodules"])
+            .get_stdout_lossy()?;
+        let entries = gitmodules
+            .split_terminator('\0')
+            .filter_map(|entry| entry.split_once('\n'))
+            .collect::<Vec<_>>();
+        // Resolve paths using Git's last-value semantics, but retain branch record order so
+        // the last branch wins when different submodule paths normalize to the same path.
+        let values = entries.iter().copied().collect::<HashMap<_, _>>();
 
-        let paths = SUBMODULE_BRANCH_REGEX
-            .captures_iter(&gitmodules)
-            .map(|cap| {
-                let path_str = cap.get(1).unwrap().as_str();
-                let path = PathBuf::from_str(path_str).unwrap();
+        let paths = entries
+            .iter()
+            .filter_map(|(key, branch)| {
+                let name = key.strip_prefix("submodule.")?.strip_suffix(".branch")?;
+                let path = PathBuf::from(*values.get(format!("submodule.{name}.path").as_str())?);
                 trace!(path = %path.display(), "unstripped path");
 
                 // Keep only the components that come after the lib directory.
@@ -614,8 +676,7 @@ ignore them in the `.gitignore` file."
                     .skip(lib_pos.map(|(i, _)| i).unwrap_or(0))
                     .collect::<PathBuf>();
 
-                let branch = cap.get(2).unwrap().as_str().to_string();
-                (path, branch)
+                Some((path, (*branch).to_string()))
             })
             .collect::<HashMap<_, _>>();
 
@@ -627,11 +688,68 @@ ignore them in the `.gitignore` file."
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let paths = paths.into_iter().map(|path| path.as_ref().to_owned()).collect::<Vec<_>>();
+        if self.submodules_initialized(&paths).unwrap_or(false) {
+            return Ok(false);
+        }
+
         self.cmd()
             .args(["submodule", "status"])
-            .args(paths)
+            .args(&paths)
             .get_stdout_lossy()
             .map(|stdout| stdout.lines().any(|line| line.starts_with('-')))
+    }
+
+    /// Returns true if all submodules matching `paths` have initialized worktrees.
+    fn submodules_initialized(self, paths: &[OsString]) -> Result<bool> {
+        // Let Git resolve relative roots.
+        if !self.root.is_absolute() {
+            return Ok(false);
+        }
+        let Some(root) = find_git_root(self.root)? else {
+            return Ok(true);
+        };
+        let root = root.as_path();
+        if paths.iter().any(|path| {
+            Path::new(path)
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        }) {
+            return Ok(false);
+        }
+        let relative_root = self.root.strip_prefix(root).unwrap_or_else(|_| Path::new(""));
+        let gitmodules = root.join(".gitmodules");
+        if !gitmodules.is_file() {
+            // Removing .gitmodules does not remove gitlinks from the index. Let Git handle
+            // any remaining submodules, including those without a .gitmodules mapping.
+            return Ok(false);
+        }
+
+        let output = Command::new("git")
+            .args(["config", "--null", "--file"])
+            .arg(gitmodules)
+            .args(["--get-regexp", r"^submodule\..*\.path$"])
+            .get_stdout_lossy()?;
+
+        for entry in output.split_terminator('\0') {
+            let (_, path) = entry
+                .split_once('\n')
+                .ok_or_else(|| eyre::eyre!("invalid submodule path config"))?;
+            let path = Path::new(path);
+            let matches = paths.is_empty()
+                || paths.iter().any(|prefix| {
+                    let prefix = Path::new(prefix);
+                    if prefix.is_absolute() {
+                        prefix.strip_prefix(root).is_ok_and(|prefix| path.starts_with(prefix))
+                    } else {
+                        path.starts_with(relative_root.join(prefix))
+                    }
+                });
+            if matches && !root.join(path).join(".git").exists() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Returns true if the given path has submodules by checking `git submodule status`
@@ -654,6 +772,7 @@ ignore them in the `.gitignore` file."
         path: impl AsRef<OsStr>,
     ) -> Result<()> {
         self.cmd()
+            .arg("--literal-pathspecs")
             .stderr(self.stderr())
             .args(["submodule", "add"])
             .args(self.shallow.then_some("--depth=1"))
@@ -677,6 +796,7 @@ ignore them in the `.gitignore` file."
         S: AsRef<OsStr>,
     {
         self.cmd()
+            .arg("--literal-pathspecs")
             .stderr(self.stderr())
             .args(["submodule", "update", "--progress", "--init"])
             .args(self.shallow.then_some("--depth=1"))
@@ -684,6 +804,7 @@ ignore them in the `.gitignore` file."
             .args(remote.then_some("--remote"))
             .args(no_fetch.then_some("--no-fetch"))
             .args(recursive.then_some("--recursive"))
+            .arg("--")
             .args(paths)
             .exec()
             .map(drop)
@@ -717,6 +838,98 @@ ignore them in the `.gitignore` file."
         self.cmd().args(["submodule", "status"]).get_stdout_lossy().map(|stdout| stdout.parse())?
     }
 
+    /// Returns submodules at or below `path`, with paths relative to this Git root.
+    pub fn submodules_in(&self, path: &Path) -> Result<Vec<SubmoduleCheckout>> {
+        self.submodules_in_worktree(path, self.root, Path::new(""))
+    }
+
+    /// Returns submodules at or below `path`, with paths relative to this Git root, using mappings
+    /// from the enclosing worktree.
+    pub fn submodules_in_worktree(
+        &self,
+        path: &Path,
+        worktree_root: &Path,
+        worktree_prefix: &Path,
+    ) -> Result<Vec<SubmoduleCheckout>> {
+        let pathspec = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+        let output = self
+            .cmd()
+            .args(["--literal-pathspecs", "ls-files", "--stage", "-z", "--"])
+            .arg(pathspec)
+            .exec()?;
+        let (_, mappings) = self.submodule_mappings_at(worktree_root)?;
+        let mut gitlinks = BTreeMap::new();
+        for entry in output.stdout.split(|byte| *byte == 0).filter(|entry| !entry.is_empty()) {
+            let Some(separator) = entry.iter().position(|byte| *byte == b'\t') else {
+                return Err(eyre::eyre!("invalid index entry"));
+            };
+            let mut fields = std::str::from_utf8(&entry[..separator])?.split_ascii_whitespace();
+            let Some(mode) = fields.next() else {
+                return Err(eyre::eyre!("invalid index entry"));
+            };
+            let Some(rev) = fields.next() else {
+                return Err(eyre::eyre!("invalid index entry"));
+            };
+            let Some(stage) = fields.next() else {
+                return Err(eyre::eyre!("invalid index entry"));
+            };
+            if fields.next().is_some() {
+                return Err(eyre::eyre!("invalid index entry"));
+            }
+            if mode != "160000" {
+                continue;
+            }
+
+            let submodule_path = PathBuf::from(std::str::from_utf8(&entry[separator + 1..])?);
+            let worktree_path =
+                foundry_common::fs::normalize_path(&worktree_prefix.join(&submodule_path));
+            if !mappings.contains(&worktree_path) {
+                gitlinks.insert(
+                    submodule_path.clone(),
+                    SubmoduleCheckout {
+                        status: SubmoduleCheckoutStatus::MissingMapping,
+                        rev: rev.to_string(),
+                        path: submodule_path,
+                    },
+                );
+                continue;
+            }
+            if stage != "0" {
+                gitlinks.insert(
+                    submodule_path.clone(),
+                    SubmoduleCheckout {
+                        status: SubmoduleCheckoutStatus::Conflicted,
+                        rev: rev.to_string(),
+                        path: submodule_path,
+                    },
+                );
+                continue;
+            }
+
+            let status = self
+                .cmd()
+                .args(["--literal-pathspecs", "submodule", "status", "--"])
+                .arg(&submodule_path)
+                .get_stdout_lossy()?;
+            let (status, rev) = match status.as_bytes().first() {
+                Some(b'-') => (SubmoduleCheckoutStatus::Uninitialized, &status[1..]),
+                Some(b'+') => (SubmoduleCheckoutStatus::Modified, &status[1..]),
+                Some(b'U') => (SubmoduleCheckoutStatus::Conflicted, &status[1..]),
+                Some(_) => (SubmoduleCheckoutStatus::Current, status.as_str()),
+                None => return Err(eyre::eyre!("missing submodule status")),
+            };
+            let rev = rev
+                .split_ascii_whitespace()
+                .next()
+                .ok_or_else(|| eyre::eyre!("invalid submodule status"))?;
+            gitlinks.insert(
+                submodule_path.clone(),
+                SubmoduleCheckout { status, rev: rev.to_string(), path: submodule_path },
+            );
+        }
+        Ok(gitlinks.into_values().collect())
+    }
+
     pub fn submodule_sync(self) -> Result<()> {
         self.cmd().stderr(self.stderr()).args(["submodule", "sync"]).exec().map(drop)
     }
@@ -729,6 +942,139 @@ ignore them in the `.gitignore` file."
             .map(|url| Some(url.trim().to_string()))
     }
 
+    /// Returns whether `.gitmodules` contains the default section name or an exact path mapping.
+    pub fn has_submodule_mapping(self, path: &Path) -> Result<bool> {
+        let (names, paths) = self.submodule_mappings()?;
+        Ok(names.contains(path) || paths.contains(path))
+    }
+
+    fn submodule_mappings(self) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
+        self.submodule_mappings_at(self.root)
+    }
+
+    fn submodule_mappings_at(self, root: &Path) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
+        let gitmodules = root.join(".gitmodules");
+        if !gitmodules.exists() {
+            return Ok(Default::default());
+        }
+
+        let output = self
+            .cmd()
+            .args(["config", "--null", "--file"])
+            .arg(gitmodules)
+            .args(["--get-regexp", r"^submodule\..*"])
+            .output()?;
+        match output.status.code() {
+            Some(0) => {
+                let mut names = BTreeSet::new();
+                let mut paths = BTreeSet::new();
+                for entry in
+                    output.stdout.split(|byte| *byte == 0).filter(|entry| !entry.is_empty())
+                {
+                    let Some(separator) = entry.iter().position(|byte| *byte == b'\n') else {
+                        return Err(eyre::eyre!("invalid submodule mapping entry"));
+                    };
+                    let key = std::str::from_utf8(&entry[..separator])?;
+                    let value = std::str::from_utf8(&entry[separator + 1..])?;
+                    let Some(key) = key.strip_prefix("submodule.") else { continue };
+                    let Some((name, field)) = key.rsplit_once('.') else { continue };
+                    names.insert(PathBuf::from(name));
+                    if field == "path" {
+                        paths.insert(PathBuf::from(value));
+                    }
+                }
+                Ok((names, paths))
+            }
+            Some(1) => Ok(Default::default()),
+            _ => Err(eyre::eyre!(
+                "failed to inspect .gitmodules: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+        }
+    }
+
+    /// Returns whether the index contains a submodule at the given path.
+    pub fn is_gitlink(self, path: &Path) -> Result<bool> {
+        self.cmd().args(["ls-files", "--stage", "-z", "--"]).arg(path).exec().map(|output| {
+            let expected_path = path.to_slash_lossy();
+            output.stdout.split(|byte| *byte == 0).any(|entry| {
+                entry.starts_with(b"160000 ")
+                    && entry
+                        .iter()
+                        .position(|byte| *byte == b'\t')
+                        .and_then(|separator| entry.get(separator + 1..))
+                        == Some(expected_path.as_bytes())
+            })
+        })
+    }
+
+    /// Returns whether the index contains any entry at or below the given path.
+    pub fn has_index_entries(self, path: &Path) -> Result<bool> {
+        self.cmd()
+            .args(["--literal-pathspecs", "ls-files", "--stage", "-z", "--"])
+            .arg(path)
+            .exec()
+            .map(|output| !output.stdout.is_empty())
+    }
+
+    /// Returns whether a regular stage-0 index entry has no flags and matches the worktree.
+    pub fn is_normal_tracked_file(self, path: &Path) -> Result<bool> {
+        let output = self
+            .cmd()
+            .args(["--literal-pathspecs", "ls-files", "--stage", "-v", "-z", "--"])
+            .arg(path)
+            .exec()?;
+        let mut entries = output.stdout.split(|byte| *byte == 0).filter(|entry| !entry.is_empty());
+        let Some(entry) = entries.next() else { return Ok(false) };
+        if entries.next().is_some() {
+            return Ok(false);
+        }
+        let Some(separator) = entry.iter().position(|byte| *byte == b'\t') else {
+            return Err(eyre::eyre!("invalid index entry"));
+        };
+        if entry.get(separator + 1..) != Some(path.to_slash_lossy().as_bytes()) {
+            return Ok(false);
+        }
+        let mut fields = std::str::from_utf8(&entry[..separator])?.split_ascii_whitespace();
+        if fields.next() != Some("H") || !matches!(fields.next(), Some("100644" | "100755")) {
+            return Ok(false);
+        }
+        let Some(index_hash) = fields.next() else { return Ok(false) };
+        if fields.next() != Some("0") || fields.next().is_some() {
+            return Ok(false);
+        }
+        let worktree_hash = self.cmd().args(["hash-object", "--"]).arg(path).get_stdout_lossy()?;
+        Ok(worktree_hash.trim() == index_hash)
+    }
+
+    /// Returns whether local config contains values for the given submodule.
+    pub fn has_submodule_config(self, path: &Path) -> Result<bool> {
+        let pattern = format!(r"^submodule\.{}\.", regex::escape(&path.to_slash_lossy()));
+        let output = self.cmd().args(["config", "--local", "--get-regexp", &pattern]).output()?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(eyre::eyre!(
+                "failed to inspect submodule config: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+        }
+    }
+
+    /// Removes all local config values for the given submodule.
+    pub fn remove_submodule_config(self, path: &Path) -> Result<()> {
+        if self.has_submodule_config(path)? {
+            let section = format!("submodule.{}", path.to_slash_lossy());
+            self.cmd().args(["config", "--local", "--remove-section", &section]).exec()?;
+        }
+        Ok(())
+    }
+
+    /// Returns the absolute path to the repository's Git directory.
+    pub fn absolute_git_dir(self) -> Result<PathBuf> {
+        self.cmd().args(["rev-parse", "--absolute-git-dir"]).get_stdout_lossy().map(PathBuf::from)
+    }
+
     /// Returns the fetch URL of the given remote, or `None` if it doesn't exist.
     pub fn remote_url(self, name: &str) -> Option<String> {
         self.cmd().args(["remote", "get-url", name]).get_stdout_lossy().ok()
@@ -736,17 +1082,21 @@ ignore them in the `.gitignore` file."
 
     /// Sets the branch for a submodule.
     pub fn set_submodule_branch(self, rel_path: &Path, branch: &str) -> Result<()> {
-        self.cmd().args(["submodule", "set-branch", "-b", branch]).arg(rel_path).exec().map(drop)
+        self.cmd()
+            .args(["submodule", "set-branch", "-b", branch])
+            .arg(rel_path.to_slash_lossy().as_ref())
+            .exec()
+            .map(drop)
     }
 
     /// Returns remote branch names as a newline-separated string.
     pub fn remote_branches(self) -> Result<String> {
-        self.cmd().args(["branch", "-r"]).get_stdout_lossy()
+        self.cmd().args(["branch", "-r", "--no-color", "--no-column"]).get_stdout_lossy()
     }
 
     /// Fetches a branch from origin and checks out a local tracking branch at the given path.
     pub fn fetch_and_checkout_branch(self, at: &Path, branch: &str) -> Result<()> {
-        self.cmd_at(at).args(["fetch", "origin", branch]).exec().map_err(|e| {
+        self.cmd_at(at).args(["fetch", "--", "origin", branch]).exec().map_err(|e| {
             eyre::eyre!(
                 "Could not fetch latest changes for branch {branch} in submodule at {}: {e}",
                 at.display()
@@ -762,6 +1112,20 @@ ignore them in the `.gitignore` file."
                 )
             })?;
         Ok(())
+    }
+
+    /// Checks out a branch without fetching or resetting an existing local branch.
+    pub fn checkout_branch(self, recursive: bool, branch: &str) -> Result<()> {
+        validate_checkout_ref(branch.as_ref())?;
+        if self.has_branch(branch, self.root)? {
+            return self.checkout(recursive, branch);
+        }
+        self.cmd()
+            .arg("checkout")
+            .args(recursive.then_some("--recurse-submodules"))
+            .args(["-b", branch, &format!("refs/remotes/origin/{branch}"), "--"])
+            .exec()
+            .map(drop)
     }
 
     fn cmd(self) -> Command {
@@ -788,6 +1152,13 @@ ignore them in the `.gitignore` file."
     }
 }
 
+fn validate_checkout_ref(reference: &OsStr) -> Result<()> {
+    if reference.is_empty() || reference.as_encoded_bytes().starts_with(b"-") {
+        eyre::bail!("Git checkout reference must not be empty or start with `-`");
+    }
+    Ok(())
+}
+
 /// Deserialized `git submodule status lib/dep` output.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct Submodule {
@@ -809,6 +1180,43 @@ impl Submodule {
     pub const fn path(&self) -> &PathBuf {
         &self.path
     }
+}
+
+/// A submodule checkout inspected without changing its worktree or index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmoduleCheckout {
+    status: SubmoduleCheckoutStatus,
+    rev: String,
+    path: PathBuf,
+}
+
+impl SubmoduleCheckout {
+    pub const fn status(&self) -> SubmoduleCheckoutStatus {
+        self.status
+    }
+
+    pub fn rev(&self) -> &str {
+        &self.rev
+    }
+
+    pub const fn path(&self) -> &PathBuf {
+        &self.path
+    }
+}
+
+/// State of an inspected submodule checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmoduleCheckoutStatus {
+    /// The checkout matches the commit recorded by the superproject.
+    Current,
+    /// The submodule has not been initialized.
+    Uninitialized,
+    /// The checkout differs from the commit recorded by the superproject.
+    Modified,
+    /// The submodule has merge conflicts.
+    Conflicted,
+    /// The index contains a gitlink without a corresponding `.gitmodules` mapping.
+    MissingMapping,
 }
 
 impl FromStr for Submodule {
@@ -864,6 +1272,64 @@ mod tests {
     use std::{env, fs::File, io::Write};
     use tempfile::tempdir;
 
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn applies_gas_estimate_multiplier() {
+        assert_eq!(apply_gas_estimate_multiplier(21_000, None).unwrap(), 21_000);
+        assert_eq!(apply_gas_estimate_multiplier(21_000, Some(150)).unwrap(), 31_500);
+        assert_eq!(
+            apply_gas_estimate_multiplier(21_000, Some(1_000_000_000_000_000)).unwrap(),
+            210_000_000_000_000_000
+        );
+        assert!(apply_gas_estimate_multiplier(u64::MAX, Some(101)).is_err());
+    }
+
+    #[test]
+    fn checkout_does_not_parse_revision_as_option() {
+        let tmp = tempdir().unwrap();
+        let git = Git::new(tmp.path());
+        git.init().unwrap();
+        fs::write(tmp.path().join("file"), "clean\n").unwrap();
+        git.add(["file"]).unwrap();
+        git.commit("initial").unwrap();
+        fs::write(tmp.path().join("file"), "dirty\n").unwrap();
+
+        assert!(git.checkout_at("-f", tmp.path()).is_err());
+        assert!(git.checkout_branch(false, "-f").is_err());
+        assert_eq!(fs::read_to_string(tmp.path().join("file")).unwrap(), "dirty\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_does_not_parse_branch_as_option() {
+        let remote = tempdir().unwrap();
+        let remote_git = Git::new(remote.path());
+        remote_git.init().unwrap();
+        fs::write(remote.path().join("file"), "content\n").unwrap();
+        remote_git.add(["file"]).unwrap();
+        remote_git.commit("initial").unwrap();
+
+        let tmp = tempdir().unwrap();
+        Git::clone(false, remote.path(), Some(tmp.path())).unwrap();
+
+        let marker = tmp.path().join("upload-pack-ran");
+        let upload_pack = tmp.path().join("upload-pack");
+        fs::write(
+            &upload_pack,
+            format!("#!/bin/sh\ntouch '{}'\nexec git-upload-pack \"$@\"\n", marker.display()),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&upload_pack).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&upload_pack, permissions).unwrap();
+
+        let branch = format!("--upload-pack={}", upload_pack.display());
+        assert!(Git::new(tmp.path()).fetch_and_checkout_branch(tmp.path(), &branch).is_err());
+        assert!(!marker.exists());
+    }
+
     #[test]
     fn parse_submodule_status() {
         let s = "+8829465a08cac423dcf59852f21e448449c1a1a8 lib/openzeppelin-contracts (v4.8.0-791-g8829465a)";
@@ -893,6 +1359,52 @@ mod tests {
         assert_eq!(subs[0].path(), Path::new("lib/forge-std"));
         assert_eq!(subs[1].rev(), "8829465a08cac423dcf59852f21e448449c1a1a8");
         assert_eq!(subs[1].path(), Path::new("lib/openzeppelin-contracts"));
+    }
+
+    #[test]
+    fn deserialize_submodule() {
+        let submodule: Submodule =
+            parse_json(r#"{"rev":"8829465a08cac423dcf59852f21e448449c1a1a8","path":"lib/dep"}"#)
+                .unwrap();
+        assert_eq!(submodule.rev(), "8829465a08cac423dcf59852f21e448449c1a1a8");
+        assert_eq!(submodule.path(), Path::new("lib/dep"));
+        assert_eq!(
+            serde_json::to_value(submodule).unwrap(),
+            serde_json::json!({
+                "rev": "8829465a08cac423dcf59852f21e448449c1a1a8",
+                "path": "lib/dep",
+            })
+        );
+    }
+
+    #[test]
+    fn skips_submodule_status_if_dependencies_are_initialized() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(
+            root.join(".gitmodules"),
+            r#"[submodule "lib/forge-std"]
+	path = lib/forge-std
+	url = https://github.com/foundry-rs/forge-std
+"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("lib/forge-std/.git")).unwrap();
+
+        let git = Git::new(root);
+        assert!(git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(git.submodules_initialized(&[root.join("lib").into()]).unwrap());
+
+        let nested = root.join("packages/contracts");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(!Git::new(&nested).submodules_initialized(&["../../lib".into()]).unwrap());
+
+        // The fast path succeeds even though this is not a real Git repository.
+        assert!(!git.has_missing_dependencies(["lib"]).unwrap());
+
+        std::fs::remove_dir(root.join("lib/forge-std/.git")).unwrap();
+        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
     }
 
     #[test]
@@ -927,23 +1439,40 @@ mod tests {
         let mut cwd_file = File::create(cwd_env).unwrap();
         let mut prj_file = File::create(nested.join(".env")).unwrap();
 
-        cwd_file.write_all(b"TESTCWDKEY=cwd_val").unwrap();
+        cwd_file.write_all(b"TESTCWDKEY=cwd_val\nBROWSER=./project-browser").unwrap();
         cwd_file.sync_all().unwrap();
 
-        prj_file.write_all(b"TESTPRJKEY=prj_val").unwrap();
+        prj_file.write_all(b"TESTPRJKEY=prj_val\nBROWSER=./nested-browser").unwrap();
         prj_file.sync_all().unwrap();
 
+        let browser = env::var_os("BROWSER");
+        unsafe { env::remove_var("BROWSER") };
         let cwd = env::current_dir().unwrap();
-        env::set_current_dir(nested).unwrap();
+        env::set_current_dir(&nested).unwrap();
         load_dotenv();
         env::set_current_dir(cwd).unwrap();
 
+        let loaded_browser = env::var_os("BROWSER");
+        unsafe {
+            if let Some(browser) = browser {
+                env::set_var("BROWSER", browser);
+            } else {
+                env::remove_var("BROWSER");
+            }
+        }
+
         assert_eq!(env::var("TESTCWDKEY").unwrap(), "cwd_val");
         assert_eq!(env::var("TESTPRJKEY").unwrap(), "prj_val");
+        assert_eq!(loaded_browser.as_deref(), Some(OsStr::new("./project-browser")));
     }
 
     #[test]
-    fn test_read_gitmodules_regex() {
+    fn test_read_gitmodules() {
+        let tmp = tempdir().unwrap();
+        let read = |contents: &str| {
+            fs::write(tmp.path().join(".gitmodules"), contents).unwrap();
+            Git::new(tmp.path()).read_submodules_with_branch(tmp.path(), OsStr::new("lib")).unwrap()
+        };
         let gitmodules = r#"
         [submodule "lib/solady"]
         path = lib/solady
@@ -958,15 +1487,7 @@ mod tests {
         url = ""
 "#;
 
-        let paths = SUBMODULE_BRANCH_REGEX
-            .captures_iter(gitmodules)
-            .map(|cap| {
-                (
-                    PathBuf::from_str(cap.get(1).unwrap().as_str()).unwrap(),
-                    String::from(cap.get(2).unwrap().as_str()),
-                )
-            })
-            .collect::<HashMap<_, _>>();
+        let paths = read(gitmodules);
 
         assert_eq!(paths.get(Path::new("lib/solady")).unwrap(), "v0.1.0");
         assert_eq!(
@@ -985,15 +1506,7 @@ mod tests {
         path = lib/forge-std
         url = ""
 "#;
-        let paths = SUBMODULE_BRANCH_REGEX
-            .captures_iter(no_branch_gitmodules)
-            .map(|cap| {
-                (
-                    PathBuf::from_str(cap.get(1).unwrap().as_str()).unwrap(),
-                    String::from(cap.get(2).unwrap().as_str()),
-                )
-            })
-            .collect::<HashMap<_, _>>();
+        let paths = read(no_branch_gitmodules);
 
         assert!(paths.is_empty());
 
@@ -1010,20 +1523,167 @@ mod tests {
         url = ""
         "#;
 
-        let paths = SUBMODULE_BRANCH_REGEX
-            .captures_iter(branch_in_between)
-            .map(|cap| {
-                (
-                    PathBuf::from_str(cap.get(1).unwrap().as_str()).unwrap(),
-                    String::from(cap.get(2).unwrap().as_str()),
-                )
-            })
-            .collect::<HashMap<_, _>>();
+        let paths = read(branch_in_between);
 
         assert_eq!(paths.len(), 1);
         assert_eq!(
             paths.get(Path::new("lib/openzeppelin-contracts")).unwrap(),
             "v4.8.0-791-g8829465a"
+        );
+
+        let quoted = r#"
+        [submodule "named-dependency"]
+        path = "packages/contracts/lib/dependency"
+        branch="v1" # Git config quotes are not part of the branch name.
+        [submodule "escaped"]
+        path = lib/escaped
+        branch = "feature/\"quoted\""
+        [submodule "untracked"]
+        path = lib/untracked
+        "#;
+        assert_eq!(
+            read(quoted),
+            HashMap::from_iter([
+                (PathBuf::from("lib/dependency"), "v1".to_string()),
+                (PathBuf::from("lib/escaped"), "feature/\"quoted\"".to_string()),
+            ])
+        );
+
+        let collision = r#"
+        [submodule "nested"]
+        path = packages/other/lib/dep
+        branch = develop
+        [submodule "root"]
+        path = lib/dep
+        branch = stable
+        "#;
+        assert_eq!(
+            read(collision),
+            HashMap::from_iter([(PathBuf::from("lib/dep"), "stable".to_string())])
+        );
+
+        let duplicate_keys = r#"
+        [submodule "dep"]
+        path = lib/old
+        branch = develop
+        [submodule "dep"]
+        branch = "stable"
+        path = "packages/other/lib/dep"
+        "#;
+        assert_eq!(
+            read(duplicate_keys),
+            HashMap::from_iter([(PathBuf::from("lib/dep"), "stable".to_string())])
+        );
+    }
+
+    #[test]
+    fn skips_submodule_status_outside_repository() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("nested/project");
+        fs::create_dir_all(&root).unwrap();
+        let git = Git::new(&root);
+        assert!(git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(!git.has_missing_dependencies(["lib"]).unwrap());
+    }
+
+    #[test]
+    fn keeps_submodule_status_without_gitmodules() {
+        let tmp = tempdir().unwrap();
+        let git = Git::new(tmp.path());
+        git.init().unwrap();
+        fs::write(tmp.path().join("tracked"), "tracked file").unwrap();
+        git.add(["tracked"]).unwrap();
+
+        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(git.has_missing_dependencies(["lib"]).is_err());
+
+        let nested = tmp.path().join("packages/contracts");
+        fs::create_dir_all(&nested).unwrap();
+        let git = git.root(&nested);
+        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(git.has_missing_dependencies(["lib"]).is_err());
+    }
+
+    #[test]
+    fn detects_missing_dependencies_with_deleted_gitmodules() {
+        let tmp = tempdir().unwrap();
+        let git = Git::new(tmp.path());
+        git.init().unwrap();
+        let gitmodules = tmp.path().join(".gitmodules");
+        fs::write(&gitmodules, "[submodule \"lib/dep\"]\n\tpath = lib/dep\n\turl = ../dep\n")
+            .unwrap();
+        git.add([".gitmodules"]).unwrap();
+        git.cmd()
+            .args([
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,1111111111111111111111111111111111111111,lib/dep",
+            ])
+            .exec()
+            .unwrap();
+        assert!(git.has_missing_dependencies(["lib"]).unwrap());
+
+        fs::remove_file(gitmodules).unwrap();
+        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(git.has_missing_dependencies(["lib"]).unwrap());
+
+        let nested = tmp.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        assert!(!git.root(&nested).submodules_initialized(&[]).unwrap());
+        assert!(git.root(&nested).submodules_uninitialized().unwrap());
+
+        git.cmd().args(["rm", "--cached", ".gitmodules"]).exec().unwrap();
+        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(git.has_missing_dependencies(["lib"]).is_err());
+    }
+
+    #[test]
+    fn keeps_submodule_status_in_worktree_without_gitmodules() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("main");
+        fs::create_dir(&root).unwrap();
+        let git = Git::new(&root);
+        git.init().unwrap();
+        git.cmd()
+            .args([
+                "-c",
+                "user.name=Foundry",
+                "-c",
+                "user.email=foundry@example.com",
+                "commit",
+                "--no-gpg-sign",
+                "--allow-empty",
+                "-m",
+                "test: initialize worktree fixture",
+            ])
+            .exec()
+            .unwrap();
+        let worktree = tmp.path().join("worktree");
+        git.cmd().args(["worktree", "add", "--detach"]).arg(&worktree).exec().unwrap();
+
+        assert!(worktree.join(".git").is_file());
+        let git = git.root(&worktree);
+        assert!(!git.submodules_initialized(&["lib".into()]).unwrap());
+        assert!(git.has_missing_dependencies(["lib"]).is_err());
+    }
+
+    #[test]
+    fn sets_submodule_branch_with_native_path() {
+        let tmp = tempdir().unwrap();
+        let git = Git::new(tmp.path());
+        git.init().unwrap();
+        fs::write(
+            tmp.path().join(".gitmodules"),
+            "[submodule \"lib/dep\"]\npath = lib/dep\nurl = https://example.invalid/dep\n",
+        )
+        .unwrap();
+
+        git.set_submodule_branch(&Path::new("lib").join("dep"), "feature/v1").unwrap();
+
+        assert_eq!(
+            git.read_submodules_with_branch(tmp.path(), OsStr::new("lib")).unwrap(),
+            HashMap::from_iter([(PathBuf::from("lib/dep"), "feature/v1".to_string())])
         );
     }
 }

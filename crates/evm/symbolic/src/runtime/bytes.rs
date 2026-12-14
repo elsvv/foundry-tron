@@ -31,7 +31,7 @@ impl SymBytes {
     }
 
     pub(crate) fn empty(cx: &mut SymCx) -> Self {
-        Self::from_kind(cx, SymBytesKind::Concrete(Vec::new()))
+        Self::concrete(cx, Vec::new())
     }
 
     pub(crate) fn concrete(cx: &mut SymCx, bytes: Vec<u8>) -> Self {
@@ -429,6 +429,50 @@ impl SymBytes {
         Some(SymExpr::binop(cx, SymBinOp::Shl, expr, dst_trailing_bits))
     }
 
+    /// Returns `true` if the observable bytes depend on an unresolved `GAS` / `gasleft()` value.
+    ///
+    /// Only the represented byte range is inspected: bytes of a backing value that a slice or a
+    /// `max_size` bound excludes are never reachable and do not taint the result. A gas-dependent
+    /// slice offset or dynamic size always taints, because the byte layout itself would then
+    /// depend on gas.
+    pub(crate) fn contains_gasleft(&self, cx: &mut SymCx) -> bool {
+        if self.shape_depends_on_gasleft() {
+            return true;
+        }
+        // Fast structural pre-check: without a gas-dependent backing value nothing can be tainted.
+        if !self.backing_contains_gasleft() {
+            return false;
+        }
+        (0..self.len()).any(|offset| self.byte(cx, offset).contains_gasleft())
+    }
+
+    /// Returns `true` if a slice offset or dynamic size anywhere in the tree mentions `gasleft()`.
+    fn shape_depends_on_gasleft(&self) -> bool {
+        match self.kind() {
+            SymBytesKind::Concrete(_) | SymBytesKind::Exprs(_) | SymBytesKind::Word(_) => false,
+            SymBytesKind::Concat(parts) => parts.iter().any(Self::shape_depends_on_gasleft),
+            SymBytesKind::Slice { bytes, offset, .. } => {
+                offset.contains_gasleft() || bytes.shape_depends_on_gasleft()
+            }
+            SymBytesKind::Sized { bytes, size, .. } => {
+                size.contains_gasleft() || bytes.shape_depends_on_gasleft()
+            }
+        }
+    }
+
+    /// Returns `true` if any backing value, observable or not, mentions `gasleft()`.
+    fn backing_contains_gasleft(&self) -> bool {
+        match self.kind() {
+            SymBytesKind::Concrete(_) => false,
+            SymBytesKind::Exprs(bytes) => bytes.iter().any(SymExpr::contains_gasleft),
+            SymBytesKind::Word(word) => word.contains_gasleft(),
+            SymBytesKind::Concat(parts) => parts.iter().any(Self::backing_contains_gasleft),
+            SymBytesKind::Slice { bytes, .. } | SymBytesKind::Sized { bytes, .. } => {
+                bytes.backing_contains_gasleft()
+            }
+        }
+    }
+
     pub(crate) fn materialize(&self, cx: &mut SymCx) -> Vec<SymExpr> {
         (0..self.len()).map(|idx| self.byte(cx, idx)).collect()
     }
@@ -505,7 +549,6 @@ impl SymBytes {
                 if len > take {
                     out.resize(out.len() + len - take, 0);
                 }
-                Ok(())
             }
             SymBytesKind::Exprs(bytes) => {
                 for idx in 0..len {
@@ -518,7 +561,6 @@ impl SymBytes {
                     };
                     out.push(byte.to::<u8>());
                 }
-                Ok(())
             }
             SymBytesKind::Concat(values) => {
                 for bytes in values {
@@ -541,7 +583,6 @@ impl SymBytes {
                 if len != 0 {
                     out.resize(out.len() + len, 0);
                 }
-                Ok(())
             }
             SymBytesKind::Slice { bytes, offset: base_offset, len: slice_len } => {
                 if offset >= *slice_len {
@@ -562,13 +603,12 @@ impl SymBytes {
                     let bytes = self.slice_concrete(cx, offset, len).materialize(cx);
                     out.extend(concrete_expr_bytes(&bytes, reason)?);
                 }
-                Ok(())
             }
             _ => {
                 let bytes = self.slice_concrete(cx, offset, len).materialize(cx);
                 out.extend(concrete_expr_bytes(&bytes, reason)?);
-                Ok(())
             }
         }
+        Ok(())
     }
 }

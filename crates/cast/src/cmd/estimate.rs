@@ -1,4 +1,5 @@
-use crate::tx::{CastTxBuilder, SenderKind};
+use super::{auth::confirm_and_build, print_result_line};
+use crate::tx::{CastTxBuilder, read_only_sender};
 use alloy_ens::NameOrAddress;
 use alloy_network::{Ethereum, Network};
 use alloy_primitives::{Address, U256};
@@ -7,7 +8,6 @@ use alloy_rpc_types::BlockId;
 use clap::Parser;
 use eyre::Result;
 use foundry_cli::{
-    json::print_scalar,
     opts::{RpcOpts, TransactionOpts},
     utils::{LoadConfig, parse_ether_value},
 };
@@ -16,8 +16,11 @@ use foundry_config::Config;
 use foundry_tron_provider::{
     DEFAULT_FEE_LIMIT_BUFFER_PCT, TronChainParams, estimate_call_bandwidth, suggest_fee_limit_sun,
 };
-use foundry_wallets::WalletOpts;
+use foundry_wallets::{BrowserWalletOpts, WalletOpts};
 use tempo_alloy::TempoNetwork;
+
+#[cfg(feature = "base")]
+use base_common_network::Base;
 
 /// CLI arguments for `cast estimate`.
 #[derive(Debug, Parser)]
@@ -48,11 +51,18 @@ pub struct EstimateArgs {
     #[command(flatten)]
     wallet: WalletOpts,
 
+    #[command(flatten)]
+    browser: BrowserWalletOpts,
+
     #[command(subcommand)]
     command: Option<EstimateSubcommands>,
 
     #[command(flatten)]
     tx: TransactionOpts,
+
+    /// Skip the EIP-7702 authorization disclosure confirmation.
+    #[arg(long)]
+    force: bool,
 
     #[command(flatten)]
     rpc: RpcOpts,
@@ -85,18 +95,24 @@ pub enum EstimateSubcommands {
 
 impl EstimateArgs {
     pub async fn run(self) -> Result<()> {
+        let config = self.rpc.load_config()?;
         // Tron is config-file driven (`network = "tron"`); it diverges before any alloy
         // network dispatch because energy/bandwidth are estimated over the `/wallet/*`
         // HTTP API, not `eth_estimateGas`.
-        let config = self.rpc.load_config()?;
         if config.networks.is_tron() {
             return self.run_tron(config).await;
         }
-        if self.tx.tempo.is_tempo() {
-            self.run_with_network::<TempoNetwork>().await
-        } else {
-            self.run_with_network::<Ethereum>().await
+        let requires_tempo = self.tx.tempo.is_tempo() || self.tx.tempo.session_id()?.is_some();
+        let network = super::resolve_transaction_network(&config, requires_tempo).await?;
+        if network.is_tempo() {
+            return self.run_with_network::<TempoNetwork>(config).await;
         }
+        #[cfg(feature = "base")]
+        if network.is_base() {
+            super::validate_base_transaction_options(&self.tx)?;
+            return self.run_with_network::<Base>(config).await;
+        }
+        self.run_with_network::<Ethereum>(config).await
     }
 
     /// Estimates a Tron contract call: the energy (TIP-491 penalty included), the
@@ -105,7 +121,7 @@ impl EstimateArgs {
     /// Energy comes from `/wallet/estimateenergy` when the node supports it, else
     /// from a constant call whose `energy_used` already carries the dynamic-energy
     /// penalty. Pricing and the fee-limit ceiling come from the node's live chain
-    /// parameters, falling back to the 2026-07 snapshot (with a warning) when the
+    /// parameters, falling back to the snapshot defaults (with a warning) when the
     /// node cannot be reached. The estimate is the command's result and prints to
     /// stdout (a table, or an object under `--json`).
     async fn run_tron(self, config: Config) -> Result<()> {
@@ -140,13 +156,11 @@ impl EstimateArgs {
             };
 
         // Live chain parameters for pricing and the fee-limit suggestion; fall back
-        // to the 2026-07 snapshot (and warn) on a network error.
+        // to the snapshot defaults (and warn) on a network error.
         let params = match provider.get_chain_parameters().await {
             Ok(p) => p,
             Err(e) => {
-                sh_warn!(
-                    "could not fetch tron chain parameters ({e}); using the 2026-07 defaults"
-                )?;
+                sh_warn!("could not fetch tron chain parameters ({e}); using offline defaults")?;
                 TronChainParams::default()
             }
         };
@@ -169,15 +183,30 @@ impl EstimateArgs {
         })
     }
 
-    pub async fn run_with_network<N: Network>(self) -> Result<()>
+    async fn run_with_network<N: Network>(self, config: Config) -> Result<()>
     where
         N::TransactionRequest: FoundryTransactionBuilder<N>,
     {
-        let Self { to, mut sig, mut args, mut tx, block, cost, wallet, rpc, command } = self;
+        let Self {
+            to,
+            mut sig,
+            mut args,
+            mut tx,
+            block,
+            cost,
+            wallet,
+            browser,
+            force,
+            rpc: _,
+            command,
+        } = self;
 
-        let config = rpc.load_config()?;
         let provider = ProviderBuilder::<N>::from_config(&config)?.build()?;
-        let sender = SenderKind::from_wallet_opts(wallet).await?;
+        let chain_id = match config.chain {
+            Some(chain) => chain.id(),
+            None => provider.get_chain_id().await?,
+        };
+        let (sender, is_browser) = read_only_sender::<N>(&browser, wallet, &tx, chain_id).await?;
 
         let code = if let Some(EstimateSubcommands::Create {
             code,
@@ -196,36 +225,24 @@ impl EstimateArgs {
             None
         };
 
-        let (tx, _) = CastTxBuilder::new(&provider, tx, &config)
+        let builder = CastTxBuilder::new(&provider, tx, &config)
             .await?
             .with_to(to)
             .await?
             .with_code_sig_and_args(code, sig, args)
             .await?
-            .raw()
-            .build(sender)
-            .await?;
+            .raw();
+        let Some(tx) = confirm_and_build(builder, sender, force, None, true).await? else {
+            return Ok(());
+        };
 
+        let tx = if is_browser { tx.browser_wallet_gas_estimation_request() } else { tx };
         let gas = provider.estimate_gas(tx).block(block.unwrap_or_default()).await?;
         if cost {
-            let gas_price_wei = provider.get_gas_price().await?;
-            let cost = gas_price_wei * gas as u128;
-            let cost_eth = cost as f64 / 1e18;
-            print_scalar(cost_eth)?;
+            let cost = provider.get_gas_price().await? * gas as u128;
+            print_result_line(cost as f64 / 1e18)
         } else {
-            print_scalar(gas)?;
+            print_result_line(gas)
         }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_estimate_value() {
-        let args: EstimateArgs = EstimateArgs::parse_from(["foundry-cli", "--value", "100"]);
-        assert!(args.tx.value.is_some());
     }
 }

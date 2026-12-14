@@ -12,23 +12,22 @@ extern crate foundry_common;
 #[macro_use]
 extern crate tracing;
 
-use crate::{broadcast::BundledState, runner::ScriptRunner};
+use crate::{broadcast::BundledState, runner::ScriptRunner, simulate::PreSimulationState};
 use alloy_json_abi::{Function, JsonAbi};
 use alloy_network::Network;
 use alloy_primitives::{
-    Address, Bytes, Log, U256, hex,
+    Address, B256, Bytes, Log, U256, hex,
     map::{AddressHashMap, HashMap},
 };
 use alloy_signer::Signer;
-use broadcast::next_nonce;
 use build::PreprocessedState;
-use clap::{Parser, ValueHint};
+use clap::{Parser, ValueHint, builder::RangedU64ValueParser};
 use dialoguer::Confirm;
 use eyre::{ContextCompat, Result};
 use forge_script_sequence::{AdditionalContract, NestedValue};
 use forge_verify::{RetryArgs, VerifierArgs};
 use foundry_cli::{
-    opts::{BuildOpts, EvmArgs, GlobalArgs, TempoOpts, TronOpts},
+    opts::{BuildOpts, EvmArgs, GlobalArgs, TempoOpts, TracingArgs, TronOpts},
     utils::LoadConfig,
 };
 use foundry_common::{
@@ -37,44 +36,57 @@ use foundry_common::{
     compile::ContractSizeLimits,
     shell,
 };
-use foundry_compilers::ArtifactId;
+use foundry_compilers::{ArtifactId, artifacts::output_selection::ContractOutputSelection};
 use foundry_config::{
-    Config, Eip1559FeeEstimatePreset, figment,
+    Config, Eip1559FeeEstimatePreset, FoundryHardfork, figment,
     figment::{
         Metadata, Profile, Provider,
         value::{Dict, Map},
     },
 };
-use foundry_debugger::DebuggerLayout;
-#[cfg(feature = "optimism")]
-use foundry_evm::core::evm::OpEvmNetwork;
+use foundry_debugger::ensure_dump_dir;
 use foundry_evm::{
     backend::Backend,
     core::{
         Breakpoints, FoundryTransaction,
-        evm::{EthEvmNetwork, FoundryEvmNetwork, TempoEvmNetwork, TronEvmNetwork, TxEnvFor},
+        evm::{
+            EthEvmNetwork, EvmEnvFor, FoundryEvmNetwork, SpecFor, TempoEvmNetwork, TronEvmNetwork,
+            TxEnvFor,
+        },
     },
     executors::ExecutorBuilder,
+    hardforks::ExecutionSpec,
     inspectors::{
         CheatsConfig,
         cheatcodes::{BroadcastableTransactions, Wallets},
     },
-    opts::EvmOpts,
+    opts::{EvmOpts, ExecutionSpecContext, ForkContext, resolve_execution_spec},
     revm::interpreter::InstructionResult,
-    traces::{TraceRequirements, Traces},
+    traces::{InternalTraceMode, TraceRequirements, Traces},
 };
-use foundry_evm_networks::NetworkConfigs;
-use foundry_wallets::MultiWalletOpts;
+use foundry_evm_networks::{NetworkConfigs, NetworkVariant};
+use foundry_wallets::{MultiWalletOpts, wallet_multi::MultiWallet};
 use serde::Serialize;
 use std::path::PathBuf;
+
+#[cfg(feature = "base")]
+use foundry_evm::core::evm::BaseEvmNetwork;
+
+#[cfg(feature = "monad")]
+use foundry_evm::core::evm::MonadEvmNetwork;
+
+#[cfg(feature = "optimism")]
+use foundry_evm::core::evm::OpEvmNetwork;
 
 mod broadcast;
 mod build;
 mod execute;
+mod library_deployments;
 mod multi_sequence;
 mod progress;
 mod providers;
 mod receipts;
+mod recovery;
 mod runner;
 mod sequence;
 mod session;
@@ -88,6 +100,14 @@ pub use wallet_session::ScriptWalletSessionArgs;
 
 // Loads project's figment and merges the build cli arguments into it
 foundry_config::merge_impl_figment_convert!(ScriptArgs, build, evm);
+
+const DEFAULT_CONFIRMATIONS: u64 = 1;
+
+/// Shared preparation stops before execution-family-specific on-chain simulation.
+enum PreparedScript<FEN: FoundryEvmNetwork> {
+    Resume(Box<BundledState<FEN>>),
+    Simulate(Box<PreSimulationState<FEN>>),
+}
 
 /// CLI arguments for `forge script`.
 #[derive(Clone, Debug, Default, Parser)]
@@ -171,10 +191,18 @@ pub struct ScriptArgs {
     #[arg(long, short, default_value = "130")]
     pub gas_estimate_multiplier: u64,
 
+    /// Override the sender's initial nonce for script execution and transaction generation.
+    #[arg(
+        long,
+        value_name = "NONCE",
+        value_parser = RangedU64ValueParser::<u64>::new().range(..u64::MAX),
+    )]
+    pub sender_nonce: Option<u64>,
+
     /// Send via `eth_sendTransaction` using the `--sender` argument as sender.
     #[arg(
         long,
-        conflicts_with_all = &["private_key", "private_keys", "ledger", "trezor", "aws", "browser"],
+        conflicts_with_all = &["private_key", "private_keys", "ledger", "trezor", "aws", "gcp", "turnkey", "browser"],
     )]
     pub unlocked: bool,
 
@@ -187,6 +215,33 @@ pub struct ScriptArgs {
     #[arg(long)]
     pub resume: bool,
 
+    /// Selects the interrupted delegated submission attempt to resolve.
+    #[arg(long, requires = "resume")]
+    pub resume_attempt: Option<B256>,
+
+    /// Records a transaction hash discovered for an interrupted delegated submission.
+    #[arg(
+        long,
+        requires_all = ["resume", "resume_attempt"],
+        conflicts_with = "resume_retry"
+    )]
+    pub resume_tx_hash: Option<B256>,
+
+    /// Retries an interrupted delegated submission proven not to have been submitted.
+    #[arg(
+        long,
+        requires_all = ["resume", "resume_attempt"],
+        conflicts_with = "resume_tx_hash"
+    )]
+    pub resume_retry: bool,
+
+    /// Archives an unfinished previous broadcast of this script and broadcasts it anew.
+    ///
+    /// Without this flag, `--broadcast` refuses to replace a previous broadcast whose operations
+    /// have not all mined or reverted. Finish that broadcast with `--resume` instead.
+    #[arg(long, requires = "broadcast", conflicts_with = "resume")]
+    pub start_fresh: bool,
+
     /// If present, --resume or --verify will be assumed to be a multi chain deployment.
     #[arg(long)]
     pub multi: bool,
@@ -197,23 +252,36 @@ pub struct ScriptArgs {
     #[arg(long)]
     pub debug: bool,
 
-    /// Debugger layout to use.
-    #[arg(long = "debug-layout", requires = "debug", value_enum)]
-    pub debug_layout: Option<DebuggerLayout>,
-
-    /// Dumps all debugger steps to file.
+    /// Writes a SolDB trace and source bundle to a directory.
+    ///
+    /// Read the bundle with SolDB tools, for example:
+    /// `soldb profile --trace-file <PATH>/trace.json --contracts <PATH>/contracts.json`.
     #[arg(
         long,
         requires = "debug",
-        value_hint = ValueHint::FilePath,
+        value_hint = ValueHint::DirPath,
         value_name = "PATH"
     )]
     pub dump: Option<PathBuf>,
 
     /// Makes sure a transaction is sent,
     /// only after its previous one has been confirmed and succeeded.
+    ///
+    /// Transactions are prepared during local script execution, before broadcasting. This flag
+    /// does not re-run the script or update transaction destinations and calldata derived from
+    /// simulated return values.
+    ///
+    /// State changes or front-running can make those values stale, even with this flag.
     #[arg(long)]
     pub slow: bool,
+
+    /// The number of confirmations to wait for after broadcasting.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_CONFIRMATIONS,
+        value_parser = RangedU64ValueParser::<u64>::new().range(1..),
+    )]
+    pub confirmations: u64,
 
     /// Disables interactive prompts that might appear when deploying big contracts.
     ///
@@ -225,9 +293,8 @@ pub struct ScriptArgs {
     #[arg(long)]
     pub disable_code_size_limit: bool,
 
-    /// Disables the labels in the traces.
-    #[arg(long)]
-    pub disable_labels: bool,
+    #[command(flatten)]
+    pub tracing: TracingArgs,
 
     /// The Etherscan (or equivalent) API key
     #[arg(long, env = "ETHERSCAN_API_KEY", value_name = "KEY")]
@@ -236,6 +303,10 @@ pub struct ScriptArgs {
     /// Verifies all the contracts found in the receipts of a script, if any.
     #[arg(long, requires = "broadcast")]
     pub verify: bool,
+
+    /// Opt-in verification of contracts deployed by external factories using explorer source.
+    #[arg(long, requires = "verify", conflicts_with_all = ["skip_simulation", "offline"])]
+    pub verify_external: bool,
 
     /// Gas price for legacy transactions, or max fee per gas for EIP1559 transactions, either
     /// specified in wei, or as a string with a unit type.
@@ -274,10 +345,12 @@ impl ScriptArgs {
         Ok(self.tempo.session_id()?.is_some())
     }
 
-    /// Loads config, resolves evm_opts (including network inference from fork), and returns them.
-    async fn resolved_evm_opts(&self) -> Result<(Config, EvmOpts)> {
-        let (config, mut evm_opts) = self.load_config_and_evm_opts()?;
-
+    /// Resolves evm_opts (including network inference from fork) using the loaded config.
+    async fn resolved_evm_opts(
+        &self,
+        mut config: Config,
+        mut evm_opts: EvmOpts,
+    ) -> Result<(Config, EvmOpts)> {
         if config.networks.is_tron() {
             // Tron is selected only via config (`network = "tron"`), never inferred: the endpoint
             // speaks `/wallet/*`, not full `eth_*`, so `infer_network_from_fork` cannot detect it.
@@ -300,20 +373,30 @@ impl ScriptArgs {
             evm_opts.networks = NetworkConfigs::with_tron();
             evm_opts.fork_url = None;
         } else if self.tempo.is_tempo() || self.has_tempo_session()? {
+            if evm_opts.networks.has_network_selection() {
+                let network = evm_opts.networks.execution_network();
+                eyre::ensure!(
+                    network.is_tempo(),
+                    "Tempo transaction options conflict with configured network `{}`",
+                    evm_opts.networks.execution_profile_name()
+                );
+            }
             // If Tempo tx options or a session are set, select the Tempo network.
             evm_opts.networks = NetworkConfigs::with_tempo();
-        } else {
-            // Auto-detect network from fork chain ID when not explicitly configured.
-            evm_opts.infer_network_from_fork().await;
         }
+        // Discover endpoint source identity and exact hardfork even when execution network is
+        // explicit. Without an explicit selection this also infers the execution network.
+        evm_opts.infer_network_from_fork().await?;
+        config.networks = evm_opts.networks;
 
         Ok((config, evm_opts))
     }
 
     async fn preprocess<FEN: FoundryEvmNetwork>(
         self,
-        config: Config,
+        mut config: Config,
         mut evm_opts: EvmOpts,
+        executor_builder: ExecutorBuilder<FEN>,
     ) -> Result<PreprocessedState<FEN>> {
         let args = self;
         let mut tempo = args.tempo.clone();
@@ -326,18 +409,38 @@ impl ScriptArgs {
             tempo.session_sender_for_multi_wallet(&args.wallets, args.evm.sender)?
         };
 
-        let script_wallets = Wallets::new(args.wallets.get_multi_wallet().await?, args.evm.sender);
-        let browser_wallet = args.wallets.browser_signer::<FEN::Network>().await?;
+        // Resume reconciles durable submissions before loading interactive signers.
+        let (script_wallets, browser_wallet) = if args.resume {
+            (Wallets::new(MultiWallet::default(), args.evm.sender), None)
+        } else {
+            (
+                Wallets::new(args.wallets.get_multi_wallet().await?, args.evm.sender),
+                args.wallets.browser_signer::<FEN::Network>().await?,
+            )
+        };
 
         if let Some(sender) = session_sender {
             evm_opts.sender = sender;
-        } else if let Some(sender) = args.maybe_load_private_key()? {
+        } else if !args.resume
+            && args.evm.sender.is_none()
+            && let Some(sender) = args.maybe_load_private_key()?
+        {
             evm_opts.sender = sender;
-        } else if args.evm.sender.is_none() {
+        } else if !args.resume && args.evm.sender.is_none() {
             // If no sender was explicitly set via --sender, auto-detect it from available signers:
             // use the sole signer's address if there's exactly one, or fall back to the browser
             // wallet address if present.
-            let addresses = script_wallets.addresses();
+            let mut addresses = script_wallets.addresses();
+            if addresses.is_empty() && browser_wallet.is_none() {
+                // A keystore without an `address` field, such as one written by `cast wallet`,
+                // must be unlocked to find its address.
+                addresses = script_wallets.signers().map_err(|err| {
+                    eyre::eyre!("{err}").wrap_err(
+                        "failed to unlock the wallet to find the script sender; pass `--sender`, \
+                         or a keystore password file with `--password-file` or `ETH_PASSWORD`",
+                    )
+                })?;
+            }
             if addresses.len() == 1 {
                 evm_opts.sender = addresses[0];
             } else if let Some(signer) = browser_wallet.as_ref().map(|b| b.address()) {
@@ -346,8 +449,29 @@ impl ScriptArgs {
         }
 
         tempo.resolve_expires();
+        config.tracing = args.tracing.resolve(&config.tracing, evm_opts.verbosity);
+        if args.debug {
+            if !config.extra_output.contains(&ContractOutputSelection::StorageLayout) {
+                config.extra_output.push(ContractOutputSelection::StorageLayout);
+            }
+            // Full build infos keep the sources the compiler saw, which dynamic test linking
+            // rewrites in scripts.
+            if let Err(error) = config.enable_debug_build_info() {
+                let _ = sh_warn!(
+                    "the debugger may show source files that differ from the compiled ones: {error:#}"
+                );
+            }
+        }
 
-        let script_config = ScriptConfig::new(config, evm_opts, args.batch, tempo).await?;
+        let script_config = ScriptConfig::new(
+            config,
+            evm_opts,
+            executor_builder,
+            args.batch,
+            tempo,
+            args.sender_nonce,
+        )
+        .await?;
         Ok(PreprocessedState { args, script_config, script_wallets, browser_wallet })
     }
 
@@ -356,11 +480,24 @@ impl ScriptArgs {
     pub async fn run_script(self) -> Result<()> {
         trace!(target: "script", "executing script command");
 
+        if self.tempo.sponsor_url.is_some() {
+            eyre::bail!(
+                "--sponsor-url is not supported by forge script; use --tempo.sponsor with \
+                 --tempo.sponsor-signer or --tempo.sponsor-sig"
+            );
+        }
+
+        if let Some(dir) = &self.dump {
+            ensure_dump_dir(dir)?;
+        }
+
         if self.wallet_session.enabled {
             return self.run_wallet_session_wrapper();
         }
 
-        let (config, evm_opts) = self.resolved_evm_opts().await?;
+        let (mut config, evm_opts) = self.load_config_and_evm_opts()?;
+        self.install_missing_dependencies(&mut config)?;
+        let (config, evm_opts) = self.resolved_evm_opts(config, evm_opts).await?;
 
         let is_tempo = evm_opts.networks.is_tempo();
 
@@ -374,71 +511,117 @@ impl ScriptArgs {
 
         // Box each branch's future to keep its large async state off `run_script`'s future;
         // otherwise `run_command` trips `clippy::large_stack_frames` by a small margin.
-        if is_tempo {
-            let batch = self.batch;
-            return Box::pin(async move {
-                let bundled =
-                    match self.prepare_bundled::<TempoEvmNetwork>(config, evm_opts).await? {
+        match evm_opts.networks.execution_network() {
+            NetworkVariant::Tempo => {
+                let batch = self.batch;
+                Box::pin(async move {
+                    let bundled = match self
+                        .prepare_bundled::<TempoEvmNetwork>(
+                            config,
+                            evm_opts,
+                            ExecutorBuilder::<TempoEvmNetwork>::new(),
+                        )
+                        .await?
+                    {
                         Some(bundled) => bundled,
                         None => return Ok(()),
                     };
-                // batch mode owns its own pending recovery inside broadcast_batch(); running the
-                // generic wait_for_pending() first would race with that and could double-process
-                // an already-confirmed batch hash.
-                let bundled = if batch { bundled } else { bundled.wait_for_pending().await? };
-                let broadcasted = if batch {
-                    bundled.broadcast_batch().await?
-                } else {
-                    bundled.broadcast().await?
-                };
-                if broadcasted.args.verify {
-                    broadcasted.verify().await?;
-                }
-                Ok(())
-            })
-            .await;
-        }
-
-        // Tron dispatch precedes the Ethereum fallback. Simulation reuses `prepare_bundled`
-        // (already running on `TronEvmFactory`); broadcast diverges into `broadcast_tron`, which
-        // assembles protobuf transactions and sends them through `/wallet/*` rather than
-        // `eth_sendRawTransaction`. On-chain fork simulation (phase 2) needs full `eth_*` and is
-        // skipped by forcing `skip_simulation`.
-        if evm_opts.networks.is_tron() {
-            // `forge script --verify` is not wired to the TronScan provider yet. Unlike `forge
-            // create`, script verification runs through the etherscan-centric `verify_contracts`/
-            // `VerifyBundle` flow (gated on an Etherscan key, never calling `broadcasted.verify()`
-            // on the Tron branch), which does not route to the Tron provider the way `forge create`
-            // and `forge verify-contract` do. Bail with a precise reason rather than silently
-            // broadcasting without verifying; the follow-up is tracked in docs/tron/STATUS.md.
-            if self.verify {
-                eyre::bail!(
-                    "--verify is not supported under `forge script` on tron yet; broadcast without \
-                     --verify, then verify each deployed contract with `forge verify-contract \
-                     <address> <path>:<name>` (or deploy with `forge create --verify`) — both \
-                     route to the TronScan provider"
-                );
+                    // batch mode owns its own pending recovery inside broadcast_batch(); running
+                    // the generic wait_for_pending() first would race with that and could
+                    // double-process an already-confirmed batch hash.
+                    let bundled = if batch { bundled } else { bundled.wait_for_pending().await? };
+                    let broadcasted = if batch {
+                        bundled.broadcast_batch().await?
+                    } else {
+                        bundled.broadcast().await?
+                    };
+                    if broadcasted.args.verify {
+                        broadcasted.verify().await?;
+                    }
+                    Ok(())
+                })
+                .await
             }
-            let mut this = self;
-            this.skip_simulation = true;
-            return Box::pin(async move {
-                let bundled = match this.prepare_bundled::<TronEvmNetwork>(config, evm_opts).await?
-                {
-                    Some(bundled) => bundled,
-                    None => return Ok(()),
-                };
-                bundled.broadcast_tron().await?;
-                Ok(())
-            })
-            .await;
+            #[cfg(feature = "base")]
+            NetworkVariant::Base => {
+                Box::pin(self.run_generic_script::<BaseEvmNetwork>(
+                    config,
+                    evm_opts,
+                    ExecutorBuilder::<BaseEvmNetwork>::new(),
+                ))
+                .await
+            }
+            #[cfg(feature = "monad")]
+            NetworkVariant::Monad => {
+                Box::pin(async move {
+                    let Some(prepared) = self
+                        .prepare_script(config, evm_opts, ExecutorBuilder::<MonadEvmNetwork>::new())
+                        .await?
+                    else {
+                        return Ok(());
+                    };
+                    let bundled = match prepared {
+                        PreparedScript::Resume(bundled) => *bundled,
+                        PreparedScript::Simulate(state) => {
+                            state.fill_monad_metadata().await?.bundle().await?
+                        }
+                    };
+                    let Some(bundled) = Self::finish_bundle(bundled).await? else { return Ok(()) };
+                    Self::broadcast_bundle(bundled).await
+                })
+                .await
+            }
+            #[cfg(feature = "optimism")]
+            NetworkVariant::Optimism => {
+                Box::pin(self.run_generic_script::<OpEvmNetwork>(
+                    config,
+                    evm_opts,
+                    ExecutorBuilder::<OpEvmNetwork>::new(),
+                ))
+                .await
+            }
+            NetworkVariant::Tron => {
+                // Tron dispatch: simulation reuses `prepare_bundled` (running on `TronEvmFactory`);
+                // broadcast diverges into `broadcast_tron`, which assembles protobuf transactions
+                // and sends them through `/wallet/*` rather than `eth_sendRawTransaction`.
+                // On-chain fork simulation (phase 2) needs full `eth_*` and is skipped by forcing
+                // `skip_simulation`.
+                if self.verify {
+                    eyre::bail!(
+                        "--verify is not supported under `forge script` on tron yet; broadcast without \
+                         --verify, then verify each deployed contract with `forge verify-contract \
+                         <address> <path>:<name>` (or deploy with `forge create --verify`) — both \
+                         route to the TronScan provider"
+                    );
+                }
+                let mut this = self;
+                this.skip_simulation = true;
+                Box::pin(async move {
+                    let bundled = match this
+                        .prepare_bundled::<TronEvmNetwork>(
+                            config,
+                            evm_opts,
+                            ExecutorBuilder::<TronEvmNetwork>::new(),
+                        )
+                        .await?
+                    {
+                        Some(bundled) => bundled,
+                        None => return Ok(()),
+                    };
+                    bundled.broadcast_tron().await?;
+                    Ok(())
+                })
+                .await
+            }
+            NetworkVariant::Ethereum => {
+                Box::pin(self.run_generic_script::<EthEvmNetwork>(
+                    config,
+                    evm_opts,
+                    ExecutorBuilder::<EthEvmNetwork>::new(),
+                ))
+                .await
+            }
         }
-
-        #[cfg(feature = "optimism")]
-        if evm_opts.networks.is_optimism() {
-            return Box::pin(self.run_generic_script::<OpEvmNetwork>(config, evm_opts)).await;
-        }
-
-        Box::pin(self.run_generic_script::<EthEvmNetwork>(config, evm_opts)).await
     }
 
     /// Prepares the bundled state (compile, simulate, bundle) and returns it
@@ -449,15 +632,36 @@ impl ScriptArgs {
         self,
         config: Config,
         evm_opts: EvmOpts,
+        executor_builder: ExecutorBuilder<FEN>,
     ) -> Result<Option<BundledState<FEN>>> {
-        let state = self.preprocess::<FEN>(config, evm_opts).await?;
+        let Some(prepared) = self.prepare_script(config, evm_opts, executor_builder).await? else {
+            return Ok(None);
+        };
+        let bundled = match prepared {
+            PreparedScript::Resume(bundled) => *bundled,
+            PreparedScript::Simulate(state) => {
+                state.fill_ordinary_metadata().await?.bundle().await?
+            }
+        };
+        Self::finish_bundle(bundled).await
+    }
+
+    /// Compiles and executes the local script, leaving on-chain simulation to its concrete owner.
+    #[allow(clippy::large_stack_frames)]
+    async fn prepare_script<FEN: FoundryEvmNetwork>(
+        self,
+        config: Config,
+        evm_opts: EvmOpts,
+        executor_builder: ExecutorBuilder<FEN>,
+    ) -> Result<Option<PreparedScript<FEN>>> {
+        let state = self.preprocess::<FEN>(config, evm_opts, executor_builder).await?;
         let create2_deployer = state.script_config.evm_opts.create2_deployer;
         let compiled = state.compile()?;
 
         // Move from `CompiledState` to `BundledState` either by resuming or executing and
         // simulating script.
-        let bundled = if compiled.args.resume {
-            compiled.resume().await?
+        let prepared = if compiled.args.resume {
+            PreparedScript::Resume(Box::new(compiled.resume().await?))
         } else {
             // Drive state machine to point at which we have everything needed for simulation.
             let pre_simulation = compiled
@@ -468,6 +672,8 @@ impl ScriptArgs {
                 .execute()
                 .await?
                 .prepare_simulation()
+                .await?
+                .optimize_library_deployments()
                 .await?;
 
             if pre_simulation.args.debug {
@@ -507,14 +713,11 @@ impl ScriptArgs {
                 return Ok(None);
             }
 
-            let size_limits = pre_simulation
-                .script_config
-                .evm_opts
-                .env
-                .code_size_limit
-                .or(pre_simulation.script_config.config.code_size_limit)
-                .map(ContractSizeLimits::with_runtime_limit)
-                .unwrap_or_default();
+            let size_limits = pre_simulation.args.contract_size_limits::<FEN>(
+                &pre_simulation.script_config.config,
+                &pre_simulation.script_config.evm_opts,
+                pre_simulation.script_config.hardfork,
+            );
             pre_simulation.args.check_contract_sizes(
                 size_limits,
                 &pre_simulation.execution_result,
@@ -522,11 +725,27 @@ impl ScriptArgs {
                 create2_deployer,
             )?;
 
-            pre_simulation.fill_metadata().await?.bundle().await?
+            PreparedScript::Simulate(Box::new(pre_simulation))
         };
+        Ok(Some(prepared))
+    }
 
+    /// Performs the shared post-simulation output and verification preflight checks.
+    async fn finish_bundle<FEN: FoundryEvmNetwork>(
+        bundled: BundledState<FEN>,
+    ) -> Result<Option<BundledState<FEN>>> {
         // Exit early in case user didn't provide any broadcast/verify related flags.
         if !bundled.args.should_broadcast() {
+            if bundled.sequence.sequences().iter().any(|sequence| {
+                sequence
+                    .transactions
+                    .iter()
+                    .any(|tx| tx.tx().from() == Some(Config::DEFAULT_SENDER))
+            }) {
+                sh_warn!(
+                    "Simulated with Foundry's default sender, so addresses and nonces may not match your deployer. Set your own --sender."
+                )?;
+            }
             if !shell::is_json() {
                 if shell::verbosity() >= 4 {
                     sh_println!("\n=== Transactions that will be broadcast ===\n")?;
@@ -552,13 +771,18 @@ impl ScriptArgs {
         self,
         config: Config,
         evm_opts: EvmOpts,
+        executor_builder: ExecutorBuilder<FEN>,
     ) -> Result<()> {
-        let bundled = match self.prepare_bundled::<FEN>(config, evm_opts).await? {
+        let bundled = match self.prepare_bundled::<FEN>(config, evm_opts, executor_builder).await? {
             Some(bundled) => bundled,
             None => return Ok(()),
         };
 
         // Wait for pending txes and broadcast others.
+        Self::broadcast_bundle(bundled).await
+    }
+
+    async fn broadcast_bundle<FEN: FoundryEvmNetwork>(bundled: BundledState<FEN>) -> Result<()> {
         let broadcasted = bundled.wait_for_pending().await?.broadcast().await?;
 
         if broadcasted.args.verify {
@@ -591,8 +815,10 @@ impl ScriptArgs {
     ///
     /// Note: We assume that the `sig` is already stripped of its prefix, See [`ScriptArgs`]
     fn get_method_and_calldata(&self, abi: &JsonAbi) -> Result<(Function, Bytes)> {
-        if let Ok(decoded) = hex::decode(&self.sig) {
-            let selector = &decoded[..SELECTOR_LEN];
+        // Hex shorter than a selector cannot be calldata, so it is treated as a function name.
+        if let Ok(decoded) = hex::decode(&self.sig)
+            && let Some(selector) = decoded.get(..SELECTOR_LEN)
+        {
             let func =
                 abi.functions().find(|func| selector == &func.selector()[..]).ok_or_else(|| {
                     eyre::eyre!(
@@ -612,12 +838,16 @@ impl ScriptArgs {
             let matching_functions =
                 abi.functions().filter(|func| func.name == self.sig).collect::<Vec<_>>();
             match matching_functions.len() {
-                0 => eyre::bail!("Function `{}` not found in the ABI", self.sig),
+                0 => {
+                    eyre::bail!("Function `{}` not found in the ABI", self.sig);
+                }
                 1 => matching_functions[0],
-                2.. => eyre::bail!(
-                    "Multiple functions with the same name `{}` found in the ABI",
-                    self.sig
-                ),
+                2.. => {
+                    eyre::bail!(
+                        "Multiple functions with the same name `{}` found in the ABI",
+                        self.sig
+                    );
+                }
             }
         };
         let data = encode_function_args(func, &self.args)?;
@@ -625,8 +855,8 @@ impl ScriptArgs {
         Ok((func.clone(), data.into()))
     }
 
-    /// Checks if the transaction is a deployment with either a size above the default contract size
-    /// limit or specified `code_size_limit`.
+    /// Checks if the transaction is a deployment with a size above the active EVM specification's
+    /// contract size limit or the specified `code_size_limit`.
     ///
     /// If `self.broadcast` is enabled, it asks confirmation of the user. Otherwise, it just warns
     /// the user.
@@ -715,6 +945,32 @@ impl ScriptArgs {
         Ok(())
     }
 
+    fn contract_size_limits<FEN: FoundryEvmNetwork>(
+        &self,
+        config: &Config,
+        evm_opts: &EvmOpts,
+        hardfork: Option<FoundryHardfork>,
+    ) -> ContractSizeLimits {
+        self.evm
+            .env
+            .code_size_limit
+            .or(evm_opts.env.code_size_limit)
+            .or(config.code_size_limit)
+            .map(ContractSizeLimits::with_runtime_limit)
+            .or_else(|| {
+                evm_opts
+                    .networks
+                    .contract_size_limits()
+                    .map(|limits| ContractSizeLimits::new(limits.runtime, limits.initcode))
+            })
+            .unwrap_or_else(|| {
+                let spec_id = hardfork
+                    .and_then(SpecFor::<FEN>::from_foundry_hardfork)
+                    .unwrap_or_else(|| config.evm_spec_id());
+                ContractSizeLimits::for_spec_id(spec_id.into())
+            })
+    }
+
     /// We only broadcast transactions if --broadcast, --resume, or --verify was passed.
     const fn should_broadcast(&self) -> bool {
         self.broadcast || self.resume || self.verify
@@ -800,20 +1056,43 @@ impl<N: Network> ScriptResult<N> {
         self.traces
             .iter()
             .flat_map(|(_, traces)| {
-                traces.nodes().iter().filter_map(|node| {
-                    if node.trace.kind.is_any_create() {
-                        let init_code = node.trace.data.clone();
-                        let contract_name = known_contracts
-                            .find_by_creation_code(init_code.as_ref())
-                            .map(|artifact| artifact.0.name.clone());
-                        return Some(AdditionalContract {
-                            call_kind: node.trace.kind,
-                            address: node.trace.address,
-                            contract_name,
-                            init_code,
-                        });
+                let nodes = traces.nodes();
+                nodes.iter().filter_map(|node| {
+                    if !node.trace.kind.is_any_create() || !node.trace.success {
+                        return None;
                     }
-                    None
+
+                    let mut creator_code_addresses = Vec::new();
+                    let mut parent = node.parent;
+                    while let Some(parent_idx) = parent {
+                        let ancestor = &nodes[parent_idx];
+                        if !ancestor.trace.success {
+                            return None;
+                        }
+                        if !ancestor.trace.kind.is_any_create()
+                            && !creator_code_addresses.contains(&ancestor.trace.address)
+                        {
+                            creator_code_addresses.push(ancestor.trace.address);
+                        }
+                        parent = ancestor.parent;
+                    }
+
+                    let init_code = node.trace.data.clone();
+                    let artifact = known_contracts.find_by_creation_code_prefix(init_code.as_ref());
+                    let contract_name = artifact
+                        .or_else(|| known_contracts.find_by_creation_code(init_code.as_ref()))
+                        .map(|(id, _)| id.name.clone());
+                    let exact_artifact_match = artifact.is_some_and(|(id, _)| {
+                        !id.source.extension().is_some_and(|ext| ext == "vy")
+                    });
+                    Some(AdditionalContract {
+                        call_kind: node.trace.kind,
+                        address: node.trace.address,
+                        contract_name,
+                        exact_artifact_match,
+                        init_code,
+                        creator_code_addresses,
+                    })
                 })
             })
             .collect()
@@ -833,9 +1112,16 @@ struct JsonResult<'a, N: Network> {
 pub struct ScriptConfig<FEN: FoundryEvmNetwork> {
     pub config: Config,
     pub evm_opts: EvmOpts,
+    /// Executor construction selected by concrete network dispatch.
+    pub executor_builder: ExecutorBuilder<FEN>,
+    /// Exact network hardfork selected for script execution.
+    pub hardfork: Option<FoundryHardfork>,
+    /// Source chain used for trace decoding and external identifiers.
+    pub source_chain_id: Option<u64>,
     pub sender_nonce: u64,
-    /// Maps a rpc url to a backend
-    pub backends: HashMap<String, Backend<FEN>>,
+    sender_nonce_override: Option<u64>,
+    /// Pristine backend shared by preflight and cloned for each execution.
+    backend: Backend<FEN>,
     /// Whether to batch all broadcast transactions into a single Tempo batch transaction.
     pub batch: bool,
     /// Tempo transaction options applied to broadcast transactions.
@@ -843,37 +1129,111 @@ pub struct ScriptConfig<FEN: FoundryEvmNetwork> {
 }
 
 impl<FEN: FoundryEvmNetwork> ScriptConfig<FEN> {
-    pub async fn new(
-        config: Config,
-        evm_opts: EvmOpts,
+    pub(crate) async fn new(
+        mut config: Config,
+        mut evm_opts: EvmOpts,
+        executor_builder: ExecutorBuilder<FEN>,
         batch: bool,
         tempo: TempoOpts,
+        sender_nonce_override: Option<u64>,
     ) -> Result<Self> {
+        // Linking and execution share the backend created here, before any preflight reads.
+        prepare_script_source(&mut config, &mut evm_opts, None).await?;
+        let backend = Backend::spawn(evm_opts.get_fork(
+            &config,
+            evm_opts.env.chain_id.unwrap_or_default(),
+            None,
+        ))?;
         let sender_nonce = if evm_opts.networks.is_tron() {
             // Tron has no `eth_getTransactionCount`; TAPOS + expiration replace the nonce scheme.
             // Deploy addresses derive from the txid, so the sender nonce is unused here.
             1
-        } else if let Some(fork_url) = evm_opts.fork_url.as_ref() {
-            next_nonce(evm_opts.sender, fork_url, evm_opts.fork_block_number).await?
+        } else if let Some(sender_nonce) = sender_nonce_override {
+            sender_nonce
+        } else if evm_opts.fork_url.is_some() {
+            backend.transaction_count(evm_opts.sender).await?
         } else {
             // dapptools compatibility
             1
         };
 
-        Ok(Self { config, evm_opts, sender_nonce, backends: HashMap::default(), batch, tempo })
+        Ok(Self {
+            config,
+            evm_opts,
+            executor_builder,
+            hardfork: None,
+            source_chain_id: None,
+            sender_nonce,
+            sender_nonce_override,
+            backend,
+            batch,
+            tempo,
+        })
     }
 
     pub async fn update_sender(&mut self, sender: Address) -> Result<()> {
         self.sender_nonce = if self.evm_opts.networks.is_tron() {
             // No `eth_getTransactionCount` on Tron (see `ScriptConfig::new`).
             1
-        } else if let Some(fork_url) = self.evm_opts.fork_url.as_ref() {
-            next_nonce(sender, fork_url, None).await?
+        } else if let Some(sender_nonce) = self.sender_nonce_override {
+            sender_nonce
+        } else if self.evm_opts.fork_url.is_some() {
+            self.backend.transaction_count(sender).await?
         } else {
             // dapptools compatibility
             1
         };
         self.evm_opts.sender = sender;
+        Ok(())
+    }
+
+    async fn select_rpc(&mut self, fork_url: String) -> Result<()> {
+        self.evm_opts.set_fork_url(fork_url);
+        self.select_backend().await
+    }
+
+    async fn select_backend(&mut self) -> Result<()> {
+        if self.evm_opts.fork_url.is_none() {
+            if self.backend.fork()?.is_some() {
+                self.backend.replace_fork(None)?;
+            }
+            return Ok(());
+        }
+        if !self.prepare_requested_source().await? {
+            return Ok(());
+        }
+        self.backend.replace_fork(self.evm_opts.get_fork(
+            &self.config,
+            self.evm_opts.env.chain_id.unwrap_or_default(),
+            None,
+        ))
+    }
+
+    /// Prepares the requested RPC source. Returns `false` if the backend already serves it.
+    async fn prepare_requested_source(&mut self) -> Result<bool> {
+        if let Some(fork) = self.backend.fork()? {
+            if fork.matches_request(&self.evm_opts) {
+                return Ok(false);
+            }
+            self.evm_opts.invalidate_fork_endpoint_if_source_changed(&fork);
+        }
+        let active_networks = self.config.networks;
+        prepare_script_source(&mut self.config, &mut self.evm_opts, Some(active_networks)).await?;
+        Ok(true)
+    }
+
+    /// Resolves the execution spec for `fork_url` without a backend for that RPC.
+    ///
+    /// Trace decoders only need the source chain and hardfork, so they do not open a fork cache.
+    async fn resolve_rpc_execution_spec(&mut self, fork_url: String) -> Result<()> {
+        self.evm_opts.set_fork_url(fork_url);
+        if !self.prepare_requested_source().await? {
+            self.resolve_execution_env().await?;
+            return Ok(());
+        }
+        let (mut evm_env, _, fork_context) =
+            self.evm_opts.env_with_fork_context::<_, _, TxEnvFor<FEN>>().await?;
+        self.apply_execution_spec(&mut evm_env, fork_context);
         Ok(())
     }
 
@@ -890,75 +1250,65 @@ impl<FEN: FoundryEvmNetwork> ScriptConfig<FEN> {
         Ok(())
     }
 
-    async fn get_runner(&mut self) -> Result<ScriptRunner<FEN>> {
-        self._get_runner(None, false).await
-    }
-
     async fn get_runner_with_cheatcodes(
         &mut self,
         known_contracts: ContractsByArtifact,
         script_wallets: Wallets,
         debug: bool,
         target: ArtifactId,
+        restricted: bool,
     ) -> Result<ScriptRunner<FEN>> {
-        self._get_runner(Some((known_contracts, script_wallets, target)), debug).await
+        let mut runner = self
+            ._get_runner(Some((known_contracts, script_wallets, target)), debug, restricted)
+            .await?;
+
+        // Script execution is synthetic. Keep the Tempo transaction context, but do not charge
+        // protocol fees for deploying or calling the local script contract.
+        if self.evm_opts.networks.is_tempo() {
+            runner.executor.evm_env_mut().cfg_env.disable_fee_charge = true;
+        }
+
+        Ok(runner)
     }
 
     async fn _get_runner(
         &mut self,
         cheats_data: Option<(ContractsByArtifact, Wallets, ArtifactId)>,
         debug: bool,
+        restricted: bool,
     ) -> Result<ScriptRunner<FEN>> {
         trace!("preparing script runner");
-        let (evm_env, mut tx_env, fork_block) = self.evm_opts.env::<_, _, TxEnvFor<FEN>>().await?;
-
-        let db = if let Some(fork_url) = self.evm_opts.fork_url.as_ref() {
-            match self.backends.get(fork_url) {
-                Some(db) => db.clone(),
-                None => {
-                    let fork =
-                        self.evm_opts.get_fork(&self.config, evm_env.cfg_env.chain_id, fork_block);
-                    let backend = Backend::spawn(fork)?;
-                    self.backends.insert(fork_url.clone(), backend.clone());
-                    backend
-                }
-            }
-        } else {
-            // It's only really `None`, when we don't pass any `--fork-url`. And if so, there is
-            // no need to cache it, since there won't be any onchain simulation that we'd need
-            // to cache the backend for.
-            Backend::spawn(None)?
-        };
+        let (evm_env, mut tx_env) = self.resolve_execution_env().await?;
+        let db = self.backend.clone();
 
         // We need to enable tracing to decode contract names: local or external.
-        let mut builder = ExecutorBuilder::default()
+        let mut builder = self
+            .executor_builder
+            .clone()
             .inspectors(|stack| {
                 stack
                     .logs(self.config.live_logs)
-                    .trace_requirements(
-                        TraceRequirements::none().with_calls(true).with_debug(debug),
-                    )
-                    .networks(self.evm_opts.networks)
+                    .trace_requirements(script_trace_requirements(&self.config, debug))
                     .create2_deployer(self.evm_opts.create2_deployer)
             })
-            .spec_id(self.config.evm_spec_id())
             .gas_limit(self.evm_opts.gas_limit())
             .legacy_assertions(self.config.legacy_assertions);
 
         if let Some((known_contracts, script_wallets, target)) = cheats_data {
             builder = builder.inspectors(|stack| {
+                let mut cheats_config = CheatsConfig::new(
+                    &self.config,
+                    self.evm_opts.clone(),
+                    Some(known_contracts),
+                    Some(target),
+                    self.batch,
+                );
+                if restricted {
+                    cheats_config.blocked_cheatcodes =
+                        library_deployments::rerun_unsafe_cheatcode_selectors();
+                }
                 stack
-                    .cheatcodes(
-                        CheatsConfig::new(
-                            &self.config,
-                            self.evm_opts.clone(),
-                            Some(known_contracts),
-                            Some(target),
-                            self.tempo.fee_token,
-                            self.batch,
-                        )
-                        .into(),
-                    )
+                    .cheatcodes(cheats_config.into())
                     .wallets(script_wallets)
                     .enable_isolation(self.evm_opts.isolate)
             });
@@ -968,9 +1318,83 @@ impl<FEN: FoundryEvmNetwork> ScriptConfig<FEN> {
         // (e.g. script deployment, setUp) use the correct fee token for Tempo networks.
         tx_env.set_fee_token(self.tempo.fee_token);
 
-        Ok(ScriptRunner::new(builder.build(evm_env, tx_env, db), self.evm_opts.clone())
-            .with_debug_bytecodes(debug))
+        let mut runner = ScriptRunner::new(
+            builder.build(evm_env, tx_env, db, self.evm_opts.networks),
+            self.evm_opts.clone(),
+        )
+        .with_debug_bytecodes(debug);
+
+        if self.sender_nonce_override.is_some() {
+            runner.executor.set_nonce(self.evm_opts.sender, self.sender_nonce)?;
+        }
+
+        Ok(runner)
     }
+
+    /// Builds the execution environment and spec from the selected backend.
+    async fn resolve_execution_env(&mut self) -> Result<(EvmEnvFor<FEN>, TxEnvFor<FEN>)> {
+        let (mut evm_env, tx_env) = self.backend.env(&self.evm_opts).await?;
+        let fork_context = self.backend.fork()?.as_ref().map(|fork| fork.context());
+        self.apply_execution_spec(&mut evm_env, fork_context);
+        Ok((evm_env, tx_env))
+    }
+
+    /// Records the source chain and resolves the execution spec for `fork_context`.
+    fn apply_execution_spec(
+        &mut self,
+        evm_env: &mut EvmEnvFor<FEN>,
+        fork_context: Option<ForkContext>,
+    ) {
+        let fork_chain_id = fork_context.map(|context| context.source_chain_id);
+        let fork_hardfork = fork_context.and_then(|context| context.hardfork);
+        self.source_chain_id = fork_chain_id;
+        self.hardfork = resolve_execution_spec(
+            self.config.evm_version,
+            self.config.hardfork,
+            evm_env,
+            ExecutionSpecContext::local_or_script(fork_chain_id, fork_hardfork),
+            None,
+        );
+    }
+}
+
+async fn prepare_script_source(
+    config: &mut Config,
+    evm_opts: &mut EvmOpts,
+    active_networks: Option<NetworkConfigs>,
+) -> Result<()> {
+    if evm_opts.fork_url.is_none() {
+        return Ok(());
+    }
+    if evm_opts.fork_endpoint.is_none() {
+        evm_opts.infer_network_from_fork().await?;
+    }
+    if let Some(active_networks) = active_networks
+        && !active_networks.supports_fork_source(&evm_opts.networks)
+    {
+        eyre::bail!(
+            "fork network `{}` is incompatible with the active EVM",
+            evm_opts.networks.execution_network()
+        );
+    }
+    config.networks = evm_opts.networks;
+    if let Some(identity) = evm_opts.fork_endpoint.clone() {
+        let network_is_inferred = evm_opts.fork_network_is_inferred;
+        evm_opts.expect_fork_endpoint(identity, network_is_inferred);
+    }
+    Ok(())
+}
+
+const fn script_trace_requirements(config: &Config, debug: bool) -> TraceRequirements {
+    TraceRequirements::none()
+        .with_calls(true)
+        .with_debug_recording(debug)
+        .with_verbosity(config.tracing.verbosity)
+        .with_decode_internal(if config.tracing.decode_internal {
+            InternalTraceMode::Full
+        } else {
+            InternalTraceMode::None
+        })
 }
 
 #[cfg(test)]
@@ -978,45 +1402,591 @@ mod tests {
     use super::*;
     use alloy_chains::NamedChain;
     use alloy_network::Ethereum;
-    use alloy_primitives::{B256, address};
+    use alloy_primitives::address;
+    use alloy_provider::Provider as _;
+    use alloy_rpc_types::TransactionRequest;
+    use alloy_signer::SignerSync as _;
+    use anvil::{NodeConfig, spawn};
     use foundry_cli::opts::TEMPO_SESSION_ID_ENV;
     use foundry_common::tempo::{
-        KeyType, SessionEntry, SessionKeyMaterial, SessionStatus, TEMPO_HOME_ENV,
+        GeneratedSessionKey, SessionAuthorizationRequest, SessionEntry, TEMPO_HOME_ENV,
         upsert_session_entry,
     };
     use foundry_config::UnresolvedEnvVarError;
-    use std::{fs, sync::LazyLock};
+    use foundry_evm::{
+        revm::context::Block as _,
+        traces::{
+            CallKind, CallTrace, CallTraceArena, CallTraceNode, SparsedTraceArena, TraceKind,
+        },
+    };
+    use semver::Version;
+    use std::{
+        fs,
+        num::NonZeroU64,
+        sync::{Arc, LazyLock},
+    };
     use tempfile::tempdir;
     use tokio::sync::{Mutex, MutexGuard};
 
     const SESSION_PRIVATE_KEY: &str =
         "0x59c6995e998f97a5a004497e5da3b5d2b2b66a87f064d39c44da0b6d6e4f8ff0";
+    const SESSION_ROOT_PRIVATE_KEY: &str =
+        "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
     const SESSION_ID_HEX: &str =
         "0x1111111111111111111111111111111111111111111111111111111111111111";
-    const SESSION_ROOT_ADDRESS: &str = "0x1111111111111111111111111111111111111111";
+    const SESSION_ROOT_ADDRESS: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
     static TEMPO_HOME_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    fn assert_missing_orphaned_block(error: &eyre::Report) {
+        let message = format!("{error:#}").to_ascii_lowercase();
+        assert!(
+            message.contains("failed to get block hash")
+                || message.contains("not found")
+                || message.contains("unknown block"),
+            "unexpected orphaned block lookup error: {error:#}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn script_fork_context_is_re_resolved_for_a_new_rpc() {
+        let (api_a, handle_a) = spawn(NodeConfig::test()).await;
+        let (api_b, handle_b) = spawn(NodeConfig::test()).await;
+        api_a.anvil_mine(Some(U256::ONE), None).await.unwrap();
+        api_b.anvil_mine(Some(U256::from(3)), None).await.unwrap();
+
+        let evm_opts = EvmOpts {
+            fork_url: Some(handle_a.http_endpoint()),
+            sender: handle_a.dev_accounts().next().unwrap(),
+            ..Default::default()
+        };
+        let mut config = ScriptConfig::<EthEvmNetwork>::new(
+            Config::default(),
+            evm_opts,
+            ExecutorBuilder::<EthEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let first = config.backend.fork().unwrap().unwrap();
+        assert_eq!(first.number(), 1);
+        assert_eq!(config.evm_opts.fork_block_number, None);
+        assert!(first.matches_request(&config.evm_opts));
+
+        config._get_runner(None, false, false).await.unwrap();
+
+        config.select_rpc(handle_b.http_endpoint()).await.unwrap();
+        let second = config.backend.fork().unwrap().unwrap();
+
+        assert_eq!(second.number(), 3);
+        assert_eq!(config.evm_opts.fork_block_number, None);
+        assert!(second.matches_request(&config.evm_opts));
+        assert_ne!(first, second);
+    }
+
+    #[cfg(feature = "monad")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn script_explicit_network_is_preserved_for_a_new_rpc() {
+        let (api_a, handle_a) = spawn(NodeConfig::test_monad()).await;
+        let (api_b, handle_b) = spawn(NodeConfig::test_monad()).await;
+        api_a.anvil_mine(Some(U256::ONE), None).await.unwrap();
+        api_b.anvil_mine(Some(U256::from(3)), None).await.unwrap();
+
+        let evm_opts = EvmOpts {
+            fork_url: Some(handle_a.http_endpoint()),
+            sender: handle_a.dev_accounts().next().unwrap(),
+            networks: NetworkConfigs::with_ethereum(),
+            ..Default::default()
+        };
+        let mut config = ScriptConfig::<EthEvmNetwork>::new(
+            Config::default(),
+            evm_opts,
+            ExecutorBuilder::<EthEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(config.evm_opts.networks, NetworkConfigs::with_ethereum());
+
+        config.select_rpc(handle_b.http_endpoint()).await.unwrap();
+        let second = config.backend.fork().unwrap().unwrap();
+
+        assert_eq!(second.number(), 3);
+        assert_eq!(second.context().network_profile, NetworkConfigs::with_monad());
+        assert_eq!(config.evm_opts.networks, NetworkConfigs::with_ethereum());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn script_explicit_fork_block_is_preserved_for_a_new_rpc() {
+        let (api_a, handle_a) = spawn(NodeConfig::test()).await;
+        let (api_b, handle_b) = spawn(NodeConfig::test()).await;
+        api_a.anvil_mine(Some(U256::from(2)), None).await.unwrap();
+        api_b.anvil_mine(Some(U256::from(4)), None).await.unwrap();
+
+        let evm_opts = EvmOpts {
+            fork_url: Some(handle_a.http_endpoint()),
+            fork_block_number: Some(1),
+            sender: handle_a.dev_accounts().next().unwrap(),
+            ..Default::default()
+        };
+        let mut config = ScriptConfig::<EthEvmNetwork>::new(
+            Config::default(),
+            evm_opts,
+            ExecutorBuilder::<EthEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        config._get_runner(None, false, false).await.unwrap();
+
+        config.select_rpc(handle_b.http_endpoint()).await.unwrap();
+        let context = config.backend.fork().unwrap().unwrap();
+
+        assert_eq!(context.number(), 1);
+        assert_eq!(config.evm_opts.fork_block_number, Some(1));
+        assert!(context.matches_request(&config.evm_opts));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn script_explicit_fork_block_can_equal_previous_latest() {
+        let (api_a, handle_a) = spawn(NodeConfig::test()).await;
+        let (api_b, handle_b) = spawn(NodeConfig::test()).await;
+        api_a.anvil_mine(Some(U256::ONE), None).await.unwrap();
+        api_b.anvil_mine(Some(U256::ONE), None).await.unwrap();
+
+        let evm_opts = EvmOpts {
+            fork_url: Some(handle_a.http_endpoint()),
+            sender: handle_a.dev_accounts().next().unwrap(),
+            ..Default::default()
+        };
+        let mut config = ScriptConfig::<EthEvmNetwork>::new(
+            Config::default(),
+            evm_opts,
+            ExecutorBuilder::<EthEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let latest = config.backend.fork().unwrap().unwrap();
+        assert_eq!(config.evm_opts.fork_block_number, None);
+        config._get_runner(None, false, false).await.unwrap();
+
+        config.select_rpc(handle_b.http_endpoint()).await.unwrap();
+        config.evm_opts.fork_block_number = Some(1);
+        config.select_backend().await.unwrap();
+        let explicit = config.backend.fork().unwrap().unwrap();
+
+        assert_eq!(explicit.number(), 1);
+        assert_eq!(config.evm_opts.fork_block_number, Some(1));
+        assert!(explicit.matches_request(&config.evm_opts));
+        assert_ne!(latest, explicit);
+
+        config._get_runner(None, false, false).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn script_fork_cache_distinguishes_same_height_contexts() {
+        let (api_a, handle_a) = spawn(NodeConfig::test()).await;
+        let (api_b, handle_b) = spawn(NodeConfig::test()).await;
+        let state_address = address!("0000000000000000000000000000000000001337");
+        let balance_a = U256::ONE;
+        let balance_b = U256::from(2);
+        api_a.anvil_set_balance(state_address, balance_a).await.unwrap();
+        api_b.anvil_set_balance(state_address, balance_b).await.unwrap();
+        let original_prevrandao = B256::with_last_byte(0x42);
+        api_a.anvil_set_next_block_prevrandao(original_prevrandao).await.unwrap();
+        api_a.anvil_mine(Some(U256::ONE), None).await.unwrap();
+        api_b.anvil_mine(Some(U256::ONE), None).await.unwrap();
+        let url_a = handle_a.http_endpoint();
+        let url_b = handle_b.http_endpoint();
+        let sender = handle_a.dev_accounts().next().unwrap();
+
+        let evm_opts = EvmOpts { fork_url: Some(url_a.clone()), sender, ..Default::default() };
+        let mut config = ScriptConfig::<EthEvmNetwork>::new(
+            Config::default(),
+            evm_opts,
+            ExecutorBuilder::<EthEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut runner_a = config._get_runner(None, false, false).await.unwrap();
+        assert_eq!(runner_a.executor.get_balance(state_address).unwrap(), balance_a);
+        let first_a = config.backend.fork().unwrap().unwrap();
+        let cache_a = runner_a.executor.backend().active_fork().unwrap().backend().data();
+        runner_a.executor.set_balance(state_address, U256::from(3)).unwrap();
+
+        config.select_rpc(url_b.clone()).await.unwrap();
+        let runner_b = config._get_runner(None, false, false).await.unwrap();
+        assert_eq!(runner_b.executor.get_balance(state_address).unwrap(), balance_b);
+        let context_b = config.backend.fork().unwrap().unwrap().clone();
+        assert_eq!(context_b.number(), 1);
+
+        config.select_rpc(url_a.clone()).await.unwrap();
+        let reused_a = config._get_runner(None, false, false).await.unwrap();
+        assert_eq!(reused_a.executor.get_balance(state_address).unwrap(), balance_a);
+        assert!(Arc::ptr_eq(
+            &cache_a,
+            &reused_a.executor.backend().active_fork().unwrap().backend().data()
+        ));
+        config.select_rpc(url_b.clone()).await.unwrap();
+
+        let provider_a = handle_a.http_provider();
+        provider_a
+            .raw_request::<_, ()>("anvil_reorg".into(), (1_u64, Vec::<serde_json::Value>::new()))
+            .await
+            .unwrap();
+        let replacement = provider_a.get_block_by_number(1.into()).await.unwrap().unwrap();
+        assert_eq!(replacement.header.number, first_a.number());
+        assert_ne!(replacement.header.hash, first_a.hash());
+        assert_ne!(replacement.header.mix_hash, Some(original_prevrandao));
+
+        config.select_rpc(url_a.clone()).await.unwrap();
+        let second_a = config.backend.fork().unwrap().unwrap();
+        assert_eq!(second_a.number(), first_a.number());
+        assert_eq!(second_a.hash(), replacement.header.hash);
+        assert_ne!(second_a.hash(), first_a.hash());
+
+        let runner = config._get_runner(None, false, false).await.unwrap();
+        assert_eq!(runner.executor.get_balance(state_address).unwrap(), balance_a);
+        assert_eq!(runner.executor.evm_env().block_env.prevrandao(), replacement.header.mix_hash);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn script_same_endpoint_keeps_backend_block() {
+        let (api, handle) = spawn(NodeConfig::test()).await;
+        api.anvil_mine(Some(U256::ONE), None).await.unwrap();
+        let url = handle.http_endpoint();
+        let evm_opts = EvmOpts {
+            fork_url: Some(url.clone()),
+            sender: handle.dev_accounts().next().unwrap(),
+            ..Default::default()
+        };
+        let mut config = ScriptConfig::<EthEvmNetwork>::new(
+            Config::default(),
+            evm_opts,
+            ExecutorBuilder::<EthEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let resolved = config.backend.fork().unwrap().unwrap();
+        config._get_runner(None, false, false).await.unwrap();
+
+        api.anvil_mine(Some(U256::ONE), None).await.unwrap();
+        config.select_rpc(url.clone()).await.unwrap();
+        let runner = config._get_runner(None, false, false).await.unwrap();
+
+        assert_eq!(config.backend.fork().unwrap().as_ref(), Some(&resolved));
+        assert_eq!(runner.executor.evm_env().block_env.number(), U256::ONE);
+        assert_eq!(config.evm_opts.fork_block_number, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn script_fork_changed_headers_replace_cached_backend() {
+        let (api, handle) = spawn(NodeConfig::test()).await;
+        api.anvil_mine(Some(U256::ONE), None).await.unwrap();
+        let url = handle.http_endpoint();
+        let evm_opts = EvmOpts {
+            fork_url: Some(url.clone()),
+            sender: handle.dev_accounts().next().unwrap(),
+            ..Default::default()
+        };
+        let mut config = ScriptConfig::<EthEvmNetwork>::new(
+            Config::default(),
+            evm_opts,
+            ExecutorBuilder::<EthEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        config._get_runner(None, false, false).await.unwrap();
+        let without_headers = config.backend.fork().unwrap().unwrap().clone();
+
+        config.evm_opts.fork_headers = Some(vec!["x-foundry-test: resolved-fork".to_string()]);
+        config.select_backend().await.unwrap();
+        let with_headers = config.backend.fork().unwrap().unwrap();
+        config._get_runner(None, false, false).await.unwrap();
+
+        assert_ne!(without_headers, with_headers);
+        assert!(with_headers.matches_request(&config.evm_opts));
+    }
+
+    async fn assert_same_url_fork_auth_change_re_resolves(
+        configure_initial: impl FnOnce(&mut EvmOpts),
+        configure_changed: impl FnOnce(&mut EvmOpts),
+    ) {
+        let (api, handle) = spawn(NodeConfig::test()).await;
+        let mut evm_opts = EvmOpts {
+            fork_url: Some(handle.http_endpoint()),
+            fork_block_number: Some(0),
+            networks: NetworkConfigs::with_ethereum(),
+            ..Default::default()
+        };
+        evm_opts.env.chain_id = Some(42);
+        configure_initial(&mut evm_opts);
+
+        let mut config = ScriptConfig::<EthEvmNetwork>::new(
+            Config::default(),
+            evm_opts,
+            ExecutorBuilder::<EthEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        config._get_runner(None, false, false).await.unwrap();
+        let first = config.backend.fork().unwrap().unwrap().clone();
+        let first_instance = first.context().instance_id.unwrap();
+
+        api.anvil_reset(None).await.unwrap();
+        assert_ne!(api.instance_id(), first_instance);
+        configure_changed(&mut config.evm_opts);
+
+        config.select_backend().await.unwrap();
+        let second = config.backend.fork().unwrap().unwrap();
+        assert_ne!(second.context().instance_id, Some(first_instance));
+        assert_ne!(second, first);
+        assert_eq!(config.evm_opts.fork_block_number, Some(0));
+        assert_eq!(config.evm_opts.networks, NetworkConfigs::with_ethereum());
+        assert_eq!(config.evm_opts.env.chain_id, Some(42));
+
+        config._get_runner(None, false, false).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn script_same_url_rpc_headers_change_adopts_new_fork_identity() {
+        assert_same_url_fork_auth_change_re_resolves(
+            |evm_opts| evm_opts.rpc_headers = Some(vec!["x-fork-source: first".to_string()]),
+            |evm_opts| evm_opts.rpc_headers = Some(vec!["x-fork-source: second".to_string()]),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn script_same_url_jwt_change_adopts_new_fork_identity() {
+        const FIRST_JWT: &str = "5c43996d0d150a81f06ae452fce38120d97a4156650aec7487b3384bfe32edae";
+        const SECOND_JWT: &str = "cabee703106087906e50f3e75a6ddbab60809f980511d1d1548d449d52220795";
+
+        assert_same_url_fork_auth_change_re_resolves(
+            |evm_opts| evm_opts.rpc_jwt = Some(FIRST_JWT.to_string()),
+            |evm_opts| evm_opts.rpc_jwt = Some(SECOND_JWT.to_string()),
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn script_runner_env_preserves_prepared_fork_after_reorg() {
+        let (api, handle) = spawn(NodeConfig::test()).await;
+        let prevrandao = B256::with_last_byte(0x42);
+        api.anvil_set_next_block_prevrandao(prevrandao).await.unwrap();
+        api.anvil_mine(Some(U256::ONE), None).await.unwrap();
+
+        let evm_opts = EvmOpts {
+            fork_url: Some(handle.http_endpoint()),
+            sender: handle.dev_accounts().next().unwrap(),
+            ..Default::default()
+        };
+        let mut config = ScriptConfig::<EthEvmNetwork>::new(
+            Config::default(),
+            evm_opts,
+            ExecutorBuilder::<EthEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            config
+                .backend
+                .can_use_create2_deployer(config.evm_opts.create2_deployer)
+                .await
+                .unwrap()
+        );
+        config._get_runner(None, false, false).await.unwrap();
+
+        let provider = handle.http_provider();
+        let pinned = config.backend.fork().unwrap().unwrap();
+        provider
+            .raw_request::<_, ()>("anvil_reorg".into(), (1_u64, Vec::<serde_json::Value>::new()))
+            .await
+            .unwrap();
+        let replacement = provider.get_block_by_number(1.into()).await.unwrap().unwrap();
+        assert_ne!(replacement.header.hash, pinned.hash());
+        assert_ne!(replacement.header.mix_hash, Some(prevrandao));
+
+        // Reusing the prepared environment must not adopt the replacement block header.
+        config.select_rpc(handle.http_endpoint()).await.unwrap();
+        match config._get_runner(None, false, false).await {
+            Ok(runner) => {
+                assert_eq!(runner.executor.evm_env().block_env.prevrandao(), Some(prevrandao));
+            }
+            Err(error) => assert_missing_orphaned_block(&error),
+        }
+        assert_eq!(config.backend.fork().unwrap().as_ref(), Some(&pinned));
+    }
+
+    #[test]
+    fn script_trace_requirements_honor_tracing_verbosity() {
+        let mut config = Config::default();
+        config.tracing.verbosity = 5;
+
+        let tracing = script_trace_requirements(&config, false).into_config().unwrap();
+        assert!(tracing.record_state_diff);
+    }
+
+    #[test]
+    fn created_contracts_include_successful_creator_code_ancestry() {
+        let root = Address::repeat_byte(0x11);
+        let implementation = Address::repeat_byte(0x22);
+        let helper = Address::repeat_byte(0x33);
+        let created = Address::repeat_byte(0x44);
+        let init_code = Bytes::from_static(&[0x60, 0x00]);
+        let mut arena = CallTraceArena::default();
+        arena.nodes_mut()[0].trace =
+            CallTrace { success: true, address: root, kind: CallKind::Call, ..Default::default() };
+        arena.nodes_mut().extend([
+            CallTraceNode {
+                parent: Some(0),
+                idx: 1,
+                trace: CallTrace {
+                    success: true,
+                    address: implementation,
+                    kind: CallKind::DelegateCall,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            CallTraceNode {
+                parent: Some(1),
+                idx: 2,
+                trace: CallTrace {
+                    success: true,
+                    address: helper,
+                    kind: CallKind::Call,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            CallTraceNode {
+                parent: Some(2),
+                idx: 3,
+                trace: CallTrace {
+                    success: true,
+                    address: created,
+                    kind: CallKind::Create2,
+                    data: init_code.clone(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ]);
+        let result = ScriptResult::<Ethereum> {
+            traces: vec![(
+                TraceKind::Execution,
+                SparsedTraceArena {
+                    arena,
+                    ignored: Default::default(),
+                    diagnostics: Default::default(),
+                    debug_steps: None,
+                },
+            )],
+            ..Default::default()
+        };
+
+        let contracts = result.get_created_contracts(&ContractsByArtifact::default());
+        assert_eq!(contracts.len(), 1);
+        assert_eq!(contracts[0].address, created);
+        assert_eq!(contracts[0].init_code, init_code);
+        assert_eq!(contracts[0].creator_code_addresses, [helper, implementation, root]);
+    }
+
+    #[test]
+    fn created_contracts_exclude_creations_rolled_back_by_an_ancestor() {
+        let mut arena = CallTraceArena::default();
+        arena.nodes_mut()[0].trace = CallTrace { success: true, ..Default::default() };
+        arena.nodes_mut().extend([
+            CallTraceNode {
+                parent: Some(0),
+                idx: 1,
+                trace: CallTrace { success: false, kind: CallKind::Call, ..Default::default() },
+                ..Default::default()
+            },
+            CallTraceNode {
+                parent: Some(1),
+                idx: 2,
+                trace: CallTrace {
+                    success: true,
+                    kind: CallKind::Create,
+                    data: Bytes::from_static(&[0x60, 0x00]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ]);
+        let result = ScriptResult::<Ethereum> {
+            traces: vec![(
+                TraceKind::Execution,
+                SparsedTraceArena {
+                    arena,
+                    ignored: Default::default(),
+                    diagnostics: Default::default(),
+                    debug_steps: None,
+                },
+            )],
+            ..Default::default()
+        };
+
+        assert!(result.get_created_contracts(&ContractsByArtifact::default()).is_empty());
+    }
 
     fn active_session_entry(
         session_id: B256,
         root_account: Address,
         chain_id: u64,
     ) -> SessionEntry {
-        let key = foundry_wallets::utils::create_private_key_signer(SESSION_PRIVATE_KEY).unwrap();
-        SessionEntry {
+        let foundry_wallets::WalletSigner::Local(root) =
+            foundry_wallets::utils::create_private_key_signer(SESSION_ROOT_PRIVATE_KEY).unwrap()
+        else {
+            unreachable!("a raw private key always creates a local signer")
+        };
+        assert_eq!(root.address(), root_account);
+        let key = GeneratedSessionKey::from_private_key(SESSION_PRIVATE_KEY).unwrap();
+        let prepared = SessionAuthorizationRequest {
             session_id,
             root_account,
             chain_id,
             key_address: key.address(),
-            expiry: u64::MAX,
-            scope: None,
-            limits: None,
-            status: SessionStatus::Active,
-            key: Some(SessionKeyMaterial {
-                key_type: KeyType::Secp256k1,
-                key: SESSION_PRIVATE_KEY.to_string(),
-                key_authorization: None,
-            }),
+            expiry: NonZeroU64::new(u64::MAX).unwrap(),
+            scope: vec![tempo_primitives::transaction::CallScope {
+                target: Address::repeat_byte(0xaa),
+                selector_rules: vec![],
+            }],
+            spend_limits: vec![],
         }
+        .prepare(0)
+        .unwrap();
+        let signature = root.sign_hash_sync(&prepared.authorization.signature_hash()).unwrap();
+        let authorization = prepared
+            .authorization
+            .clone()
+            .into_signed(tempo_primitives::transaction::PrimitiveSignature::Secp256k1(signature));
+        prepared.into_active_entry(key, &authorization).unwrap()
     }
 
     struct TempoHomeGuard {
@@ -1057,6 +2027,257 @@ mod tests {
     }
 
     #[test]
+    fn short_hex_sig_is_resolved_as_function_name() {
+        let abi = JsonAbi::parse(["function fade()", "function run()"]).unwrap();
+        let method = |sig: &str| {
+            ScriptArgs::parse_from(["foundry-cli", "Contract.sol", "--sig", sig])
+                .get_method_and_calldata(&abi)
+        };
+
+        let fade = abi.function("fade").unwrap()[0].clone();
+        let (func, calldata) = method("fade").unwrap();
+        assert_eq!(func, fade);
+        assert_eq!(calldata, Bytes::from(fade.selector().to_vec()));
+
+        for sig in ["", "0x12"] {
+            assert_eq!(
+                method(sig).unwrap_err().to_string(),
+                format!("Function `{sig}` not found in the ABI")
+            );
+        }
+
+        // Hex with a full selector is still raw calldata.
+        let run = abi.function("run").unwrap()[0].clone();
+        let (func, calldata) = method(&hex::encode(run.selector())).unwrap();
+        assert_eq!(func, run);
+        assert_eq!(calldata, Bytes::from(run.selector().to_vec()));
+    }
+
+    #[test]
+    fn parses_confirmations() {
+        let args = ScriptArgs::parse_from(["foundry-cli", "Contract.sol"]);
+        assert_eq!(args.confirmations, DEFAULT_CONFIRMATIONS);
+
+        let args = ScriptArgs::parse_from(["foundry-cli", "Contract.sol", "--confirmations", "6"]);
+        assert_eq!(args.confirmations, 6);
+
+        let err =
+            ScriptArgs::try_parse_from(["foundry-cli", "Contract.sol", "--confirmations", "0"])
+                .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn verify_external_requires_verify() {
+        let err = ScriptArgs::try_parse_from(["foundry-cli", "Contract.sol", "--verify-external"])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+
+        let args = ScriptArgs::try_parse_from([
+            "foundry-cli",
+            "Contract.sol",
+            "--broadcast",
+            "--verify",
+            "--verify-external",
+        ])
+        .unwrap();
+        assert!(args.verify_external);
+    }
+
+    #[test]
+    fn verify_external_requires_simulation_and_online_mode() {
+        for conflicting_arg in ["--skip-simulation", "--offline"] {
+            let err = ScriptArgs::try_parse_from([
+                "foundry-cli",
+                "Contract.sol",
+                "--broadcast",
+                "--verify",
+                "--verify-external",
+                conflicting_arg,
+            ])
+            .unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn rejects_max_sender_nonce() {
+        let max_valid_nonce = (u64::MAX - 1).to_string();
+        let args = ScriptArgs::try_parse_from([
+            "foundry-cli",
+            "Contract.sol",
+            "--sender-nonce",
+            &max_valid_nonce,
+        ])
+        .unwrap();
+        assert_eq!(args.sender_nonce, Some(u64::MAX - 1));
+
+        let max_nonce = u64::MAX.to_string();
+        let err = ScriptArgs::try_parse_from([
+            "foundry-cli",
+            "Contract.sol",
+            "--sender-nonce",
+            &max_nonce,
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_sender_fork_does_not_read_nonce_from_replacement_block() {
+        let (_api, handle) = spawn(NodeConfig::test()).await;
+        let accounts = handle.dev_wallets().collect::<Vec<_>>();
+        let original_sender = accounts[0].address();
+        let replacement_sender = accounts[1].address();
+        let provider = handle.http_provider();
+        let tx = TransactionRequest::default()
+            .from(replacement_sender)
+            .to(original_sender)
+            .value(U256::ONE);
+        provider.send_transaction(tx.into()).await.unwrap().get_receipt().await.unwrap();
+
+        let evm_opts = EvmOpts {
+            fork_url: Some(handle.http_endpoint()),
+            sender: original_sender,
+            ..Default::default()
+        };
+        let mut config = ScriptConfig::<EthEvmNetwork>::new(
+            Config::default(),
+            evm_opts,
+            ExecutorBuilder::<EthEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let resolved = config.backend.fork().unwrap().unwrap();
+        assert_eq!(config.evm_opts.fork_block_number, None);
+        assert_eq!(config.sender_nonce, 0);
+
+        provider
+            .raw_request::<_, ()>("anvil_reorg".into(), (1_u64, Vec::<serde_json::Value>::new()))
+            .await
+            .unwrap();
+        assert_eq!(provider.get_transaction_count(replacement_sender).number(1).await.unwrap(), 0);
+
+        match config.update_sender(replacement_sender).await {
+            Ok(()) => assert_eq!(config.sender_nonce, 1),
+            Err(error) => assert_missing_orphaned_block(&error),
+        }
+        assert_eq!(config.backend.fork().unwrap().as_ref(), Some(&resolved));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sender_nonce_override_does_not_refresh_fork() {
+        let (_api, handle) = spawn(NodeConfig::test()).await;
+        let sender = handle.dev_accounts().next().unwrap();
+        let evm_opts =
+            EvmOpts { fork_url: Some(handle.http_endpoint()), sender, ..Default::default() };
+        let mut config = ScriptConfig::<EthEvmNetwork>::new(
+            Config::default(),
+            evm_opts,
+            ExecutorBuilder::<EthEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            Some(7),
+        )
+        .await
+        .unwrap();
+
+        config.evm_opts.set_fork_url("http://127.0.0.1:1".to_string());
+        config.update_sender(Address::with_last_byte(0x42)).await.unwrap();
+        assert_eq!(config.sender_nonce, 7);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[cfg(feature = "monad")]
+    async fn script_runner_preserves_nested_fork_source_chain() {
+        let (_origin_api, origin_handle) = spawn(
+            NodeConfig::test_monad()
+                .with_chain_id(Some(NamedChain::MonadTestnet as u64))
+                .with_hardfork(Some(foundry_evm::hardforks::MonadHardfork::MonadNine.into())),
+        )
+        .await;
+        let (_fork_api, fork_handle) = spawn(
+            NodeConfig::test_monad()
+                .with_chain_id(Some(NamedChain::Mainnet as u64))
+                .with_no_storage_caching(true)
+                .with_eth_rpc_url(Some(origin_handle.http_endpoint()))
+                .with_fork_block_number(Some(0u64)),
+        )
+        .await;
+        let mut evm_opts =
+            EvmOpts { fork_url: Some(fork_handle.http_endpoint()), ..Default::default() };
+        evm_opts.infer_network_from_fork().await.unwrap();
+        let config = Config { networks: evm_opts.networks, ..Default::default() };
+        let mut script = ScriptConfig::<MonadEvmNetwork>::new(
+            config,
+            evm_opts,
+            ExecutorBuilder::<MonadEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let _runner = script._get_runner(None, false, false).await.unwrap();
+
+        assert_eq!(script.source_chain_id, Some(NamedChain::MonadTestnet as u64));
+        assert_eq!(
+            script.hardfork,
+            Some(FoundryHardfork::Monad(foundry_evm::hardforks::MonadHardfork::MonadNine))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tempo_runner_fee_charge_matches_execution_context() {
+        let (_api, handle) = spawn(NodeConfig::test_tempo()).await;
+        let networks = NetworkConfigs::with_tempo();
+        let evm_opts = EvmOpts {
+            fork_url: Some(handle.http_endpoint()),
+            sender: handle.dev_accounts().next().unwrap(),
+            networks,
+            ..Default::default()
+        };
+        let config = Config { networks, ..Default::default() };
+        let mut script = ScriptConfig::<TempoEvmNetwork>::new(
+            config,
+            evm_opts,
+            ExecutorBuilder::<TempoEvmNetwork>::new(),
+            false,
+            TempoOpts::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let rpc_runner = script._get_runner(None, false, false).await.unwrap();
+        assert!(!rpc_runner.executor.evm_env().cfg_env.disable_fee_charge);
+
+        let target = ArtifactId {
+            path: PathBuf::from("Script.json"),
+            name: "Script".to_string(),
+            source: PathBuf::from("Script.sol"),
+            version: Version::new(0, 8, 30),
+            build_id: String::new(),
+            profile: "default".to_string(),
+        };
+        let synthetic_runner = script
+            .get_runner_with_cheatcodes(
+                ContractsByArtifact::default(),
+                Wallets::new(Default::default(), None),
+                false,
+                target,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(synthetic_runner.executor.evm_env().cfg_env.disable_fee_charge);
+    }
+
+    #[test]
     fn can_parse_shared_tempo_opts() {
         let args = ScriptArgs::parse_from([
             "foundry-cli",
@@ -1094,7 +2315,7 @@ mod tests {
         let args =
             ScriptArgs::parse_from(["foundry-cli", "Contract.sol", "--tempo.nonce-key", "1"]);
 
-        assert_eq!(args.tempo.nonce_key, Some(U256::from(1)));
+        assert_eq!(args.tempo.nonce_key, Some(U256::ONE));
     }
 
     #[test]
@@ -1106,13 +2327,13 @@ mod tests {
             SESSION_ID_HEX,
         ]);
 
-        assert_eq!(args.tempo.session, Some(B256::from([0x11; 32])),);
+        assert_eq!(args.tempo.session, Some(B256::repeat_byte(0x11)),);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn tempo_session_sets_script_sender_to_root_account() {
         let temp = tempdir().unwrap();
-        let session_id = B256::from([0x22; 32]);
+        let session_id = B256::repeat_byte(0x22);
         let root = session_root();
         let chain_id = foundry_common::DEV_CHAIN_ID;
 
@@ -1131,14 +2352,21 @@ mod tests {
             ..Default::default()
         };
 
-        let state = args.preprocess::<TempoEvmNetwork>(Config::default(), evm_opts).await.unwrap();
+        let state = args
+            .preprocess::<TempoEvmNetwork>(
+                Config::default(),
+                evm_opts,
+                ExecutorBuilder::<TempoEvmNetwork>::new(),
+            )
+            .await
+            .unwrap();
         assert_eq!(state.script_config.evm_opts.sender, root);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn tempo_session_resume_multi_defers_session_sender_until_reexecution() {
         let temp = tempdir().unwrap();
-        let session_id = B256::from([0x55; 32]);
+        let session_id = B256::repeat_byte(0x55);
         let root = session_root();
         let chain_id = 4217;
 
@@ -1155,14 +2383,21 @@ mod tests {
         ]);
         let evm_opts = EvmOpts { networks: NetworkConfigs::with_tempo(), ..Default::default() };
 
-        let state = args.preprocess::<TempoEvmNetwork>(Config::default(), evm_opts).await.unwrap();
+        let state = args
+            .preprocess::<TempoEvmNetwork>(
+                Config::default(),
+                evm_opts,
+                ExecutorBuilder::<TempoEvmNetwork>::new(),
+            )
+            .await
+            .unwrap();
         assert_ne!(state.script_config.evm_opts.sender, root);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn tempo_session_resume_defers_session_sender_until_reexecution() {
         let temp = tempdir().unwrap();
-        let session_id = B256::from([0x77; 32]);
+        let session_id = B256::repeat_byte(0x77);
         let root = session_root();
         let chain_id = 4217;
 
@@ -1178,14 +2413,21 @@ mod tests {
         ]);
         let evm_opts = EvmOpts { networks: NetworkConfigs::with_tempo(), ..Default::default() };
 
-        let state = args.preprocess::<TempoEvmNetwork>(Config::default(), evm_opts).await.unwrap();
+        let state = args
+            .preprocess::<TempoEvmNetwork>(
+                Config::default(),
+                evm_opts,
+                ExecutorBuilder::<TempoEvmNetwork>::new(),
+            )
+            .await
+            .unwrap();
         assert_ne!(state.script_config.evm_opts.sender, root);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn tempo_session_non_resume_multi_sets_sender_without_chain_validation() {
         let temp = tempdir().unwrap();
-        let session_id = B256::from([0x66; 32]);
+        let session_id = B256::repeat_byte(0x66);
         let root = session_root();
         let chain_id = 4217;
 
@@ -1201,14 +2443,21 @@ mod tests {
         ]);
         let evm_opts = EvmOpts { networks: NetworkConfigs::with_tempo(), ..Default::default() };
 
-        let state = args.preprocess::<TempoEvmNetwork>(Config::default(), evm_opts).await.unwrap();
+        let state = args
+            .preprocess::<TempoEvmNetwork>(
+                Config::default(),
+                evm_opts,
+                ExecutorBuilder::<TempoEvmNetwork>::new(),
+            )
+            .await
+            .unwrap();
         assert_eq!(state.script_config.evm_opts.sender, root);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn tempo_session_initial_broadcast_sets_sender_without_chain_validation() {
         let temp = tempdir().unwrap();
-        let session_id = B256::from([0x88; 32]);
+        let session_id = B256::repeat_byte(0x88);
         let root = session_root();
         let chain_id = 4217;
 
@@ -1224,7 +2473,14 @@ mod tests {
         ]);
         let evm_opts = EvmOpts { networks: NetworkConfigs::with_tempo(), ..Default::default() };
 
-        let state = args.preprocess::<TempoEvmNetwork>(Config::default(), evm_opts).await.unwrap();
+        let state = args
+            .preprocess::<TempoEvmNetwork>(
+                Config::default(),
+                evm_opts,
+                ExecutorBuilder::<TempoEvmNetwork>::new(),
+            )
+            .await
+            .unwrap();
         assert_eq!(state.script_config.evm_opts.sender, root);
     }
 
@@ -1298,15 +2554,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tempo_options_preserve_explicit_script_network() {
+        let temp = tempdir().unwrap();
+        let _guard = TempoHomeGuard::set(temp.path()).await;
+        for options in [
+            vec!["--tempo.fee-token", "0x20c0000000000000000000000000000000000000"],
+            vec![
+                "--tempo.session",
+                "0x4444444444444444444444444444444444444444444444444444444444444444",
+            ],
+        ] {
+            let args =
+                ScriptArgs::parse_from(["foundry-cli", "Contract.sol"].into_iter().chain(options));
+            for (networks, name) in [
+                (NetworkConfigs::with_ethereum(), "ethereum"),
+                (NetworkConfigs::with_celo(), "celo"),
+                #[cfg(feature = "base")]
+                (NetworkConfigs::with_base(), "base"),
+            ] {
+                let evm_opts = EvmOpts { networks, ..Default::default() };
+                let err = args.resolved_evm_opts(Config::default(), evm_opts).await.unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!("Tempo transaction options conflict with configured network `{name}`")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn tempo_session_env_selects_tempo_network() {
         let temp = tempdir().unwrap();
         let _guard = TempoHomeGuard::set(temp.path()).await;
-        let session_id = B256::from([0x44; 32]);
+        let session_id = B256::repeat_byte(0x44);
         // SAFETY: serialized by TempoHomeGuard.
         unsafe { std::env::set_var(TEMPO_SESSION_ID_ENV, format!("{session_id:?}")) };
 
         let args = ScriptArgs::parse_from(["foundry-cli", "Contract.sol"]);
-        let (_, evm_opts) = args.resolved_evm_opts().await.unwrap();
+        let (config, evm_opts) = args.load_config_and_evm_opts().unwrap();
+        let (_, evm_opts) = args.resolved_evm_opts(config, evm_opts).await.unwrap();
 
         assert!(evm_opts.networks.is_tempo());
     }
@@ -1314,7 +2600,7 @@ mod tests {
     #[tokio::test]
     async fn tempo_session_rejects_explicit_script_wallet_signer() {
         let temp = tempdir().unwrap();
-        let session_id = B256::from([0x33; 32]);
+        let session_id = B256::repeat_byte(0x33);
         let root = session_root();
         let chain_id = foundry_common::DEV_CHAIN_ID;
 
@@ -1335,7 +2621,14 @@ mod tests {
             ..Default::default()
         };
 
-        let err = match args.preprocess::<TempoEvmNetwork>(Config::default(), evm_opts).await {
+        let err = match args
+            .preprocess::<TempoEvmNetwork>(
+                Config::default(),
+                evm_opts,
+                ExecutorBuilder::<TempoEvmNetwork>::new(),
+            )
+            .await
+        {
             Ok(_) => panic!("expected --tempo.session with --private-key to fail"),
             Err(err) => err,
         };
@@ -1444,6 +2737,46 @@ mod tests {
         // The CLI flag must land in evm_opts so that the size_limits computation in run() picks
         // it up via `.evm_opts.env.code_size_limit.or(config.code_size_limit)`.
         assert_eq!(args.evm.env.code_size_limit, Some(2147483647));
+    }
+
+    #[test]
+    #[cfg(feature = "monad")]
+    fn contract_size_limits_use_resolved_monad_network() {
+        let args =
+            ScriptArgs::parse_from(["foundry-cli", "script", "script/Test.s.sol:TestScript"]);
+        let evm_opts = EvmOpts { networks: NetworkConfigs::with_monad(), ..Default::default() };
+
+        let limits =
+            args.contract_size_limits::<MonadEvmNetwork>(&Config::default(), &evm_opts, None);
+
+        assert!(limits.runtime > ContractSizeLimits::default().runtime);
+        assert!(limits.initcode > ContractSizeLimits::default().initcode);
+    }
+
+    #[test]
+    #[cfg(feature = "monad")]
+    fn contract_size_limits_prefer_cli_then_config_over_network() {
+        let args = ScriptArgs::parse_from([
+            "foundry-cli",
+            "script",
+            "script/Test.s.sol:TestScript",
+            "--code-size-limit",
+            "64",
+        ]);
+        let mut config = Config { code_size_limit: Some(128), ..Default::default() };
+        let evm_opts = EvmOpts { networks: NetworkConfigs::with_monad(), ..Default::default() };
+        assert_eq!(
+            args.contract_size_limits::<MonadEvmNetwork>(&config, &evm_opts, None),
+            ContractSizeLimits::with_runtime_limit(64)
+        );
+
+        let args =
+            ScriptArgs::parse_from(["foundry-cli", "script", "script/Test.s.sol:TestScript"]);
+        config.code_size_limit = Some(128);
+        assert_eq!(
+            args.contract_size_limits::<MonadEvmNetwork>(&config, &evm_opts, None),
+            ContractSizeLimits::with_runtime_limit(128)
+        );
     }
 
     #[test]
@@ -1652,5 +2985,45 @@ mod tests {
         ]);
         // priority (200) > max_fee (100) — broadcast should reject this at runtime
         assert!(args.priority_gas_price.unwrap() > args.with_gas_price.unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_sender_takes_precedence_over_sole_private_key() {
+        let temp = tempdir().unwrap();
+        let _guard = TempoHomeGuard::set(temp.path()).await;
+
+        let private_key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let key_address = address!("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
+        let sender = address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
+
+        let args = ScriptArgs::parse_from([
+            "foundry-cli",
+            "Contract.sol",
+            "--private-key",
+            private_key,
+            "--sender",
+            &sender.to_string(),
+        ]);
+        let state = args
+            .preprocess::<EthEvmNetwork>(
+                Config::default(),
+                EvmOpts { sender, ..Default::default() },
+                ExecutorBuilder::<EthEvmNetwork>::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.script_config.evm_opts.sender, sender);
+
+        let args =
+            ScriptArgs::parse_from(["foundry-cli", "Contract.sol", "--private-key", private_key]);
+        let state = args
+            .preprocess::<EthEvmNetwork>(
+                Config::default(),
+                EvmOpts::default(),
+                ExecutorBuilder::<EthEvmNetwork>::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.script_config.evm_opts.sender, key_address);
     }
 }

@@ -1,6 +1,7 @@
 use alloy_dyn_abi::{DynSolValue, JsonAbiExt};
 use alloy_json_abi::JsonAbi;
-use alloy_primitives::{U256, hex};
+use alloy_primitives::{Address, B256, U256, bytes, hex, keccak256};
+use anvil::{NodeConfig, spawn};
 use foundry_config::fs_permissions::PathPermission;
 use foundry_evm::fuzz::BaseCounterExample;
 use foundry_test_utils::{TestCommand, forgetest_init, str};
@@ -12,18 +13,27 @@ const DEFAULT_SENDER: &str = "0x0000000000000000000000000000000000000001";
 const DEFAULT_TEST_TARGET: &str = "0x7FA9385bE102ac3EAc297483Dd6233D62b3e1496";
 
 fn find_first_json(root: &std::path::Path) -> std::path::PathBuf {
+    find_json_files(root)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("no json corpus entry under {}", root.display()))
+}
+
+fn find_json_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut dirs = vec![root.to_path_buf()];
+    let mut files = Vec::new();
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 dirs.push(path);
             } else if path.extension().is_some_and(|extension| extension == "json") {
-                return path;
+                files.push(path);
             }
         }
     }
-    panic!("no json corpus entry under {}", root.display());
+    files.sort();
+    files
 }
 
 fn artifact_abi(root: &Path, artifact: &str) -> JsonAbi {
@@ -34,12 +44,12 @@ fn artifact_abi(root: &Path, artifact: &str) -> JsonAbi {
 
 fn calldata_for(abi: &JsonAbi, function_name: &str, arg: u64) -> String {
     let function = abi.functions().find(|function| function.name == function_name).unwrap();
-    format!("0x{}{:064x}", hex::encode(function.selector()), arg)
+    format!("{:#x}{:064x}", function.selector(), arg)
 }
 
 fn calldata_for_args(abi: &JsonAbi, function_name: &str, args: &[DynSolValue]) -> String {
     let function = abi.functions().find(|function| function.name == function_name).unwrap();
-    format!("0x{}", hex::encode(function.abi_encode_input(args).unwrap()))
+    hex::encode_prefixed(function.abi_encode_input(args).unwrap())
 }
 
 fn output_calldata_args(
@@ -132,7 +142,8 @@ fn showmap_edge_ids(root: &Path) -> BTreeSet<String> {
     edges
 }
 
-forgetest_init!(test_can_scrape_bytecode, |prj, cmd| {
+#[forgetest_init]
+fn test_can_scrape_bytecode(prj: _, cmd: _) {
     prj.update_config(|config| config.optimizer = Some(true));
     prj.add_source(
         "FuzzerDict.sol",
@@ -183,10 +194,17 @@ contract FuzzerDictTest is Test {
     // Test that storage address is used as fuzzed input, causing test to fail.
     cmd.forge_fuse()
         .args(["test", "--fuzz-seed", "119", "--mt", "testStorageOwner"])
-        .assert_failure();
-});
+        .assert_failure().stdout_eq(str![[r#"
+...
+Ran 1 test for test/FuzzerDictTest.t.sol:FuzzerDictTest
+[FAIL: assertion failed; counterexample: calldata=0x5f9789a200000000000000000000000000000000000000000000000000000000000000c8 args=[0x00000000000000000000000000000000000000C8]] testStorageOwner(address) (runs: [..], [AVG_GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
 
-forgetest_init!(forge_fuzz_run_skips_unit_tests, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_run_skips_unit_tests(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzRun.t.sol",
         r#"
@@ -216,9 +234,10 @@ Suite result: ok. 1 passed; 0 failed; 1 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 1 skipped (2 total tests)
 
 "#]]);
-});
+}
 
-forgetest_init!(does_not_evaluate_unused_fuzz_fixtures_for_unit_test_filter, |prj, cmd| {
+#[forgetest_init]
+fn does_not_evaluate_unused_fuzz_fixtures_for_unit_test_filter(prj: _, cmd: _) {
     let marker = prj.root().join("fixture-called.txt");
     prj.update_config(|config| config.fs_permissions.add(PathPermission::write(prj.root())));
     prj.add_test(
@@ -254,9 +273,10 @@ contract UnusedFuzzFixturesTest {
     cmd.forge_fuse();
     cmd.args(["test", "--match-test", "testFuzzUsesFixture", "-q"]).assert_success();
     assert!(marker.exists(), "fuzz run did not evaluate fuzz fixture");
-});
+}
 
-forgetest_init!(forge_fuzz_skips_unit_only_failing_setup, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_skips_unit_only_failing_setup(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzUnitOnly.t.sol",
         r#"
@@ -281,9 +301,10 @@ contract ForgeFuzzUnitOnlyTest is Test {
         cmd.forge_fuse().args(["fuzz", "replay", "--mc", "ForgeFuzzUnitOnlyTest"]).assert_success();
     let stdout = String::from_utf8(replay.get_output().stdout.clone()).unwrap();
     assert!(!stdout.contains("setUp should not run"), "{stdout}");
-});
+}
 
-forgetest_init!(forge_fuzz_replay_reports_missing_corpus, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_replay_reports_missing_corpus(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzReplay.t.sol",
         r#"
@@ -314,15 +335,529 @@ Ran 1 test suite [ELAPSED]: 0 tests passed, 0 failed, 2 skipped (2 total tests)
 
 "#
     ]]);
-});
+}
 
-forgetest_init!(forge_fuzz_replay_rejects_watch, |_prj, cmd| {
+#[forgetest_init]
+fn overloaded_fuzz_tests_use_distinct_paths(prj: _, cmd: _) {
+    let corpus_root = prj.root().join("overloaded-corpus");
+    prj.update_config(|config| {
+        config.fuzz.runs = 1;
+        config.fuzz.seed = Some(U256::ONE);
+        config.fuzz.corpus.corpus_dir = Some(corpus_root.clone());
+    });
+    prj.add_test(
+        "OverloadedFuzz.t.sol",
+        r#"
+contract OverloadedFuzzTest {
+    function testFuzz_collision(address) external pure {
+        revert("ADDRESS_BUG");
+    }
+
+    function testFuzz_collision(uint256) external pure {
+        revert("UINT_BUG");
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mc", "OverloadedFuzzTest", "-j1"]).assert_failure();
+
+    let failure_root = prj.root().join("cache/fuzz/failures/OverloadedFuzzTest");
+    let address_name = format!(
+        "testFuzz_collision-{}",
+        hex::encode(&keccak256("testFuzz_collision(address)")[..4])
+    );
+    let uint_name = format!(
+        "testFuzz_collision-{}",
+        hex::encode(&keccak256("testFuzz_collision(uint256)")[..4])
+    );
+    let address_failure = failure_root.join(&address_name);
+    let uint_failure = failure_root.join(&uint_name);
+    assert!(address_failure.exists());
+    assert!(uint_failure.exists());
+    assert!(!failure_root.join("testFuzz_collision").exists());
+    assert!(corpus_root.join("OverloadedFuzzTest").join(&address_name).exists());
+    assert!(corpus_root.join("OverloadedFuzzTest").join(&uint_name).exists());
+
+    let address_corpus = corpus_root.join("OverloadedFuzzTest").join(&address_name);
+    let legacy_corpus = corpus_root.join("OverloadedFuzzTest/testFuzz_collision");
+    std::fs::rename(&address_corpus, &legacy_corpus).unwrap();
+
+    let legacy_showmap_root = prj.root().join("legacy-showmap");
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--mc",
+            "OverloadedFuzzTest",
+            "--mt",
+            r"^testFuzz_collision\(address\)$",
+            "--showmap-out",
+            "legacy-showmap",
+            "--showmap-trial",
+            "legacy",
+            "-j1",
+        ])
+        .assert_success();
+    let showmap_prefix = "replay__test_OverloadedFuzz.t.sol_OverloadedFuzzTest__";
+    assert!(
+        legacy_showmap_root.join(format!("{showmap_prefix}{address_name}/legacy.txt")).exists()
+    );
+
+    let override_corpus = prj.root().join("override-corpus/OverloadedFuzzTest/testFuzz_collision");
+    std::fs::create_dir_all(override_corpus.parent().unwrap()).unwrap();
+    std::fs::rename(&legacy_corpus, &override_corpus).unwrap();
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--mc",
+            "OverloadedFuzzTest",
+            "--mt",
+            r"^testFuzz_collision\(address\)$",
+            "--showmap-out",
+            "override-showmap",
+            "--showmap-corpus-dir",
+            "override-corpus",
+            "--showmap-trial",
+            "override",
+            "-j1",
+        ])
+        .assert_success();
+    assert!(
+        prj.root()
+            .join("override-showmap")
+            .join(format!("{showmap_prefix}{address_name}/override.txt"))
+            .exists()
+    );
+    std::fs::rename(&override_corpus, &legacy_corpus).unwrap();
+
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--mc",
+            "OverloadedFuzzTest",
+            "--mt",
+            r"^testFuzz_collision\(address\)$",
+            "-j1",
+        ])
+        .assert_failure();
+    assert!(address_corpus.exists());
+    assert!(legacy_corpus.exists());
+
+    let showmap_root = prj.root().join("overloaded-showmap");
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--mc",
+            "OverloadedFuzzTest",
+            "--mt",
+            "testFuzz_collision",
+            "--showmap-out",
+            "overloaded-showmap",
+            "--showmap-trial",
+            "overloaded",
+            "-j1",
+        ])
+        .assert_success();
+    assert!(showmap_root.join(format!("{showmap_prefix}{address_name}/overloaded.txt")).exists());
+    assert!(showmap_root.join(format!("{showmap_prefix}{uint_name}/overloaded.txt")).exists());
+    std::fs::remove_dir_all(&legacy_corpus).unwrap();
+
+    let address_replay = cmd
+        .forge_fuse()
+        .args([
+            "fuzz",
+            "replay",
+            "--mc",
+            "OverloadedFuzzTest",
+            "--mt",
+            r"^testFuzz_collision\(address\)$",
+        ])
+        .assert_failure();
+    let stdout = String::from_utf8_lossy(&address_replay.get_output().stdout);
+    assert!(stdout.contains("[FAIL: ADDRESS_BUG; counterexample:"), "{stdout}");
+
+    let uint_replay = cmd
+        .forge_fuse()
+        .args([
+            "fuzz",
+            "replay",
+            "--mc",
+            "OverloadedFuzzTest",
+            "--mt",
+            r"^testFuzz_collision\(uint256\)$",
+        ])
+        .assert_failure();
+    let stdout = String::from_utf8_lossy(&uint_replay.get_output().stdout);
+    assert!(stdout.contains("[FAIL: UINT_BUG; counterexample:"), "{stdout}");
+
+    prj.add_test(
+        "OverloadedFuzz.t.sol",
+        r#"
+contract OverloadedFuzzTest {
+    function testFuzz_collision(address) external pure {
+        revert("ADDRESS_BUG");
+    }
+}
+   "#,
+    );
+    let address_replay = cmd
+        .forge_fuse()
+        .args(["fuzz", "replay", "--mc", "OverloadedFuzzTest", "--mt", "testFuzz_collision"])
+        .assert_failure();
+    let stdout = String::from_utf8_lossy(&address_replay.get_output().stdout);
+    assert!(stdout.contains("[FAIL: ADDRESS_BUG; counterexample:"), "{stdout}");
+    assert!(address_failure.exists());
+    assert!(!failure_root.join("testFuzz_collision").exists());
+    assert!(corpus_root.join("OverloadedFuzzTest").join(&address_name).exists());
+    assert!(!corpus_root.join("OverloadedFuzzTest/testFuzz_collision").exists());
+
+    prj.add_test(
+        "OverloadedFuzz.t.sol",
+        r#"
+contract OverloadedFuzzTest {
+    function testFuzz_collision(address) external pure {
+        revert("ADDRESS_BUG");
+    }
+
+    function testFuzz_collision(uint256) external pure {
+        revert("UINT_BUG");
+    }
+}
+   "#,
+    );
+    std::fs::rename(&address_failure, failure_root.join("testFuzz_collision")).unwrap();
+    std::fs::remove_file(&uint_failure).unwrap();
+
+    let mismatched_legacy_replay = cmd
+        .forge_fuse()
+        .args([
+            "fuzz",
+            "replay",
+            "--mc",
+            "OverloadedFuzzTest",
+            "--mt",
+            r"^testFuzz_collision\(uint256\)$",
+        ])
+        .assert_success();
+    let stdout = String::from_utf8_lossy(&mismatched_legacy_replay.get_output().stdout);
+    assert!(stdout.contains("no persisted fuzz failure found"), "{stdout}");
+
+    let legacy_replay = cmd
+        .forge_fuse()
+        .args([
+            "fuzz",
+            "replay",
+            "--mc",
+            "OverloadedFuzzTest",
+            "--mt",
+            r"^testFuzz_collision\(address\)$",
+        ])
+        .assert_failure();
+    let stdout = String::from_utf8_lossy(&legacy_replay.get_output().stdout);
+    assert!(stdout.contains("[FAIL: ADDRESS_BUG; counterexample:"), "{stdout}");
+}
+
+#[forgetest_init]
+fn forge_fuzz_replays_explicit_failure_file(prj: _, cmd: _) {
+    prj.add_test(
+        "ForgeExplicitFuzzReplay.t.sol",
+        r#"
+library ForgeExplicitFuzzReplayLibrary {
+    function fail() external pure {
+        revert("boom");
+    }
+}
+
+contract ForgeExplicitFuzzReplayTest {
+    function testFuzz_failure(uint256) public pure {
+        ForgeExplicitFuzzReplayLibrary.fail();
+    }
+
+    function testFuzz_other(uint256) public pure {
+        revert("other boom");
+    }
+}
+   "#,
+    );
+
+    cmd.args([
+        "test",
+        "--match-contract",
+        "ForgeExplicitFuzzReplayTest",
+        "--match-test",
+        "testFuzz_failure",
+        "--fuzz-runs",
+        "1",
+        "--fuzz-seed",
+        "1",
+    ])
+    .assert_failure();
+
+    let canonical =
+        prj.root().join("cache/fuzz/failures/ForgeExplicitFuzzReplayTest/testFuzz_failure");
+    let explicit = prj.root().join("explicit-fuzz-failure.json");
+    std::fs::rename(&canonical, &explicit).unwrap();
+    let original = std::fs::read(&explicit).unwrap();
+    let persisted: BaseCounterExample = serde_json::from_slice(&original).unwrap();
+    let failing_value = U256::from_be_slice(&persisted.calldata[4..36]);
+    let mut other_failure = persisted.clone();
+    let mut other_calldata = other_failure.calldata.to_vec();
+    other_calldata[..4].copy_from_slice(&keccak256("testFuzz_other(uint256)").as_slice()[..4]);
+    other_failure.calldata = other_calldata.into();
+    std::fs::write(
+        prj.root().join("cache/fuzz/failures/ForgeExplicitFuzzReplayTest/testFuzz_other"),
+        serde_json::to_vec(&other_failure).unwrap(),
+    )
+    .unwrap();
+
+    let missing = cmd
+        .forge_fuse()
+        .args([
+            "fuzz",
+            "replay",
+            "--match-contract",
+            "ForgeExplicitFuzzReplayTest",
+            "--match-test",
+            "testFuzz_failure",
+        ])
+        .assert_success();
+    let stdout = String::from_utf8_lossy(&missing.get_output().stdout);
+    assert!(stdout.contains("no persisted fuzz failure found"), "{stdout}");
+
+    let replay = cmd
+        .forge_fuse()
+        .args([
+            "fuzz",
+            "replay",
+            "--match-contract",
+            "ForgeExplicitFuzzReplayTest",
+            "--match-test",
+            "testFuzz_failure",
+            "--fuzz-input-file",
+            "explicit-fuzz-failure.json",
+        ])
+        .assert_failure();
+    let stdout = String::from_utf8_lossy(&replay.get_output().stdout);
+    assert!(stdout.contains("[FAIL: boom; counterexample:"), "{stdout}");
+
+    let mismatch = cmd
+        .forge_fuse()
+        .args([
+            "fuzz",
+            "replay",
+            "--match-contract",
+            "ForgeExplicitFuzzReplayTest",
+            "--match-test",
+            "testFuzz_other",
+            "--fuzz-input-file",
+        ])
+        .arg(&explicit)
+        .assert_failure();
+    let stderr = String::from_utf8_lossy(&mismatch.get_output().stderr);
+    assert!(stderr.contains("does not match any selected stateless fuzz test"), "{stderr}");
+
+    let short = prj.root().join("short-fuzz-failure.json");
+    let mut short_failure = persisted;
+    short_failure.calldata = bytes!("12");
+    std::fs::write(&short, serde_json::to_vec(&short_failure).unwrap()).unwrap();
+    let output = cmd
+        .forge_fuse()
+        .args([
+            "fuzz",
+            "replay",
+            "--match-contract",
+            "ForgeExplicitFuzzReplayTest",
+            "--match-test",
+            "testFuzz_failure",
+            "--fuzz-input-file",
+        ])
+        .arg(&short)
+        .assert_failure();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(stderr.contains("calldata shorter than a 4-byte selector"), "{stderr}");
+
+    for args in [
+        &["test", "--list", "--fuzz-input-file"][..],
+        &["fuzz", "replay", "--list", "--fuzz-input-file"][..],
+    ] {
+        let output = cmd.forge_fuse().args(args).arg(&explicit).assert_failure();
+        let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+        assert!(
+            stderr.contains("cannot be used with")
+                && stderr.contains("--list")
+                && stderr.contains("--fuzz-input-file"),
+            "{stderr}"
+        );
+    }
+
+    prj.add_test(
+        "ForgeExplicitFuzzReplayDuplicate.t.sol",
+        r#"
+contract ForgeExplicitFuzzReplayDuplicateTest {
+    function testFuzz_failure(uint256 value) public pure {
+        value;
+    }
+}
+   "#,
+    );
+    let output = cmd
+        .forge_fuse()
+        .args(["fuzz", "replay", "--match-test", "testFuzz_failure", "--fuzz-input-file"])
+        .arg(&explicit)
+        .assert_failure();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(
+        stderr.contains("matches 2 selected stateless fuzz tests; replay requires exactly one"),
+        "{stderr}"
+    );
+
+    let broad = cmd
+        .forge_fuse()
+        .args([
+            "fuzz",
+            "replay",
+            "--match-contract",
+            "ForgeExplicitFuzzReplayTest",
+            "--fuzz-input-file",
+        ])
+        .arg(&explicit)
+        .assert_failure();
+    let stdout = String::from_utf8_lossy(&broad.get_output().stdout);
+    assert!(stdout.contains("[FAIL: boom; counterexample:"), "{stdout}");
+    assert!(stdout.contains("[FAIL: other boom; counterexample:"), "{stdout}");
+
+    prj.add_test(
+        "ForgeExplicitFuzzReplay.t.sol",
+        &format!(
+            r#"
+contract ForgeExplicitFuzzReplayTest {{
+    function testFuzz_failure(uint256 value) public pure {{
+        require(value != {failing_value}, "boom");
+    }}
+
+    function testFuzz_other(uint256 value) public pure {{
+        value;
+    }}
+}}
+   "#
+        ),
+    );
+
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--match-contract",
+            "ForgeExplicitFuzzReplayTest",
+            "--match-test",
+            "testFuzz_failure",
+            "--fuzz-runs",
+            "1",
+            "--fuzz-seed",
+            "2",
+            "--fuzz-input-file",
+        ])
+        .arg(&explicit)
+        .assert_failure();
+    assert_eq!(std::fs::read(&explicit).unwrap(), original);
+    assert!(canonical.is_file());
+
+    let missing_explicit = prj.root().join("missing-fuzz-failure.json");
+    let output = cmd
+        .forge_fuse()
+        .args([
+            "fuzz",
+            "replay",
+            "--match-contract",
+            "ForgeExplicitFuzzReplayTest",
+            "--match-test",
+            "testFuzz_failure",
+            "--fuzz-input-file",
+        ])
+        .arg(&missing_explicit)
+        .assert_failure();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    let stderr = stderr.replace('\\', "/").replace("//", "/");
+    assert!(
+        stderr.contains(&missing_explicit.display().to_string().replace('\\', "/")),
+        "{stderr}"
+    );
+
+    let malformed = prj.root().join("malformed-fuzz-failure.json");
+    std::fs::write(&malformed, "not json").unwrap();
+    let output = cmd
+        .forge_fuse()
+        .args([
+            "fuzz",
+            "replay",
+            "--match-contract",
+            "ForgeExplicitFuzzReplayTest",
+            "--match-test",
+            "testFuzz_failure",
+            "--fuzz-input-file",
+        ])
+        .arg(&malformed)
+        .assert_failure();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    let stderr = stderr.replace('\\', "/").replace("//", "/");
+    assert!(stderr.contains(&malformed.display().to_string().replace('\\', "/")), "{stderr}");
+
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--fuzz-run", "1", "--fuzz-input-file"])
+        .arg(&explicit)
+        .assert_failure();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(stderr.contains("cannot be used with '--fuzz-input-file"), "{stderr}");
+
+    prj.update_config(|config| config.fuzz.run = Some(1));
+    let output = cmd
+        .forge_fuse()
+        .args([
+            "test",
+            "--match-contract",
+            "ForgeExplicitFuzzReplayTest",
+            "--match-test",
+            "testFuzz_failure",
+            "--fuzz-input-file",
+        ])
+        .arg(&explicit)
+        .assert_failure();
+    let stdout = String::from_utf8_lossy(&output.get_output().stdout);
+    assert!(stdout.contains("cannot be combined with `fuzz.run`"), "{stdout}");
+
+    prj.update_config(|config| config.fuzz.run = None);
+    std::fs::write(
+        prj.root().join("cache/test-failures"),
+        r#"{"version":1,"failures":[{"contract":"test/ForgeExplicitFuzzReplay.t.sol:ForgeExplicitFuzzReplayTest","test":"testFuzz_other(uint256)"}]}"#,
+    )
+    .unwrap();
+    let output = cmd
+        .forge_fuse()
+        .args(["test", "--rerun", "--fuzz-input-file"])
+        .arg(&explicit)
+        .assert_failure();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(stderr.contains("does not match any selected stateless fuzz test"), "{stderr}");
+}
+
+#[forgetest_init]
+fn forge_fuzz_replay_rejects_multiple_input_sources(cmd: _) {
+    let output = cmd
+        .args(["fuzz", "replay", "--corpus-dir", "corpus", "--fuzz-input-file", "failure.json"])
+        .assert_failure();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(stderr.contains("cannot be combined with `--corpus-dir`"), "{stderr}");
+}
+
+#[forgetest_init]
+fn forge_fuzz_replay_rejects_watch(cmd: _) {
     let output = cmd.args(["fuzz", "replay", "--watch"]).assert_failure();
     let stderr = String::from_utf8(output.get_output().stderr.clone()).unwrap();
     assert!(stderr.contains("unexpected argument '--watch'"), "{stderr}");
-});
+}
 
-forgetest_init!(forge_fuzz_run_honors_configured_invariant_workers, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_run_honors_configured_invariant_workers(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.invariant.runs = 4;
         config.invariant.depth = 1;
@@ -365,11 +900,12 @@ contract ForgeFuzzRunInvariantWorkersTest is Test {
     let result = tests.values().next().unwrap();
     let kind = &result["kind"]["Invariant"];
     assert_eq!(kind["workers"], 4, "{json}");
-});
+}
 
 // `forge fuzz replay` (without `--corpus-dir`) must not start a fresh invariant
 // campaign when there is no persisted failure to replay; it should skip instead.
-forgetest_init!(forge_fuzz_replay_invariant_skips_without_persisted_failure, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_replay_invariant_skips_without_persisted_failure(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzReplayInvariant.t.sol",
         r#"
@@ -407,9 +943,10 @@ Suite result: ok. 0 passed; 0 failed; 1 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 0 tests passed, 0 failed, 1 skipped (1 total tests)
 
 "#]]);
-});
+}
 
-forgetest_init!(forge_fuzz_replay_replays_persisted_fuzz_failure, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_replay_replays_persisted_fuzz_failure(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.fuzz.runs = 32;
         config.fuzz.seed = Some(U256::from(100u32));
@@ -429,21 +966,153 @@ contract ForgeFuzzReplayFailureTest {
 
     cmd.args(["fuzz", "run", "--mc", "ForgeFuzzReplayFailureTest", "-q"]).assert_failure();
 
+    // Legacy stateless failure artifacts only stored calldata and decoded arguments.
+    let failure_path =
+        prj.root().join("cache/fuzz/failures/ForgeFuzzReplayFailureTest/testFuzz_reverts");
+    let mut failure: Value =
+        serde_json::from_str(&std::fs::read_to_string(&failure_path).unwrap()).unwrap();
+    let persisted = serde_json::from_value::<BaseCounterExample>(failure.clone()).unwrap();
+    let persisted_value = U256::from_be_slice(&persisted.calldata[4..]);
+    let failure = failure.as_object_mut().unwrap();
+    failure.remove("sender");
+    failure.remove("addr");
+    failure.remove("value");
+    std::fs::write(&failure_path, serde_json::to_vec_pretty(failure).unwrap()).unwrap();
+
+    cmd.forge_fuse()
+        .args(["fuzz", "replay", "--mc", "ForgeFuzzReplayFailureTest", "-vvv"])
+        .assert_failure()
+        .stdout_eq(format!(
+            r#"...
+[FAIL: EvmError: Revert; counterexample: calldata={calldata} args=[{persisted_value}]] testFuzz_reverts(uint256) (runs: 0, [AVG_GAS])
+Traces:
+  [[..]] ForgeFuzzReplayFailureTest::testFuzz_reverts({persisted_value})
+...
+[SKIP: not runnable in replay mode] test_unit() ([GAS])
+...
+"#,
+            calldata = persisted.calldata,
+        ));
+}
+
+#[forgetest_init]
+fn stateless_fuzz_does_not_persist_skips(prj: _, cmd: _) {
+    let corpus_root = prj.root().join("fuzz_corpus");
+    prj.update_config(|config| {
+        config.fuzz.runs = 1;
+        config.fuzz.seed = Some(U256::ONE);
+        config.fuzz.corpus.corpus_dir = Some(corpus_root.clone());
+    });
+    prj.add_test(
+        "StatelessSkip.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract StatelessSkipTest is Test {
+    function testFuzz_skip(uint256) public {
+        vm.skip(true);
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mt", "testFuzz_skip", "-q"]).assert_success();
+
+    assert!(!has_regular_file(&corpus_root));
+}
+
+#[forgetest_init]
+fn stateless_fuzz_does_not_persist_assume_rejects(prj: _, cmd: _) {
+    let corpus_root = prj.root().join("fuzz_corpus");
+    prj.update_config(|config| {
+        config.fuzz.runs = 1;
+        config.fuzz.max_test_rejects = 1;
+        config.fuzz.seed = Some(U256::ONE);
+        config.fuzz.corpus.corpus_dir = Some(corpus_root.clone());
+    });
+    prj.add_test(
+        "StatelessAssumeReject.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract StatelessAssumeRejectTest is Test {
+    function testFuzz_assume(uint256) public view {
+        vm.assume(false);
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mt", "testFuzz_assume", "-q"]).assert_failure();
+
+    assert!(!has_regular_file(&corpus_root));
+}
+
+#[forgetest_init]
+fn stateless_fuzz_preserves_payable_value(prj: _, cmd: _) {
+    let corpus_root = prj.root().join("fuzz_corpus");
+    let frontier_root = prj.root().join("fuzz_frontiers");
+    prj.update_config(|config| {
+        config.initial_balance = U256::from(7);
+        config.fuzz.runs = 1;
+        config.fuzz.seed = Some(U256::from(42));
+        config.fuzz.corpus.payable_value_weight = 100;
+        config.fuzz.corpus.corpus_dir = Some(corpus_root.clone());
+        config.fuzz.corpus.frontier_dir = Some(frontier_root.clone());
+    });
+    prj.add_test(
+        "StatelessPayableValue.t.sol",
+        r#"
+contract StatelessPayableValueTest {
+    function testFuzz_payable(uint256 value) public payable {
+        value;
+        require(msg.value == 0, "received value");
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mt", "testFuzz_payable", "-q"]).assert_failure();
+
+    let failure_path =
+        prj.root().join("cache/fuzz/failures/StatelessPayableValueTest/testFuzz_payable");
+    let failure: BaseCounterExample =
+        serde_json::from_str(&std::fs::read_to_string(failure_path).unwrap()).unwrap();
+    assert_eq!(failure.value, Some(U256::from(7)));
+    let sender = failure.sender.unwrap();
+    let target = failure.addr.unwrap();
+
+    let corpus_path = find_first_json(
+        &corpus_root.join("StatelessPayableValueTest/testFuzz_payable/worker0/corpus"),
+    );
+    let corpus: Value =
+        serde_json::from_str(&std::fs::read_to_string(corpus_path).unwrap()).unwrap();
+    let corpus_tx = &corpus[0];
+    assert_eq!(corpus_tx["value"], "0x7");
+    assert_eq!(corpus_tx["sender"].as_str().unwrap().parse(), Ok(sender));
+    assert_eq!(corpus_tx["target"].as_str().unwrap().parse(), Ok(target));
+    assert_eq!(corpus_tx["calldata"], failure.calldata.to_string());
+
+    let frontier_path =
+        frontier_root.join("StatelessPayableValueTest/testFuzz_payable/branch-frontiers.json");
+    let frontier: Value =
+        serde_json::from_str(&std::fs::read_to_string(frontier_path).unwrap()).unwrap();
+    let frontier_tx = &frontier["frontiers"][0]["sequence"][0];
+    assert_eq!(frontier_tx["value"], "0x7");
+    assert_eq!(frontier_tx["sender"].as_str().unwrap().parse(), Ok(sender));
+    assert_eq!(frontier_tx["target"].as_str().unwrap().parse(), Ok(target));
+    assert_eq!(frontier_tx["calldata"], failure.calldata.to_string());
+
     let replay = cmd
         .forge_fuse()
-        .args(["fuzz", "replay", "--mc", "ForgeFuzzReplayFailureTest", "-vvv"])
+        .args(["fuzz", "replay", "--mt", "testFuzz_payable", "-vvv"])
         .assert_failure();
     let stdout = String::from_utf8(replay.get_output().stdout.clone()).unwrap();
-    assert!(
-        stdout.contains("[FAIL: EvmError: Revert; counterexample: calldata=0x")
-            && stdout.contains("args=[200]] testFuzz_reverts(uint256) (runs: 0,"),
-        "{stdout}"
-    );
-    assert!(stdout.contains("ForgeFuzzReplayFailureTest::testFuzz_reverts(200)"), "{stdout}");
-    assert!(stdout.contains("[SKIP: not runnable in replay mode] test_unit()"), "{stdout}");
-});
+    assert!(stdout.contains("received value"), "{stdout}");
+}
 
-forgetest_init!(forge_fuzz_show_marks_selector_ambiguous_contracts, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_show_marks_selector_ambiguous_contracts(prj: _, cmd: _) {
     prj.add_source(
         "SelectorTwins.sol",
         r#"
@@ -486,9 +1155,10 @@ contract Beta {
     assert_eq!(decoded["signature"], "collide(uint256)");
     assert_eq!(decoded["call"], "collide(42)");
     assert_eq!(decoded["ambiguous_contracts"], serde_json::json!(["Alpha", "Beta"]));
-});
+}
 
-forgetest_init!(forge_fuzz_replay_does_not_fuzz_after_assume_reject, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_replay_does_not_fuzz_after_assume_reject(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.fuzz.runs = 32;
         config.fuzz.seed = Some(U256::from(100u32));
@@ -506,22 +1176,31 @@ contract ForgeFuzzReplayAssumeRejectTest {
 
     cmd.args(["fuzz", "run", "--mc", "ForgeFuzzReplayAssumeRejectTest", "-q"]).assert_failure();
 
+    let failure_path =
+        prj.root().join("cache/fuzz/failures/ForgeFuzzReplayAssumeRejectTest/testFuzz_reverts");
+    let failure =
+        serde_json::from_slice::<BaseCounterExample>(&std::fs::read(failure_path).unwrap())
+            .unwrap();
+    let persisted_value = U256::from_be_slice(&failure.calldata[4..]);
+
     prj.add_test(
         "ForgeFuzzReplayAssumeReject.t.sol",
-        r#"
-interface Vm {
+        &format!(
+            r#"
+interface Vm {{
     function assume(bool) external;
-}
+}}
 
-contract ForgeFuzzReplayAssumeRejectTest {
+contract ForgeFuzzReplayAssumeRejectTest {{
     Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
 
-    function testFuzz_reverts(uint256 value) public {
-        vm.assume(value != 200);
+    function testFuzz_reverts(uint256 value) public {{
+        vm.assume(value != {persisted_value});
         require(false, "fresh unrelated failure");
-    }
-}
-   "#,
+    }}
+}}
+   "#
+        ),
     );
 
     cmd.forge_fuse()
@@ -539,9 +1218,10 @@ Suite result: ok. 0 passed; 0 failed; 1 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 0 tests passed, 0 failed, 1 skipped (1 total tests)
 
 "#]]);
-});
+}
 
-forgetest_init!(forge_fuzz_replay_treats_persisted_skip_as_skip, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_replay_treats_persisted_skip_as_skip(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.fuzz.runs = 32;
         config.fuzz.seed = Some(U256::from(100u32));
@@ -580,9 +1260,10 @@ contract ForgeFuzzReplaySkipTest is Test {
     let stdout = String::from_utf8(replay.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("[SKIP: disabled] testFuzz_reverts(uint256)"), "{stdout}");
     assert!(!stdout.contains("[FAIL"), "{stdout}");
-});
+}
 
-forgetest_init!(forge_fuzz_replay_does_not_treat_user_skip_payload_as_skip, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_replay_does_not_treat_user_skip_payload_as_skip(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.fuzz.runs = 32;
         config.fuzz.seed = Some(U256::from(100u32));
@@ -622,9 +1303,10 @@ contract ForgeFuzzReplayUserSkipPayloadTest {
     let stdout = String::from_utf8(replay.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("[FAIL:"), "{stdout}");
     assert!(!stdout.contains("[SKIP: not cheatcode]"), "{stdout}");
-});
+}
 
-forgetest_init!(forge_fuzz_junit_output_stays_xml_only_on_failure, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_junit_output_stays_xml_only_on_failure(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.fuzz.runs = 1;
         config.fuzz.seed = Some(U256::from(100u32));
@@ -656,9 +1338,10 @@ contract ForgeFuzzJunitFailureTest {
     let stdout = String::from_utf8(replay.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("<testsuites"), "{stdout}");
     assert!(!stdout.contains("Failing tests:"), "{stdout}");
-});
+}
 
-forgetest_init!(forge_fuzz_list_only_shows_runnable_tests, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_list_only_shows_runnable_tests(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzList.t.sol",
         r#"
@@ -685,9 +1368,10 @@ test/ForgeFuzzList.t.sol
 
 "#]],
     );
-});
+}
 
-forgetest_init!(forge_fuzz_run_warns_for_invariant_only_flag_on_fuzz_only_match, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_run_warns_for_invariant_only_flag_on_fuzz_only_match(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzRunWarnings.t.sol",
         r#"
@@ -721,63 +1405,311 @@ contract ForgeFuzzRunWarningsTest {
         ),
         "{stderr}"
     );
-});
+}
 
-forgetest_init!(forge_fuzz_run_warns_for_fuzz_only_flag_on_invariant_only_match, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_run_captures_stateful_branch_frontiers(prj: _, cmd: _) {
     prj.add_test(
-        "ForgeFuzzRunInvariantWarnings.t.sol",
+        "ForgeFuzzRunStatefulFrontiers.t.sol",
         r#"
 import {Test} from "forge-std/Test.sol";
 
-contract ForgeFuzzRunInvariantWarningsTest is Test {
+contract StatefulFrontierTarget {
+    uint256 public phase;
+    uint256 public marker;
+
+    function advance(uint256 value) external {
+        if (phase == 0) {
+            marker = value < 100 ? 1 : 2;
+            phase = 1;
+        } else if (phase == 1) {
+            marker = value == 123456789 ? 3 : 4;
+            phase = 2;
+        }
+    }
+}
+
+contract ForgeFuzzRunStatefulFrontiersTest is Test {
     function setUp() public {
-        targetContract(address(this));
+        targetContract(address(new StatefulFrontierTarget()));
     }
 
     function invariant_ok() public pure {}
-
-    function targetTouch(uint256 value) external pure {
-        value;
-    }
 }
    "#,
     );
 
+    cmd.forge_fuse()
+        .args([
+            "fuzz",
+            "run",
+            "--match-contract",
+            "ForgeFuzzRunStatefulFrontiersTest",
+            "--match-test",
+            "invariant",
+            "--runs",
+            "1",
+            "--depth",
+            "3",
+            "--seed",
+            "0x1234",
+            "--threads",
+            "1",
+            "--frontier-dir",
+            "stateful_frontiers",
+        ])
+        .assert_success();
+
+    let frontier_path = find_first_json(&prj.root().join("stateful_frontiers"));
+    let artifact: Value = serde_json::from_slice(
+        &std::fs::read(&frontier_path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", frontier_path.display())),
+    )
+    .unwrap();
+    assert_eq!(artifact["schema"], "foundry:fuzz.branch-frontiers@v2");
+    assert_eq!(artifact["version"], 2);
+    assert_eq!(artifact["test"], "invariant_ok()");
+
+    let sequences = artifact["sequences"].as_array().unwrap();
+    assert!(!sequences.is_empty(), "{artifact:#}");
+    let frontiers = artifact["frontiers"].as_array().unwrap();
+    assert!(!frontiers.is_empty(), "{artifact:#}");
+    assert!(frontiers.iter().any(|frontier| frontier["call_index"] == 1), "{artifact:#}");
+    for frontier in frontiers {
+        let call_index = frontier["call_index"].as_u64().unwrap() as usize;
+        let sequence_index = frontier["sequence_index"].as_u64().unwrap() as usize;
+        let sequence = sequences[sequence_index].as_array().unwrap();
+        assert!(sequence.len() > call_index, "{frontier:#}");
+    }
+
+    prj.update_config(|config| config.invariant.call_override = true);
     let output = cmd
         .forge_fuse()
         .args([
             "fuzz",
             "run",
             "--match-contract",
-            "ForgeFuzzRunInvariantWarningsTest",
+            "ForgeFuzzRunStatefulFrontiersTest",
             "--match-test",
             "invariant",
             "--runs",
             "1",
             "--depth",
             "1",
+            "--threads",
+            "1",
             "--frontier-dir",
-            "frontier",
-            "--fuzz-input-file",
-            "failure",
+            "override_frontiers",
+        ])
+        .assert_success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "Invariant frontier capture does not support `invariant.call_override`; running the \
+             campaign without writing frontier artifacts."
+        ),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(!prj.root().join("override_frontiers").exists());
+}
+
+#[forgetest_init]
+fn forge_fuzz_run_isolates_unmerged_invariant_frontiers(prj: _, cmd: _) {
+    prj.add_test(
+        "ForgeFuzzRunIsolatedFrontiers.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract IsolatedFrontierTarget {
+    uint256 public marker;
+
+    function step(uint256 value) external {
+        marker = value < 100 ? 1 : 2;
+    }
+}
+
+contract ForgeFuzzRunIsolatedFrontiersTest is Test {
+    function setUp() public {
+        targetContract(address(new IsolatedFrontierTarget()));
+    }
+
+    function invariant_one() public pure {}
+
+    /// forge-config: default.invariant.depth = 1
+    function invariant_two() public pure {}
+}
+"#,
+    );
+
+    cmd.forge_fuse()
+        .args([
+            "fuzz",
+            "run",
+            "--match-contract",
+            "ForgeFuzzRunIsolatedFrontiersTest",
+            "--runs",
+            "1",
+            "--depth",
+            "2",
+            "--seed",
+            "0x1234",
+            "--threads",
+            "2",
+            "--frontier-dir",
+            "isolated_frontiers",
         ])
         .assert_success();
-    let stderr = String::from_utf8(output.get_output().stderr.clone()).unwrap();
-    assert!(
-        stderr.contains(
-            "`--frontier-dir` only applies to fuzz tests; no matched fuzz tests were found."
-        ),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(
-            "`--fuzz-input-file` only applies to fuzz tests; no matched fuzz tests were found."
-        ),
-        "{stderr}"
-    );
-});
 
-forgetest_init!(forge_fuzz_run_runs_sets_invariant_runs, |prj, cmd| {
+    let frontier_paths = find_json_files(&prj.root().join("isolated_frontiers"));
+    assert_eq!(frontier_paths.len(), 2);
+    let mut captured = BTreeSet::new();
+    for frontier_path in frontier_paths {
+        let artifact: Value = serde_json::from_slice(
+            &std::fs::read(&frontier_path)
+                .unwrap_or_else(|err| panic!("failed to read {}: {err}", frontier_path.display())),
+        )
+        .unwrap();
+        captured.insert(artifact["test"].as_str().unwrap().to_string());
+    }
+    assert_eq!(
+        captured,
+        BTreeSet::from(["invariant_one()".to_string(), "invariant_two()".to_string()])
+    );
+
+    cmd.forge_fuse()
+        .args([
+            "fuzz",
+            "run",
+            "--match-contract",
+            "ForgeFuzzRunIsolatedFrontiersTest",
+            "--match-test",
+            "invariant_two",
+            "--runs",
+            "1",
+            "--depth",
+            "2",
+            "--seed",
+            "0x1234",
+            "--threads",
+            "1",
+            "--frontier-dir",
+            "filtered_isolated_frontiers",
+        ])
+        .assert_success();
+    let filtered_paths = find_json_files(&prj.root().join("filtered_isolated_frontiers"));
+    assert_eq!(filtered_paths.len(), 1);
+    let artifact: Value =
+        serde_json::from_slice(&std::fs::read(&filtered_paths[0]).unwrap()).unwrap();
+    assert_eq!(artifact["test"], "invariant_two()");
+}
+
+#[forgetest_init]
+fn forge_fuzz_run_frontiers_keep_reverted_environment_prefix(prj: _, cmd: _) {
+    prj.add_test(
+        "ForgeFuzzRunRevertedFrontier.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract ForgeFuzzRunRevertedFrontierTest is Test {
+    uint256 public marker;
+
+    function setUp() public {
+        vm.warp(1);
+        targetContract(address(this));
+        targetSender(address(this));
+    }
+
+    function advance(uint256 value) external {
+        if (block.timestamp < 1000) {
+            vm.warp(1000);
+            revert("advance timestamp");
+        }
+        marker = value < 100 ? 1 : 2;
+    }
+
+    function invariant_ok() public pure {}
+}
+"#,
+    );
+
+    cmd.forge_fuse()
+        .args([
+            "fuzz",
+            "run",
+            "--match-contract",
+            "ForgeFuzzRunRevertedFrontierTest",
+            "--match-test",
+            "invariant",
+            "--runs",
+            "1",
+            "--depth",
+            "2",
+            "--seed",
+            "0x4321",
+            "--threads",
+            "1",
+            "--frontier-dir",
+            "reverted_frontiers",
+            "--corpus-dir",
+            "reverted_corpus",
+        ])
+        .assert_success();
+
+    let frontier_path = find_first_json(&prj.root().join("reverted_frontiers"));
+    let artifact: Value = serde_json::from_slice(
+        &std::fs::read(&frontier_path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", frontier_path.display())),
+    )
+    .unwrap();
+    let frontier = artifact["frontiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|frontier| frontier["call_index"] == 1)
+        .unwrap_or_else(|| panic!("missing post-revert frontier in {artifact:#}"));
+    let sequence_index = frontier["sequence_index"].as_u64().unwrap() as usize;
+    assert_eq!(artifact["sequences"][sequence_index].as_array().unwrap().len(), 2);
+
+    cmd.forge_fuse()
+        .args([
+            "fuzz",
+            "run",
+            "--match-contract",
+            "ForgeFuzzRunRevertedFrontierTest",
+            "--match-test",
+            "invariant",
+            "--runs",
+            "1",
+            "--depth",
+            "2",
+            "--seed",
+            "0x4321",
+            "--threads",
+            "1",
+            "--corpus-dir",
+            "baseline_corpus",
+        ])
+        .assert_success();
+
+    let read_corpus = |name: &str| {
+        let dir = prj.root().join(name).join("ForgeFuzzRunRevertedFrontierTest/worker0/corpus");
+        let mut entries = find_json_files(&dir)
+            .into_iter()
+            .map(|entry| std::fs::read_to_string(entry).unwrap())
+            .collect::<Vec<_>>();
+        entries.sort();
+        entries
+    };
+    let captured = read_corpus("reverted_corpus");
+    assert!(!captured.is_empty());
+    assert_eq!(captured, read_corpus("baseline_corpus"));
+}
+
+#[forgetest_init]
+fn forge_fuzz_run_runs_sets_invariant_runs(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzRunInvariantRuns.t.sol",
         r#"
@@ -814,9 +1746,10 @@ contract ForgeFuzzRunInvariantRunsTest is Test {
         .assert_success();
     let stdout = String::from_utf8(output.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("[PASS] invariant_ok() (runs: 2"), "{stdout}");
-});
+}
 
-forgetest_init!(forge_fuzz_run_does_not_warn_when_both_engines_match, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_run_does_not_warn_when_both_engines_match(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzRunBothEngines.t.sol",
         r#"
@@ -857,9 +1790,10 @@ contract ForgeFuzzRunBothEnginesTest is Test {
         .assert_success();
     let stderr = String::from_utf8(output.get_output().stderr.clone()).unwrap();
     assert!(!stderr.contains("only applies"), "{stderr}");
-});
+}
 
-forgetest_init!(forge_fuzz_run_positional_path_still_filters, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_run_positional_path_still_filters(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzRunPath.t.sol",
         r#"
@@ -889,9 +1823,10 @@ contract ForgeFuzzRunOtherPathTest {
     assert!(stdout.contains("test/ForgeFuzzRunPath.t.sol"), "{stdout}");
     assert!(stdout.contains("testFuzz_value"), "{stdout}");
     assert!(!stdout.contains("ForgeFuzzRunOtherPath"), "{stdout}");
-});
+}
 
-forgetest_init!(forge_showmap_skips_symbolic_tests, |prj, cmd| {
+#[forgetest_init]
+fn forge_showmap_skips_symbolic_tests(prj: _, cmd: _) {
     prj.add_test(
         "ForgeShowmapSymbolic.t.sol",
         r#"
@@ -920,9 +1855,10 @@ contract ForgeShowmapSymbolicTest is Test {
         stdout.contains("[SKIP: not runnable in showmap mode] check_symbolic(uint256)"),
         "{stdout}"
     );
-});
+}
 
-forgetest_init!(forge_fuzz_show_corpus_files, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_show_corpus_files(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzShowTarget.t.sol",
         r#"
@@ -958,9 +1894,10 @@ corpus/00000000-0000-0000-0000-000000000002-2.json (1 txs)
         .assert_success();
     let stdout = String::from_utf8(replay.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("[PASS] testFuzz_setNumber(uint256) (replay: 2 entries"), "{stdout}");
-});
+}
 
-forgetest_init!(forge_fuzz_cmin_keeps_coverage_adding_entries, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_cmin_keeps_coverage_adding_entries(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzCminTarget.t.sol",
         r#"
@@ -1082,9 +2019,10 @@ contract ForgeFuzzCminTargetTest {
         showmap_edge_ids(&prj.root().join("showmap-before-cmin")),
         showmap_edge_ids(&prj.root().join("showmap-after-cmin"))
     );
-});
+}
 
-forgetest_init!(forge_fuzz_cmin_keeps_hit_count_bucket_increases, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_cmin_keeps_hit_count_bucket_increases(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzCminBucketTarget.t.sol",
         r#"
@@ -1130,9 +2068,10 @@ contract ForgeFuzzCminBucketTargetTest {
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("minimized corpus: kept 2/2 entries in min-corpus"), "{stdout}");
     assert_eq!(regular_file_count(&prj.root().join("min-corpus")), 2);
-});
+}
 
-forgetest_init!(forge_fuzz_cmin_handles_multiple_matched_targets, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_cmin_handles_multiple_matched_targets(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzCminMultiTarget.t.sol",
         r#"
@@ -1185,9 +2124,10 @@ contract ForgeFuzzCminMultiTargetTest {
         "{stdout}"
     );
     assert_eq!(regular_file_count(&prj.root().join("min-multi-target-corpus")), 2);
-});
+}
 
-forgetest_init!(forge_fuzz_cmin_namespaces_coverage_by_matched_target, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_cmin_namespaces_coverage_by_matched_target(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzCminNamespacedTargets.t.sol",
         r#"
@@ -1245,9 +2185,10 @@ contract ForgeFuzzCminNamespacedBetaTest {
         "{stdout}"
     );
     assert_eq!(regular_file_count(&prj.root().join("min-namespaced-target-corpus")), 2);
-});
+}
 
-forgetest_init!(forge_fuzz_cmin_keeps_entry_when_one_target_fails, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_cmin_keeps_entry_when_one_target_fails(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzCminTargetFailure.t.sol",
         r#"
@@ -1301,9 +2242,10 @@ contract ForgeFuzzCminTargetFailureBetaTest {
         "{stdout}"
     );
     assert_eq!(regular_file_count(&prj.root().join("min-target-failure-corpus")), 1);
-});
+}
 
-forgetest_init!(forge_fuzz_cmin_counts_zero_replay_entries_once_per_corpus_entry, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_cmin_counts_zero_replay_entries_once_per_corpus_entry(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzCminZeroReplayMultiTarget.t.sol",
         r#"
@@ -1372,9 +2314,10 @@ contract ForgeFuzzCminZeroReplayBetaTest {
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
     assert!(stderr.contains("1 transactions did not match the test"), "{stderr}");
     assert!(!stderr.contains("2 transactions did not match the test"), "{stderr}");
-});
+}
 
-forgetest_init!(forge_fuzz_cmin_rejects_stale_stateless_target, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_cmin_rejects_stale_stateless_target(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzCminStaleTarget.t.sol",
         r#"
@@ -1434,9 +2377,10 @@ contract ForgeFuzzCminStaleTargetTest {
     assert!(stderr.contains("replayed 0 transactions from stale-target-corpus"), "{stderr}");
     assert!(stderr.contains("replay-critical options"), "{stderr}");
     assert!(!prj.root().join("min-wrong-sender-corpus").exists());
-});
+}
 
-forgetest_init!(forge_fuzz_cmin_reports_zero_replay_reasons, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_cmin_reports_zero_replay_reasons(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzCminZeroReplay.t.sol",
         r#"
@@ -1502,9 +2446,10 @@ contract ForgeFuzzCminZeroReplayTest is Test {
     assert!(stderr.contains("corpus entries were empty"), "{stderr}");
     assert!(!stderr.contains("replay-critical options"), "{stderr}");
     assert!(!prj.root().join("min-empty-corpus").exists());
-});
+}
 
-forgetest_init!(forge_fuzz_cmin_minimizes_invariant_corpus, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_cmin_minimizes_invariant_corpus(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzCminInvariantTarget.t.sol",
         r#"
@@ -1569,9 +2514,200 @@ contract ForgeFuzzCminInvariantTargetTest is Test {
         "{stdout}"
     );
     assert_eq!(regular_file_count(&prj.root().join("min-invariant-corpus")), 2);
-});
+}
 
-forgetest_init!(forge_fuzz_tmin_removes_redundant_transactions, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_cmin_minimizes_broken_invariant_corpus(prj: _, cmd: _) {
+    prj.add_test(
+        "ForgeFuzzCminBrokenInvariant.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract ForgeFuzzCminBrokenInvariantTest is Test {
+    bool broken;
+    uint256 left;
+    uint256 right;
+
+    function setUp() public {
+        targetContract(address(this));
+        bytes4[] memory selectors = new bytes4[](2);
+        selectors[0] = this.breakInvariant.selector;
+        selectors[1] = this.laterBranch.selector;
+        targetSelector(FuzzSelector({addr: address(this), selectors: selectors}));
+    }
+
+    function breakInvariant(uint256) external {
+        broken = true;
+    }
+
+    function laterBranch(uint256 input) external {
+        if (input == 1) {
+            left = 1;
+        } else {
+            right = 1;
+        }
+    }
+
+    function invariant_canary() public view {
+        assertFalse(broken);
+    }
+}
+   "#,
+    );
+    cmd.args(["build", "-q"]).assert_success();
+
+    let abi = artifact_abi(
+        prj.root(),
+        "out/ForgeFuzzCminBrokenInvariant.t.sol/ForgeFuzzCminBrokenInvariantTest.json",
+    );
+    let break_invariant = calldata_for(&abi, "breakInvariant", 0);
+    let one = calldata_for(&abi, "laterBranch", 1);
+    let two = calldata_for(&abi, "laterBranch", 2);
+    let corpus = prj.root().join("broken-invariant-corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    write_corpus_sequence_entry(
+        &corpus,
+        "00000000-0000-0000-0000-000000000001-1.json",
+        &[&break_invariant, &one],
+    );
+    write_corpus_sequence_entry(
+        &corpus,
+        "00000000-0000-0000-0000-000000000002-2.json",
+        &[&break_invariant, &one],
+    );
+    write_corpus_sequence_entry(
+        &corpus,
+        "00000000-0000-0000-0000-000000000003-3.json",
+        &[&break_invariant, &two],
+    );
+
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--mc",
+            "ForgeFuzzCminBrokenInvariantTest",
+            "--mt",
+            "invariant_canary",
+            "--showmap-out",
+            "showmap-before-broken-invariant-cmin",
+            "--showmap-corpus-dir",
+            "broken-invariant-corpus",
+            "--showmap-trial",
+            "t",
+        ])
+        .assert_success();
+
+    let assert = cmd
+        .forge_fuse()
+        .args([
+            "fuzz",
+            "cmin",
+            "--mc",
+            "ForgeFuzzCminBrokenInvariantTest",
+            "--mt",
+            "invariant_canary",
+            "broken-invariant-corpus",
+            "--corpus-out",
+            "min-broken-invariant-corpus",
+        ])
+        .assert_success();
+    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    assert!(
+        stdout.contains("minimized corpus: kept 2/3 entries in min-broken-invariant-corpus"),
+        "{stdout}"
+    );
+    assert_eq!(regular_file_count(&prj.root().join("min-broken-invariant-corpus")), 2);
+
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--mc",
+            "ForgeFuzzCminBrokenInvariantTest",
+            "--mt",
+            "invariant_canary",
+            "--showmap-out",
+            "showmap-after-broken-invariant-cmin",
+            "--showmap-corpus-dir",
+            "min-broken-invariant-corpus",
+            "--showmap-trial",
+            "t",
+        ])
+        .assert_success();
+    assert_eq!(
+        showmap_edge_ids(&prj.root().join("showmap-before-broken-invariant-cmin")),
+        showmap_edge_ids(&prj.root().join("showmap-after-broken-invariant-cmin"))
+    );
+}
+
+#[forgetest_init]
+fn forge_fuzz_cmin_rejects_masked_handler_failure(prj: _, cmd: _) {
+    prj.update_config(|config| config.invariant.check_interval = 0);
+    prj.add_test(
+        "ForgeFuzzCminMaskedHandler.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract ForgeFuzzCminMaskedHandlerTest is Test {
+    bool broken;
+
+    function setUp() public {
+        targetContract(address(this));
+        bytes4[] memory selectors = new bytes4[](2);
+        selectors[0] = this.breakInvariant.selector;
+        selectors[1] = this.assertHandler.selector;
+        targetSelector(FuzzSelector({addr: address(this), selectors: selectors}));
+    }
+
+    function breakInvariant(uint256) external {
+        broken = true;
+    }
+
+    function assertHandler(uint256) external {
+        assertTrue(false);
+    }
+
+    function invariant_canary() public view {
+        assertFalse(broken);
+    }
+}
+   "#,
+    );
+    cmd.args(["build", "-q"]).assert_success();
+
+    let abi = artifact_abi(
+        prj.root(),
+        "out/ForgeFuzzCminMaskedHandler.t.sol/ForgeFuzzCminMaskedHandlerTest.json",
+    );
+    let break_invariant = calldata_for(&abi, "breakInvariant", 0);
+    let assert_handler = calldata_for(&abi, "assertHandler", 0);
+    let corpus = prj.root().join("masked-handler-corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    write_corpus_sequence_entry(
+        &corpus,
+        "00000000-0000-0000-0000-000000000001-1.json",
+        &[&break_invariant, &assert_handler],
+    );
+
+    let assert = cmd
+        .forge_fuse()
+        .args([
+            "fuzz",
+            "cmin",
+            "--mc",
+            "ForgeFuzzCminMaskedHandlerTest",
+            "--mt",
+            "invariant_canary",
+            "masked-handler-corpus",
+            "--corpus-out",
+            "min-masked-handler-corpus",
+        ])
+        .assert_failure();
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    assert!(stderr.contains("1 corpus entries failed during replay"), "{stderr}");
+}
+
+#[forgetest_init]
+fn forge_fuzz_tmin_removes_redundant_transactions(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzTminRemoveTarget.t.sol",
         r#"
@@ -1629,9 +2765,163 @@ contract ForgeFuzzTminRemoveTargetTest {
     )
     .unwrap();
     assert_eq!(output.as_array().unwrap().len(), 1);
-});
+}
 
-forgetest_init!(forge_fuzz_tmin_simplifies_abi_calldata, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_tmin_gates_predicate_after_handler_failure(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.assertions_revert = false;
+        config.invariant.check_interval = 0;
+    });
+    prj.add_test(
+        "ForgeFuzzTminHandlerGate.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract ForgeFuzzTminHandlerGateTest is Test {
+    bool broken;
+
+    function setUp() public {
+        targetContract(address(this));
+        bytes4[] memory selectors = new bytes4[](2);
+        selectors[0] = this.breakInvariant.selector;
+        selectors[1] = this.assertHandler.selector;
+        targetSelector(FuzzSelector({addr: address(this), selectors: selectors}));
+    }
+
+    function breakInvariant(uint256) external {
+        broken = true;
+    }
+
+    function assertHandler(uint256) external {
+        assertTrue(false);
+    }
+
+    function invariant_ok() public view {
+        assertFalse(broken);
+    }
+}
+   "#,
+    );
+    cmd.args(["build", "-q"]).assert_success();
+
+    let abi = artifact_abi(
+        prj.root(),
+        "out/ForgeFuzzTminHandlerGate.t.sol/ForgeFuzzTminHandlerGateTest.json",
+    );
+    let break_invariant = calldata_for(&abi, "breakInvariant", 0);
+    let assert_handler = calldata_for(&abi, "assertHandler", 0);
+    let corpus = prj.root().join("tmin-handler-gate-corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    write_corpus_sequence_entry(
+        &corpus,
+        "00000000-0000-0000-0000-000000000001-1.json",
+        &[&break_invariant, &assert_handler],
+    );
+
+    cmd.forge_fuse()
+        .args([
+            "fuzz",
+            "tmin",
+            "--mc",
+            "ForgeFuzzTminHandlerGateTest",
+            "--mt",
+            "invariant_ok",
+            "tmin-handler-gate-corpus/00000000-0000-0000-0000-000000000001-1.json",
+            "--corpus-out",
+            "tmin-handler-gate-output.json",
+        ])
+        .assert_success();
+
+    let output: Value = serde_json::from_str(
+        &std::fs::read_to_string(prj.root().join("tmin-handler-gate-output.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(output.as_array().unwrap().len(), 1);
+    assert_eq!(output[0]["calldata"].as_str().unwrap(), assert_handler);
+}
+
+#[forgetest_init]
+fn forge_fuzz_tmin_preserves_after_invariant_and_handler_failure(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.assertions_revert = false;
+        config.invariant.check_interval = 0;
+    });
+    prj.add_test(
+        "ForgeFuzzTminAfterInvariant.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract ForgeFuzzTminAfterInvariantTest is Test {
+    bool afterFails;
+
+    function setUp() public {
+        targetContract(address(this));
+        bytes4[] memory selectors = new bytes4[](2);
+        selectors[0] = this.armAfterInvariant.selector;
+        selectors[1] = this.assertHandler.selector;
+        targetSelector(FuzzSelector({addr: address(this), selectors: selectors}));
+    }
+
+    function armAfterInvariant(uint256) external {
+        afterFails = true;
+    }
+
+    function assertHandler(uint256) external {
+        assertTrue(false);
+    }
+
+    function invariant_ok() public pure {}
+
+    function afterInvariant() external view {
+        if (afterFails) {
+            revert("after");
+        }
+    }
+}
+   "#,
+    );
+    cmd.args(["build", "-q"]).assert_success();
+
+    let abi = artifact_abi(
+        prj.root(),
+        "out/ForgeFuzzTminAfterInvariant.t.sol/ForgeFuzzTminAfterInvariantTest.json",
+    );
+    let arm_after_invariant = calldata_for(&abi, "armAfterInvariant", 0);
+    let assert_handler = calldata_for(&abi, "assertHandler", 0);
+    let corpus = prj.root().join("tmin-after-invariant-corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    write_corpus_sequence_entry(
+        &corpus,
+        "00000000-0000-0000-0000-000000000001-1.json",
+        &[&arm_after_invariant, &assert_handler],
+    );
+
+    cmd.forge_fuse()
+        .args([
+            "fuzz",
+            "tmin",
+            "--mc",
+            "ForgeFuzzTminAfterInvariantTest",
+            "--mt",
+            "invariant_ok",
+            "tmin-after-invariant-corpus/00000000-0000-0000-0000-000000000001-1.json",
+            "--corpus-out",
+            "tmin-after-invariant-output.json",
+        ])
+        .assert_success();
+
+    let output: Value = serde_json::from_str(
+        &std::fs::read_to_string(prj.root().join("tmin-after-invariant-output.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(output.as_array().unwrap().len(), 2);
+    assert_eq!(output[0]["calldata"].as_str().unwrap(), arm_after_invariant);
+    assert_eq!(output[1]["calldata"].as_str().unwrap(), assert_handler);
+}
+
+#[forgetest_init]
+fn forge_fuzz_tmin_simplifies_abi_calldata(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzTminAbiTarget.t.sol",
         r#"
@@ -1685,9 +2975,10 @@ contract ForgeFuzzTminAbiTargetTest {
     assert!(
         !minimized.ends_with("000000000000000000000000000000000000000000000000000000000000002a")
     );
-});
+}
 
-forgetest_init!(forge_fuzz_tmin_rejects_extra_coverage_edges, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_tmin_rejects_extra_coverage_edges(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzTminExactEdgesTarget.t.sol",
         r#"
@@ -1736,10 +3027,11 @@ contract ForgeFuzzTminExactEdgesTargetTest {
         &abi,
         "testFuzz_exactEdges",
     );
-    assert_eq!(args, vec![DynSolValue::Uint(U256::from(1), 256)]);
-});
+    assert_eq!(args, vec![DynSolValue::Uint(U256::ONE, 256)]);
+}
 
-forgetest_init!(forge_fuzz_tmin_keeps_multiple_args_simplified, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_tmin_keeps_multiple_args_simplified(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzTminMultiArgTarget.t.sol",
         r#"
@@ -1789,9 +3081,10 @@ contract ForgeFuzzTminMultiArgTargetTest {
     let args =
         output_calldata_args(prj.root(), "tmin-multi-arg-output.json", &abi, "testFuzz_multi");
     assert_eq!(args, vec![DynSolValue::Uint(U256::ZERO, 256), DynSolValue::Uint(U256::ZERO, 256)]);
-});
+}
 
-forgetest_init!(forge_fuzz_tmin_keeps_array_length_reduction, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_tmin_keeps_array_length_reduction(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzTminArrayTarget.t.sol",
         r#"
@@ -1845,9 +3138,10 @@ contract ForgeFuzzTminArrayTargetTest {
         panic!("expected one array argument, got {args:?}");
     };
     assert!(values.len() < 4, "{values:?}");
-});
+}
 
-forgetest_init!(forge_fuzz_tmin_preserves_fuzz_failure_identity, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_tmin_preserves_fuzz_failure_identity(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzTminFailureTarget.t.sol",
         r#"
@@ -1897,9 +3191,457 @@ contract ForgeFuzzTminFailureTargetTest {
         minimized.ends_with("0000000000000000000000000000000000000000000000000000000000000001"),
         "{minimized}"
     );
-});
+}
 
-forgetest_init!(forge_fuzz_tmin_rejects_assume_and_skip_candidates, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_tmin_preserves_handler_and_predicate_failures(prj: _, cmd: _) {
+    prj.update_config(|config| config.invariant.check_interval = 1);
+    prj.add_test(
+        "ForgeFuzzTminHandlerAndPredicate.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract ForgeFuzzTminHandlerAndPredicateTest is Test {
+    bool broken;
+
+    function setUp() public {
+        targetContract(address(this));
+        bytes4[] memory selectors = new bytes4[](2);
+        selectors[0] = this.assertHandler.selector;
+        selectors[1] = this.breakInvariant.selector;
+        targetSelector(FuzzSelector({addr: address(this), selectors: selectors}));
+    }
+
+    function assertHandler() external {
+        assertTrue(false);
+    }
+
+    function breakInvariant() external {
+        broken = true;
+    }
+
+    function invariant_canary() public view {
+        assertFalse(broken);
+    }
+}
+   "#,
+    );
+    cmd.args(["build", "-q"]).assert_success();
+
+    let abi = artifact_abi(
+        prj.root(),
+        "out/ForgeFuzzTminHandlerAndPredicate.t.sol/ForgeFuzzTminHandlerAndPredicateTest.json",
+    );
+    let assert_handler = calldata_for_args(&abi, "assertHandler", &[]);
+    let break_invariant = calldata_for_args(&abi, "breakInvariant", &[]);
+    let corpus = prj.root().join("tmin-handler-predicate-corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    write_corpus_sequence_entry(
+        &corpus,
+        "00000000-0000-0000-0000-000000000001-1.json",
+        &[&assert_handler, &break_invariant],
+    );
+
+    cmd.forge_fuse()
+        .args([
+            "fuzz",
+            "tmin",
+            "--mc",
+            "ForgeFuzzTminHandlerAndPredicateTest",
+            "--mt",
+            "invariant_canary",
+            "tmin-handler-predicate-corpus/00000000-0000-0000-0000-000000000001-1.json",
+            "--corpus-out",
+            "tmin-handler-predicate-output.json",
+        ])
+        .assert_success();
+
+    let output: Value = serde_json::from_str(
+        &std::fs::read_to_string(prj.root().join("tmin-handler-predicate-output.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(output.as_array().unwrap().len(), 2, "{output}");
+}
+
+#[forgetest_init]
+fn forge_fuzz_tmin_deduplicates_handler_failure_paths(prj: _, cmd: _) {
+    prj.update_config(|config| config.assertions_revert = false);
+    prj.add_test(
+        "ForgeFuzzTminHandlerPaths.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract ForgeFuzzTminHandlerPathsTest is Test {
+    bool alternatePath;
+
+    function setUp() public {
+        targetContract(address(this));
+        bytes4[] memory selectors = new bytes4[](2);
+        selectors[0] = this.enableAlternatePath.selector;
+        selectors[1] = this.assertHandler.selector;
+        targetSelector(FuzzSelector({addr: address(this), selectors: selectors}));
+    }
+
+    function enableAlternatePath() external {
+        alternatePath = true;
+    }
+
+    function assertHandler() external view {
+        if (alternatePath) {
+            assertTrue(false);
+        } else {
+            assertTrue(false);
+        }
+    }
+
+    function invariant_ok() public pure {}
+}
+   "#,
+    );
+    cmd.args(["build", "-q"]).assert_success();
+
+    let abi = artifact_abi(
+        prj.root(),
+        "out/ForgeFuzzTminHandlerPaths.t.sol/ForgeFuzzTminHandlerPathsTest.json",
+    );
+    let enable_alternate_path = calldata_for_args(&abi, "enableAlternatePath", &[]);
+    let assert_handler = calldata_for_args(&abi, "assertHandler", &[]);
+    let corpus = prj.root().join("tmin-handler-paths-corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    write_corpus_sequence_entry(
+        &corpus,
+        "00000000-0000-0000-0000-000000000001-1.json",
+        &[&enable_alternate_path, &assert_handler],
+    );
+
+    cmd.forge_fuse()
+        .args([
+            "fuzz",
+            "tmin",
+            "--mc",
+            "ForgeFuzzTminHandlerPathsTest",
+            "--mt",
+            "invariant_ok",
+            "tmin-handler-paths-corpus/00000000-0000-0000-0000-000000000001-1.json",
+            "--corpus-out",
+            "tmin-handler-paths-output.json",
+        ])
+        .assert_success();
+
+    let output: Value = serde_json::from_str(
+        &std::fs::read_to_string(prj.root().join("tmin-handler-paths-output.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(output.as_array().unwrap().len(), 1, "{output}");
+    assert_eq!(output[0]["calldata"].as_str().unwrap(), assert_handler);
+}
+
+#[forgetest_init]
+fn forge_fuzz_tmin_stops_after_all_predicates_fail(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.assertions_revert = false;
+        config.invariant.check_interval = 1;
+    });
+    prj.add_test(
+        "ForgeFuzzTminAllPredicates.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract ForgeFuzzTminAllPredicatesTest is Test {
+    bool broken;
+
+    function setUp() public {
+        targetContract(address(this));
+        bytes4[] memory selectors = new bytes4[](2);
+        selectors[0] = this.breakBothPredicates.selector;
+        selectors[1] = this.assertHandler.selector;
+        targetSelector(FuzzSelector({addr: address(this), selectors: selectors}));
+    }
+
+    function breakBothPredicates() external {
+        broken = true;
+    }
+
+    function assertHandler() external {
+        assertTrue(false);
+    }
+
+    function invariant_first() public view {
+        assertFalse(broken);
+    }
+
+    function invariant_second() public view {
+        assertFalse(broken);
+    }
+}
+   "#,
+    );
+    cmd.args(["build", "-q"]).assert_success();
+
+    let abi = artifact_abi(
+        prj.root(),
+        "out/ForgeFuzzTminAllPredicates.t.sol/ForgeFuzzTminAllPredicatesTest.json",
+    );
+    let break_both_predicates = calldata_for_args(&abi, "breakBothPredicates", &[]);
+    let assert_handler = calldata_for_args(&abi, "assertHandler", &[]);
+    let corpus = prj.root().join("tmin-all-predicates-corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    write_corpus_sequence_entry(
+        &corpus,
+        "00000000-0000-0000-0000-000000000001-1.json",
+        &[&break_both_predicates, &assert_handler],
+    );
+
+    cmd.forge_fuse()
+        .args([
+            "fuzz",
+            "tmin",
+            "--mc",
+            "ForgeFuzzTminAllPredicatesTest",
+            "--mt",
+            "invariant_",
+            "tmin-all-predicates-corpus/00000000-0000-0000-0000-000000000001-1.json",
+            "--corpus-out",
+            "tmin-all-predicates-output.json",
+        ])
+        .assert_success();
+
+    let output: Value = serde_json::from_str(
+        &std::fs::read_to_string(prj.root().join("tmin-all-predicates-output.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(output.as_array().unwrap().len(), 1, "{output}");
+    assert_eq!(output[0]["calldata"].as_str().unwrap(), break_both_predicates);
+}
+
+#[forgetest_init]
+fn forge_fuzz_tmin_preserves_mixed_fail_on_revert_suffix(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.invariant.check_interval = 1;
+        config.invariant.fail_on_revert = false;
+    });
+    prj.add_test(
+        "ForgeFuzzTminMixedFailOnRevert.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract ForgeFuzzTminMixedFailOnRevertTest is Test {
+    bool thirdBroken;
+
+    function setUp() public {
+        targetContract(address(this));
+        bytes4[] memory selectors = new bytes4[](2);
+        selectors[0] = this.revertHandler.selector;
+        selectors[1] = this.breakThird.selector;
+        targetSelector(FuzzSelector({addr: address(this), selectors: selectors}));
+    }
+
+    function revertHandler() external pure {
+        revert("handler");
+    }
+
+    function breakThird() external {
+        thirdBroken = true;
+    }
+
+    /// forge-config: default.invariant.fail-on-revert = true
+    function invariant_first() public pure {}
+
+    /// forge-config: default.invariant.fail-on-revert = true
+    function invariant_second() public pure {}
+
+    function invariant_third() public view {
+        assertFalse(thirdBroken);
+    }
+}
+   "#,
+    );
+    cmd.args(["build", "-q"]).assert_success();
+
+    let abi = artifact_abi(
+        prj.root(),
+        "out/ForgeFuzzTminMixedFailOnRevert.t.sol/ForgeFuzzTminMixedFailOnRevertTest.json",
+    );
+    let revert_handler = calldata_for_args(&abi, "revertHandler", &[]);
+    let break_third = calldata_for_args(&abi, "breakThird", &[]);
+    let corpus = prj.root().join("tmin-mixed-fail-on-revert-corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    write_corpus_sequence_entry(
+        &corpus,
+        "00000000-0000-0000-0000-000000000001-1.json",
+        &[&revert_handler, &break_third],
+    );
+
+    cmd.forge_fuse()
+        .args([
+            "fuzz",
+            "tmin",
+            "--mc",
+            "ForgeFuzzTminMixedFailOnRevertTest",
+            "--mt",
+            "invariant_",
+            "tmin-mixed-fail-on-revert-corpus/00000000-0000-0000-0000-000000000001-1.json",
+            "--corpus-out",
+            "tmin-mixed-fail-on-revert-output.json",
+        ])
+        .assert_success();
+
+    let output: Value = serde_json::from_str(
+        &std::fs::read_to_string(prj.root().join("tmin-mixed-fail-on-revert-output.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(output.as_array().unwrap().len(), 2, "{output}");
+    assert_eq!(output[0]["calldata"].as_str().unwrap(), revert_handler);
+    assert_eq!(output[1]["calldata"].as_str().unwrap(), break_third);
+}
+
+#[forgetest_init]
+fn forge_fuzz_tmin_preserves_multiple_predicate_failures(prj: _, cmd: _) {
+    prj.update_config(|config| config.invariant.check_interval = 1);
+    prj.add_test(
+        "ForgeFuzzTminMultiplePredicates.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract ForgeFuzzTminMultiplePredicatesTest is Test {
+    bool firstBroken;
+    bool secondBroken;
+
+    function setUp() public {
+        targetContract(address(this));
+        bytes4[] memory selectors = new bytes4[](2);
+        selectors[0] = this.breakFirst.selector;
+        selectors[1] = this.breakSecond.selector;
+        targetSelector(FuzzSelector({addr: address(this), selectors: selectors}));
+    }
+
+    function breakFirst() external {
+        firstBroken = true;
+    }
+
+    function breakSecond() external {
+        secondBroken = true;
+    }
+
+    function invariant_first() public view {
+        assertFalse(firstBroken);
+    }
+
+    function invariant_second() public view {
+        assertFalse(secondBroken);
+    }
+}
+   "#,
+    );
+    cmd.args(["build", "-q"]).assert_success();
+
+    let abi = artifact_abi(
+        prj.root(),
+        "out/ForgeFuzzTminMultiplePredicates.t.sol/ForgeFuzzTminMultiplePredicatesTest.json",
+    );
+    let break_first = calldata_for_args(&abi, "breakFirst", &[]);
+    let break_second = calldata_for_args(&abi, "breakSecond", &[]);
+    let corpus = prj.root().join("tmin-multiple-predicates-corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    write_corpus_sequence_entry(
+        &corpus,
+        "00000000-0000-0000-0000-000000000001-1.json",
+        &[&break_first, &break_second],
+    );
+
+    cmd.forge_fuse()
+        .args([
+            "fuzz",
+            "tmin",
+            "--mc",
+            "ForgeFuzzTminMultiplePredicatesTest",
+            "--mt",
+            "invariant_",
+            "tmin-multiple-predicates-corpus/00000000-0000-0000-0000-000000000001-1.json",
+            "--corpus-out",
+            "tmin-multiple-predicates-output.json",
+        ])
+        .assert_success();
+
+    let output: Value = serde_json::from_str(
+        &std::fs::read_to_string(prj.root().join("tmin-multiple-predicates-output.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(output.as_array().unwrap().len(), 2, "{output}");
+}
+
+#[forgetest_init]
+fn forge_fuzz_tmin_preserves_after_invariant_after_final_predicate_check(prj: _, cmd: _) {
+    prj.update_config(|config| config.invariant.check_interval = 0);
+    prj.add_test(
+        "ForgeFuzzTminAfterFinalPredicates.t.sol",
+        r#"
+import {Test} from "forge-std/Test.sol";
+
+contract ForgeFuzzTminAfterFinalPredicatesTest is Test {
+    bool afterFails;
+
+    function setUp() public {
+        targetContract(address(this));
+        bytes4[] memory selectors = new bytes4[](1);
+        selectors[0] = this.setAfterInvariantFailure.selector;
+        targetSelector(FuzzSelector({addr: address(this), selectors: selectors}));
+    }
+
+    function setAfterInvariantFailure(bool value) external {
+        afterFails = value;
+    }
+
+    function invariant_ok() public pure {}
+
+    function afterInvariant() external view {
+        if (afterFails) {
+            revert("after");
+        }
+    }
+}
+   "#,
+    );
+    cmd.args(["build", "-q"]).assert_success();
+
+    let abi = artifact_abi(
+        prj.root(),
+        "out/ForgeFuzzTminAfterFinalPredicates.t.sol/ForgeFuzzTminAfterFinalPredicatesTest.json",
+    );
+    let arm_after_invariant = calldata_for(&abi, "setAfterInvariantFailure", 1);
+    let corpus = prj.root().join("tmin-after-final-predicates-corpus");
+    std::fs::create_dir_all(&corpus).unwrap();
+    write_corpus_sequence_entry(
+        &corpus,
+        "00000000-0000-0000-0000-000000000001-1.json",
+        &[&arm_after_invariant],
+    );
+
+    cmd.forge_fuse()
+        .args([
+            "fuzz",
+            "tmin",
+            "--mc",
+            "ForgeFuzzTminAfterFinalPredicatesTest",
+            "--mt",
+            "invariant_ok",
+            "tmin-after-final-predicates-corpus/00000000-0000-0000-0000-000000000001-1.json",
+            "--corpus-out",
+            "tmin-after-final-predicates-output.json",
+        ])
+        .assert_success();
+
+    let output: Value = serde_json::from_str(
+        &std::fs::read_to_string(prj.root().join("tmin-after-final-predicates-output.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(output.as_array().unwrap().len(), 1, "{output}");
+    assert_eq!(output[0]["calldata"].as_str().unwrap(), arm_after_invariant);
+}
+
+#[forgetest_init]
+fn forge_fuzz_tmin_rejects_assume_and_skip_candidates(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzTminRejectedCandidateTarget.t.sol",
         r#"
@@ -1954,9 +3696,10 @@ contract ForgeFuzzTminRejectedCandidateTargetTest is Test {
         "testFuzz_rejectedCandidates",
     );
     assert_eq!(args, vec![DynSolValue::Uint(U256::from(2), 256)]);
-});
+}
 
-forgetest_init!(forge_fuzz_tmin_rejects_existing_output, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_tmin_rejects_existing_output(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzTminExistingOutput.t.sol",
         r#"
@@ -1999,9 +3742,10 @@ contract ForgeFuzzTminExistingOutputTest {
         std::fs::read_to_string(prj.root().join("tmin-existing-output.json")).unwrap(),
         "keep"
     );
-});
+}
 
-forgetest_init!(forge_fuzz_tmin_minimizes_corpus_directory, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_tmin_minimizes_corpus_directory(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzTminDirectoryTarget.t.sol",
         r#"
@@ -2058,9 +3802,10 @@ contract ForgeFuzzTminDirectoryTargetTest {
     let show = cmd.forge_fuse().args(["fuzz", "show", "tmin-dir-output"]).assert_success();
     let stdout = String::from_utf8(show.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("ForgeFuzzTminDirectoryTargetTest.testFuzz_directory"), "{stdout}");
-});
+}
 
-forgetest_init!(forge_fuzz_tmin_writes_gzip_output, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_tmin_writes_gzip_output(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzTminGzipTarget.t.sol",
         r#"
@@ -2103,9 +3848,10 @@ contract ForgeFuzzTminGzipTargetTest {
     let show = cmd.forge_fuse().args(["fuzz", "show", "tmin-gzip-output.json.gz"]).assert_success();
     let stdout = String::from_utf8(show.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("ForgeFuzzTminGzipTargetTest.testFuzz_gzip"), "{stdout}");
-});
+}
 
-forgetest_init!(forge_fuzz_tmin_rejects_zero_attempt_budget, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_tmin_rejects_zero_attempt_budget(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzTminBudgetTarget.t.sol",
         r#"
@@ -2146,9 +3892,10 @@ contract ForgeFuzzTminBudgetTargetTest {
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
     assert!(stderr.contains("--max-attempts must be greater than 0"), "{stderr}");
     assert!(!prj.root().join("tmin-budget-output.json").exists());
-});
+}
 
-forgetest_init!(forge_fuzz_tmin_rejects_unreplayable_entry, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_tmin_rejects_unreplayable_entry(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzTminUnreplayableTarget.t.sol",
         r#"
@@ -2191,9 +3938,10 @@ contract ForgeFuzzTminUnreplayableTargetTest {
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
     assert!(stderr.contains("replayed 0 transactions"), "{stderr}");
     assert!(!prj.root().join("tmin-unreplayable-output.json").exists());
-});
+}
 
-forgetest_init!(forge_fuzz_replay_invariant_fail_on_revert, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_replay_invariant_fail_on_revert(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.invariant.fail_on_revert = true;
     });
@@ -2235,11 +3983,8 @@ contract ForgeFuzzInvariantFailOnRevertReplayTest is Test {
         "out/ForgeFuzzInvariantFailOnRevertReplay.t.sol/ForgeFuzzInvariantFailOnRevertReplayTest.json",
     );
     let revert_handler = calldata_for(&abi, "revertHandler", 1);
-    let break_invariant = format!(
-        "0x{}",
-        hex::encode(
-            abi.functions().find(|function| function.name == "breakInvariant").unwrap().selector()
-        )
+    let break_invariant = hex::encode_prefixed(
+        abi.functions().find(|function| function.name == "breakInvariant").unwrap().selector(),
     );
     let corpus = prj.root().join("invariant_corpus");
     std::fs::create_dir_all(&corpus).unwrap();
@@ -2296,11 +4041,29 @@ contract ForgeFuzzInvariantFailOnRevertReplayTest is Test {
         .assert_success();
     let stdout = String::from_utf8(showmap.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("[PASS] invariant_ok() (replay: 1 entries"), "{stdout}");
-});
 
-forgetest_init!(forge_fuzz_replay_invariant_sequence_checks, |prj, cmd| {
+    let cmin = cmd
+        .forge_fuse()
+        .args([
+            "fuzz",
+            "cmin",
+            "--mc",
+            "ForgeFuzzInvariantFailOnRevertReplayTest",
+            "--mt",
+            "invariant_ok",
+            "invariant_corpus",
+            "--corpus-out",
+            "min-invariant-fail-on-revert-corpus",
+        ])
+        .assert_failure();
+    let stderr = String::from_utf8(cmin.get_output().stderr.clone()).unwrap();
+    assert!(stderr.contains("1 corpus entries failed during replay"), "{stderr}");
+}
+
+#[forgetest_init]
+fn forge_fuzz_replay_invariant_sequence_checks(prj: _, cmd: _) {
     prj.update_config(|config| {
-        config.fuzz.seed = Some(U256::from(1u32));
+        config.fuzz.seed = Some(U256::ONE);
         config.invariant.runs = 1;
         config.invariant.depth = 1;
         config.invariant.check_interval = 0;
@@ -2447,9 +4210,10 @@ contract ForgeFuzzInvariantReplaySequenceTest is Test {
         .assert_failure();
     let stdout = String::from_utf8(replay.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("failed during replay: afterInvariant broken"), "{stdout}");
-});
+}
 
-forgetest_init!(forge_fuzz_corpus_subcommands_dedup_worker_entries, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_corpus_subcommands_dedup_worker_entries(prj: _, cmd: _) {
     let worker0 = prj.root().join("corpus/worker0/corpus");
     let worker1 = prj.root().join("corpus/worker1/corpus");
     std::fs::create_dir_all(&worker0).unwrap();
@@ -2470,9 +4234,10 @@ forgetest_init!(forge_fuzz_corpus_subcommands_dedup_worker_entries, |prj, cmd| {
         1,
         "{stdout}"
     );
-});
+}
 
-forgetest_init!(forge_fuzz_replay_error_on_zero_replay, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_replay_error_on_zero_replay(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzZeroReplay.t.sol",
         r#"
@@ -2638,9 +4403,10 @@ contract ForgeFuzzSkipReplayTest is Test {
         .assert_failure();
     let stdout = String::from_utf8(malformed_replay.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("failed to read 1 corpus entries from malformed-corpus"), "{stdout}");
-});
+}
 
-forgetest_init!(forge_fuzz_commands_read_generated_corpus_roots, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_commands_read_generated_corpus_roots(prj: _, cmd: _) {
     prj.initialize_default_contracts();
     prj.update_config(|config| {
         config.fuzz.runs = 8;
@@ -2712,9 +4478,10 @@ contract ForgeFuzzGeneratedCorpusTest is Test {
         ["invariant_corpus", "ForgeFuzzGeneratedCorpusTest", "worker0", "corpus"]
             .join(std::path::MAIN_SEPARATOR_STR);
     assert!(invariant_stdout.contains(&invariant_corpus_path), "{invariant_stdout}");
-});
+}
 
-forgetest_init!(forge_fuzz_run_keeps_invariant_trace_seeding_opt_in, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_run_keeps_invariant_trace_seeding_opt_in(prj: _, cmd: _) {
     let marker = prj.root().join("unit-trace-seed-ran.txt");
     prj.update_config(|config| {
         config.invariant.runs = 1;
@@ -2765,9 +4532,10 @@ contract ForgeFuzzAutoCorpusSeedTest is Test {
         .join("corpus");
     assert!(!has_regular_file(&corpus_root));
     assert!(!marker.exists());
-});
+}
 
-forgetest_init!(fuzz_branch_frontiers_capture_comparison_for_symbolic_followup, |prj, cmd| {
+#[forgetest_init]
+fn fuzz_branch_frontiers_capture_comparison_for_symbolic_followup(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzFrontier.t.sol",
         r#"
@@ -2877,9 +4645,10 @@ contract ForgeFuzzFrontierTest {
         ])
         .assert_success();
     assert_frontier_artifact("sancov_fuzz_frontiers", true);
-});
+}
 
-forgetest_init!(forge_fuzz_replay_scopes_generated_corpus_root_to_target, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_replay_scopes_generated_corpus_root_to_target(prj: _, cmd: _) {
     prj.add_test(
         "ForgeFuzzGeneratedRootScope.t.sol",
         r#"
@@ -2926,9 +4695,10 @@ contract GeneratedCorpusBTest {
     let stdout = String::from_utf8(replay.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("[PASS] testFuzz_same(uint256) (replay: 1 entries"), "{stdout}");
     assert!(!stdout.contains("corpus replay failed"), "{stdout}");
-});
+}
 
-forgetest_init!(forge_fuzz_replay_scopes_generated_invariant_root_to_target, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_replay_scopes_generated_invariant_root_to_target(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.invariant.fail_on_revert = true;
     });
@@ -3000,10 +4770,11 @@ contract GeneratedInvariantCorpusBTest is Test {
     let stdout = String::from_utf8(replay.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("[PASS] invariant_ok() (replay: 1 entries"), "{stdout}");
     assert!(!stdout.contains("corpus replay failed"), "{stdout}");
-});
+}
 
 // tests that inline max-test-rejects config is properly applied
-forgetest_init!(test_inline_max_test_rejects, |prj, cmd| {
+#[forgetest_init]
+fn test_inline_max_test_rejects(prj: _, cmd: _) {
     prj.add_test(
         "Contract.t.sol",
         r#"
@@ -3023,11 +4794,12 @@ contract InlineMaxRejectsTest is Test {
 [FAIL: `vm.assume` rejected too many inputs (1 allowed)] test_fuzz_bound(uint256) (runs: 0, [AVG_GAS])
 ...
 "#]]);
-});
+}
 
 // Tests that test timeout config is properly applied.
 // If test doesn't timeout after one second, then test will fail with `rejected too many inputs`.
-forgetest_init!(test_fuzz_timeout, |prj, cmd| {
+#[forgetest_init]
+fn test_fuzz_timeout(prj: _, cmd: _) {
     prj.add_test(
         "Contract.t.sol",
         r#"
@@ -3055,9 +4827,10 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
 "#]]);
-});
+}
 
-forgetest_init!(test_fuzz_fail_on_revert, |prj, cmd| {
+#[forgetest_init]
+fn test_fuzz_fail_on_revert(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.fuzz.fail_on_revert = false;
         config.fuzz.seed = Some(U256::from(100u32));
@@ -3158,9 +4931,64 @@ Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing te
 [SEED] (use `--fuzz-seed` to reproduce)
 
 "#]]);
-});
+}
 
-forgetest_init!(forge_fuzz_replay_respects_fuzz_fail_on_revert, |prj, cmd| {
+#[cfg(feature = "monad")]
+#[forgetest_init]
+fn test_fuzz_monad_cheatcode_revert_is_failure(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.fuzz.fail_on_revert = false;
+        config.fuzz.runs = 1;
+    });
+    prj.add_test(
+        "MonadCheatcodeRevert.t.sol",
+        r#"
+pragma solidity ^0.8.0;
+
+interface StaleMonadVm {
+    function removedCheatcode(uint256 value) external;
+}
+
+contract MonadCheatcodeRevertTest {
+    StaleMonadVm constant MONAD_VM =
+        StaleMonadVm(0xc0FFeeCD43A10e1C2b0De63c6CDCFe5B7d0e0CEA);
+
+    function testFuzz_monadVmRevertMustFail(uint256 value) public {
+        MONAD_VM.removedCheatcode(value);
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--network", "monad", "--mc", "MonadCheatcodeRevertTest"])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+[COMPILING_FILES] with [SOLC_VERSION]
+[SOLC_VERSION] [ELAPSED]
+Compiler run successful!
+
+Ran 1 test for test/MonadCheatcodeRevert.t.sol:MonadCheatcodeRevertTest
+[FAIL: unknown monad cheatcode with selector 0x1c0b1af1; check that your MonadVm interface matches this forge version; counterexample: calldata=[..] args=[..]] testFuzz_monadVmRevertMustFail(uint256) (runs: 0, [AVG_GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
+
+Failing tests:
+Encountered 1 failing test in test/MonadCheatcodeRevert.t.sol:MonadCheatcodeRevertTest
+[FAIL: unknown monad cheatcode with selector 0x1c0b1af1; check that your MonadVm interface matches this forge version; counterexample: calldata=[..] args=[..]] testFuzz_monadVmRevertMustFail(uint256) (runs: 0, [AVG_GAS])
+
+Encountered a total of 1 failing tests, 0 tests succeeded
+
+Tip: Run `forge test --rerun` to retry only the 1 failed test
+Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing test in the debugger
+
+[SEED] (use `--fuzz-seed` to reproduce)
+
+"#]]);
+}
+
+#[forgetest_init]
+fn forge_fuzz_replay_respects_fuzz_fail_on_revert(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.fuzz.fail_on_revert = true;
     });
@@ -3217,9 +5045,10 @@ contract ForgeFuzzReplayFailOnRevertTest {
         .assert_failure();
     let stdout = String::from_utf8(replay.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("failed during replay: fuzz call"), "{stdout}");
-});
+}
 
-forgetest_init!(forge_fuzz_replay_replays_persisted_handler_failures, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_replay_replays_persisted_handler_failures(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.invariant.runs = 1;
         config.invariant.depth = 10;
@@ -3269,9 +5098,10 @@ contract ForgeFuzzReplayHandlerFailureTest is Test {
     let stdout = String::from_utf8(replay.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("Assertion Tests: 1 assertion bug(s) found"), "{stdout}");
     assert!(!stdout.contains("[SKIP: no persisted invariant failure reproduced"), "{stdout}");
-});
+}
 
-forgetest_init!(forge_fuzz_replay_replays_non_anchor_invariant_failure, |prj, cmd| {
+#[forgetest_init]
+fn forge_fuzz_replay_replays_non_anchor_invariant_failure(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.invariant.runs = 1;
         config.invariant.depth = 1;
@@ -3317,11 +5147,12 @@ contract ForgeFuzzReplayNonAnchorInvariantTest is Test {
     let stdout = String::from_utf8(replay.get_output().stdout.clone()).unwrap();
     assert!(stdout.contains("[FAIL: middle broken]"), "{stdout}");
     assert!(!stdout.contains("[SKIP: no persisted invariant failure reproduced"), "{stdout}");
-});
+}
 
 // Test 256 runs regardless number of test rejects.
 // <https://github.com/foundry-rs/foundry/issues/9054>
-forgetest_init!(test_fuzz_runs_with_rejects, |prj, cmd| {
+#[forgetest_init]
+fn test_fuzz_runs_with_rejects(prj: _, cmd: _) {
     prj.add_test(
         "FuzzWithRejectsTest.t.sol",
         r#"
@@ -3348,11 +5179,12 @@ Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
 
 "#]]);
-});
+}
 
 // Test that counterexample is not replayed if test changes.
 // <https://github.com/foundry-rs/foundry/issues/11927>
-forgetest_init!(test_fuzz_replay_with_changed_test, |prj, cmd| {
+#[forgetest_init]
+fn test_fuzz_replay_with_changed_test(prj: _, cmd: _) {
     prj.update_config(|config| config.fuzz.seed = Some(U256::from(100u32)));
     prj.add_test(
         "Counter.t.sol",
@@ -3451,9 +5283,73 @@ Encountered 1 failing test in test/Counter.t.sol:CounterTest
 ...
 
 "#]]);
-});
+}
 
-forgetest_init!(fuzz_basic, |prj, cmd| {
+#[forgetest_init]
+fn test_fuzz_stale_success_does_not_consume_run(prj: _, cmd: _) {
+    prj.update_config(|config| {
+        config.fuzz.runs = 1;
+        config.fuzz.seed = Some(U256::ONE);
+        config.fuzz.dictionary.dictionary_weight = 0;
+    });
+    prj.add_test(
+        "StaleFailure.t.sol",
+        r#"
+contract StaleFailureTest {
+    error Nonzero(uint256 value);
+
+    function testFuzz_slot(uint256 value) public pure {
+        if (value != 0) revert Nonzero(value);
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mc", "StaleFailureTest", "-j1"]).assert_failure();
+
+    let failure_file = prj.root().join("cache/fuzz/failures/StaleFailureTest/testFuzz_slot");
+    let mut failure: BaseCounterExample =
+        serde_json::from_slice(&std::fs::read(&failure_file).unwrap()).unwrap();
+    let generated_calldata = failure.calldata.clone();
+    assert_ne!(U256::from_be_slice(&generated_calldata[4..]), U256::ZERO);
+
+    let selector = generated_calldata[..4].to_vec();
+    failure.calldata = [selector.as_slice(), &[0; 32]].concat().into();
+    failure.args = Some("0".to_string());
+    failure.raw_args = Some("0".to_string());
+    std::fs::write(&failure_file, serde_json::to_vec(&failure).unwrap()).unwrap();
+
+    cmd.forge_fuse().args(["test", "--mc", "StaleFailureTest", "-j1"]).assert_failure();
+
+    let failure: BaseCounterExample =
+        serde_json::from_slice(&std::fs::read(&failure_file).unwrap()).unwrap();
+    assert_eq!(failure.calldata, generated_calldata);
+    assert_eq!(failure.fuzz.seed, Some(U256::ONE));
+    assert_eq!(failure.fuzz.run, Some(1));
+    assert_eq!(failure.fuzz.worker, Some(0));
+
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--mc",
+            "StaleFailureTest",
+            "--fuzz-seed",
+            "1",
+            "--fuzz-run",
+            "1",
+            "--fuzz-worker",
+            "0",
+            "-j1",
+        ])
+        .assert_failure();
+
+    let failure: BaseCounterExample =
+        serde_json::from_slice(&std::fs::read(&failure_file).unwrap()).unwrap();
+    assert_eq!(failure.calldata, generated_calldata);
+}
+
+#[forgetest_init]
+fn fuzz_basic(prj: _, cmd: _) {
     prj.add_test(
         "Fuzz.t.sol",
         r#"
@@ -3507,91 +5403,10 @@ Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing te
 [SEED] (use `--fuzz-seed` to reproduce)
 
 "#]]);
-});
-
-// Test that showcases PUSH collection on normal fuzzing.
-// Ignored until we collect them in a smarter way.
-forgetest_init!(
-    #[ignore]
-    fuzz_collection,
-    |prj, cmd| {
-        prj.update_config(|config| {
-            config.invariant.depth = 100;
-            config.invariant.runs = 1000;
-            config.fuzz.runs = 1000;
-            config.fuzz.seed = Some(U256::from(6u32));
-        });
-        prj.add_test(
-            "FuzzCollection.t.sol",
-            r#"
-import "forge-std/Test.sol";
-
-contract SampleContract {
-    uint256 public counter;
-    uint256 public counterX2;
-    address public owner = address(0xBEEF);
-    bool public found_needle;
-
-    event Incremented(uint256 counter);
-
-    modifier onlyOwner() {
-        require(msg.sender == owner, "ONLY_OWNER");
-        _;
-    }
-
-    function compare(uint256 val) public {
-        if (val == 0x4446) {
-            found_needle = true;
-        }
-    }
-
-    function incrementBy(uint256 numToIncrement) public onlyOwner {
-        counter += numToIncrement;
-        counterX2 += numToIncrement * 2;
-
-        emit Incremented(counter);
-    }
-
-    function breakTheInvariant(uint256 x) public {
-        if (x == 0x5556) {
-            counterX2 = 0;
-        }
-    }
 }
 
-contract SampleContractTest is Test {
-    event Incremented(uint256 counter);
-
-    SampleContract public sample;
-
-    function setUp() public {
-        sample = new SampleContract();
-    }
-
-    function testIncrement(address caller) public {
-        vm.startPrank(address(caller));
-
-        vm.expectRevert("ONLY_OWNER");
-        sample.incrementBy(1);
-    }
-
-    function testNeedle(uint256 needle) public {
-        sample.compare(needle);
-        require(!sample.found_needle(), "needle found.");
-    }
-
-    function invariantCounter() public {
-        require(sample.counter() * 2 == sample.counterX2(), "broken counter.");
-    }
-}
-   "#,
-        );
-
-        cmd.args(["test"]).assert_failure().stdout_eq(str![[r#""#]]);
-    }
-);
-
-forgetest_init!(fuzz_failure_persist, |prj, cmd| {
+#[forgetest_init]
+fn fuzz_failure_persist(prj: _, cmd: _) {
     let persist_dir = prj.cache().parent().unwrap().join("persist");
     assert!(!persist_dir.exists());
     prj.update_config(|config| {
@@ -3663,11 +5478,43 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
     });
     check(&mut cmd, false);
     assert!(new_persist_dir.exists());
-});
+}
+
+#[forgetest_init]
+fn zero_fuzz_runs_rejected(prj: _, cmd: _) {
+    prj.update_config(|config| config.fuzz.runs = 0);
+    prj.add_test(
+        "ZeroFuzzRuns.t.sol",
+        r#"
+contract ZeroFuzzRunsTest {
+    function testFuzz_value(uint256) external pure {}
+}
+   "#,
+    );
+
+    let output = cmd.arg("test").assert_failure();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(stderr.contains("`fuzz.runs` must be greater than 0"), "{stderr}");
+
+    prj.update_config(|config| config.fuzz.runs = 1);
+    prj.add_test(
+        "ZeroFuzzRuns.t.sol",
+        r#"
+contract ZeroFuzzRunsTest {
+    /// forge-config: default.fuzz.runs = 0
+    function testFuzz_value(uint256) external pure {}
+}
+   "#,
+    );
+    let output = cmd.forge_fuse().arg("test").assert_failure();
+    let stdout = String::from_utf8_lossy(&output.get_output().stdout);
+    assert!(stdout.contains("`fuzz.runs` must be greater than 0"), "{stdout}");
+}
 
 // https://github.com/foundry-rs/foundry/pull/735 behavior changed with https://github.com/foundry-rs/foundry/issues/3521
 // random values (instead edge cases) are generated if no fixtures defined
-forgetest_init!(fuzz_int, |prj, cmd| {
+#[forgetest_init]
+fn fuzz_int(prj: _, cmd: _) {
     prj.add_test(
         "FuzzInt.t.sol",
         r#"
@@ -3745,9 +5592,10 @@ Suite result: FAILED. 1 passed; 9 failed; 0 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 1 tests passed, 9 failed, 0 skipped (10 total tests)
 ...
 "#]]);
-});
+}
 
-forgetest_init!(fuzz_positive, |prj, cmd| {
+#[forgetest_init]
+fn fuzz_positive(prj: _, cmd: _) {
     prj.add_test(
         "FuzzPositive.t.sol",
         r#"
@@ -3780,11 +5628,12 @@ Suite result: ok. 3 passed; 0 failed; 0 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 3 tests passed, 0 failed, 0 skipped (3 total tests)
 
 "#]]);
-});
+}
 
 // https://github.com/foundry-rs/foundry/pull/735 behavior changed with https://github.com/foundry-rs/foundry/issues/3521
 // random values (instead edge cases) are generated if no fixtures defined
-forgetest_init!(fuzz_uint, |prj, cmd| {
+#[forgetest_init]
+fn fuzz_uint(prj: _, cmd: _) {
     prj.update_config(|config| {
         config.fuzz.seed = Some(U256::from(100u32));
     });
@@ -3848,9 +5697,10 @@ Ran 7 tests for test/FuzzUint.t.sol:FuzzNumbersTest
 Suite result: FAILED. 1 passed; 6 failed; 0 skipped; [ELAPSED]
 ...
 "#]]);
-});
+}
 
-forgetest_init!(should_fuzz_literals, |prj, cmd| {
+#[forgetest_init]
+fn should_fuzz_literals(prj: _, cmd: _) {
     // Add a source with magic (literal) values
     prj.add_source(
         "Magic.sol",
@@ -3952,7 +5802,7 @@ Encountered a total of 1 failing tests, 0 tests succeeded
     test_literal(500, "testFuzz_BytesFromHex", "bytes", "0xdeadbeef");
     test_literal(600, "testFuzz_String", "string", "\"xyzzy\"");
     test_literal(999, "testFuzz_BytesFromString", "bytes", "0x78797a7a79"); // abi.encodePacked("xyzzy")
-});
+}
 
 // Tests that `vm.randomUint()` produces different values across fuzz runs.
 // Regression test for https://github.com/foundry-rs/foundry/issues/12817
@@ -3961,7 +5811,8 @@ Encountered a total of 1 failing tests, 0 tests succeeded
 // in every fuzz run because the RNG was seeded identically for each run.
 // This test verifies that with many fuzz runs and a small range, we eventually
 // hit value 0, which proves the RNG varies across runs.
-forgetest_init!(test_fuzz_random_uint_varies_across_runs, |prj, cmd| {
+#[forgetest_init]
+fn test_fuzz_random_uint_varies_across_runs(prj: _, cmd: _) {
     prj.add_test(
         "RandomFuzzTest.t.sol",
         r#"
@@ -3989,9 +5840,10 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
 Ran 1 test suite [ELAPSED]: 0 tests passed, 1 failed, 0 skipped (1 total tests)
 ...
 "#]]);
-});
+}
 
-forgetest_init!(test_fuzz_run_replays_random_uint_failure, |prj, cmd| {
+#[forgetest_init]
+fn test_fuzz_run_replays_random_uint_failure(prj: _, cmd: _) {
     prj.add_test(
         "RandomFuzzTest.t.sol",
         r#"
@@ -4024,7 +5876,7 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
         prj.root().join("cache/fuzz/failures/RandomFuzzTest/testFuzz_randomUint_shouldFail");
     let persisted_failure: BaseCounterExample =
         serde_json::from_slice(&std::fs::read(&failure_file).unwrap()).unwrap();
-    assert_eq!(persisted_failure.fuzz.seed, Some(U256::from(1)));
+    assert_eq!(persisted_failure.fuzz.seed, Some(U256::ONE));
     assert_eq!(persisted_failure.fuzz.worker, Some(0));
     let fuzz_run = persisted_failure.fuzz.run.unwrap().to_string();
 
@@ -4043,9 +5895,77 @@ Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
         .stdout_eq(expected_output.clone());
 
     cmd.forge_fuse().args(["test", "--rerun", "-j1"]).assert_failure().stdout_eq(expected_output);
-});
+}
 
-forgetest_init!(test_fuzz_rerun_replays_random_uint_failure_without_seed, |prj, cmd| {
+#[forgetest_init]
+fn test_fuzz_run_replays_calldata_failure_after_rejects(prj: _, cmd: _) {
+    prj.add_test(
+        "FuzzReplayTest.t.sol",
+        r#"
+pragma solidity >=0.8.0;
+
+import {Test} from "forge-std/Test.sol";
+
+contract FuzzReplayTest is Test {
+    function testFuzz_replayAfterReject(uint256 x) public pure {
+        vm.assume(x != 0);
+        assert(x != 1);
+    }
+}
+   "#,
+    );
+
+    cmd.args(["test", "--fuzz-seed", "1", "--mt", "testFuzz_replayAfterReject", "-j1"])
+        .assert_failure();
+
+    let failure_file =
+        prj.root().join("cache/fuzz/failures/FuzzReplayTest/testFuzz_replayAfterReject");
+    let persisted_failure: BaseCounterExample =
+        serde_json::from_slice(&std::fs::read(&failure_file).unwrap()).unwrap();
+    assert_eq!(persisted_failure.fuzz.run, Some(4));
+
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--fuzz-seed",
+            "1",
+            "--fuzz-run",
+            "2",
+            "--mt",
+            "testFuzz_replayAfterReject",
+            "-j1",
+        ])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+Ran 1 test for test/FuzzReplayTest.t.sol:FuzzReplayTest
+[PASS] testFuzz_replayAfterReject(uint256) (runs: 1, [AVG_GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+
+    cmd.forge_fuse()
+        .args([
+            "test",
+            "--fuzz-seed",
+            "1",
+            "--fuzz-run",
+            "4",
+            "--mt",
+            "testFuzz_replayAfterReject",
+            "-j1",
+        ])
+        .assert_failure().stdout_eq(str![[r#"
+...
+Ran 1 test for test/FuzzReplayTest.t.sol:FuzzReplayTest
+[FAIL: panic: assertion failed (0x01); counterexample: calldata=0xffdf48cd0000000000000000000000000000000000000000000000000000000000000001 args=[1]] testFuzz_replayAfterReject(uint256) (runs: 0, [AVG_GAS])
+Suite result: FAILED. 0 passed; 1 failed; 0 skipped; [ELAPSED]
+...
+"#]]);
+}
+
+#[forgetest_init]
+fn test_fuzz_rerun_replays_random_uint_failure_without_seed(prj: _, cmd: _) {
     prj.add_test(
         "RandomFuzzTest.t.sol",
         r#"
@@ -4118,11 +6038,12 @@ Tip: Run `forge test --debug --match-test <TEST_NAME>` to inspect one failing te
     let assert = cmd.forge_fuse().args(["test", "--rerun", "-j1"]).assert_failure();
     let stdout = String::from_utf8_lossy(&assert.get_output().stdout);
     assert_eq!(random_failure_reason(&stdout), reason, "{stdout}");
-});
+}
 
 // Fuzzed enum inputs must stay within `0..variant_count`, else the contract rejects them with
 // `Panic(0x21)` when decoding, before the test body runs. https://github.com/foundry-rs/foundry/issues/6623
-forgetest_init!(fuzz_bounds_enum_inputs, |prj, cmd| {
+#[forgetest_init]
+fn fuzz_bounds_enum_inputs(prj: _, cmd: _) {
     // File-level enum in a non-test source, used as a struct field below, to exercise enum
     // collection from outside the test file.
     prj.add_source(
@@ -4186,7 +6107,209 @@ Ran 1 test suite [ELAPSED]: 4 tests passed, 0 failed, 0 skipped (4 total tests)
 
 "#]
     ]);
-});
+}
+
+#[forgetest_init]
+fn fuzz_mutations_preserve_enum_bounds(prj: _, cmd: _) {
+    let corpus_dir = prj.root().join("enum-corpus");
+    prj.update_config(|config| {
+        config.fuzz.runs = 256;
+        config.fuzz.seed = Some(U256::ONE);
+        config.fuzz.corpus.corpus_dir = Some(corpus_dir.clone());
+        config.fuzz.corpus.corpus_random_sequence_weight = 0;
+        let weights = &mut config.fuzz.corpus.mutation_weights;
+        weights.mutation_weight_splice = 0;
+        weights.mutation_weight_repeat = 0;
+        weights.mutation_weight_interleave = 0;
+        weights.mutation_weight_prefix = 0;
+        weights.mutation_weight_suffix = 0;
+        weights.mutation_weight_abi = 1;
+        weights.mutation_weight_cmp = 0;
+    });
+    prj.add_test(
+        "FuzzEnumMutation.t.sol",
+        r#"
+contract FuzzEnumMutation {
+    enum Choice { A, B, C }
+
+    function testEnum(Choice) public pure {}
+}
+   "#,
+    );
+
+    cmd.args(["test", "--mc", "FuzzEnumMutation", "-j1"]).assert_success().stdout_eq(str![[r#"
+...
+Ran 1 test for test/FuzzEnumMutation.t.sol:FuzzEnumMutation
+[PASS] testEnum(uint8) (runs: 256, [AVG_GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
+
+"#]]);
+
+    std::fs::remove_dir_all(&corpus_dir).unwrap();
+    prj.clear_cache_dir();
+    prj.update_config(|config| {
+        let weights = &mut config.fuzz.corpus.mutation_weights;
+        weights.mutation_weight_abi = 0;
+        weights.mutation_weight_cmp = 1;
+    });
+    prj.add_test(
+        "FuzzEnumMutation.t.sol",
+        r#"
+contract FuzzEnumMutation {
+    enum Choice { A, B, C }
+
+    function testEnum(Choice) public pure {
+        uint256 raw;
+        assembly {
+            raw := calldataload(4)
+        }
+        require(raw != 255, "unreachable for a valid enum");
+    }
+}
+   "#,
+    );
+
+    cmd.forge_fuse().args(["test", "--mc", "FuzzEnumMutation", "-j1"]).assert_success().stdout_eq(
+        str![[r#"
+...
+Ran 1 test for test/FuzzEnumMutation.t.sol:FuzzEnumMutation
+[PASS] testEnum(uint8) (runs: 256, [AVG_GAS])
+Suite result: ok. 1 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 1 tests passed, 0 failed, 0 skipped (1 total tests)
+
+"#]],
+    );
+}
+
+const FUZZ_CASE_ISOLATION: &str = r#"
+import {Test} from "forge-std/Test.sol";
+
+abstract contract FuzzCaseIsolation is Test {
+    address constant TARGET = address(0x10000);
+    address constant PRANK = address(0x20000);
+    uint256 counter;
+
+    function setUp() public virtual {
+        counter = 7;
+        vm.warp(123);
+        vm.roll(456);
+    }
+
+    function sender() external view returns (address) {
+        return msg.sender;
+    }
+
+    function testFuzzAcceptedCaseIsolation(uint256) public {
+        checkAndMutate();
+    }
+
+    function testFuzzRejectedCaseIsolation(bool accept) public {
+        checkAndMutate();
+        // Rejection must discard both EVM writes and cheatcode environment and prank changes.
+        vm.assume(accept);
+    }
+
+    function checkAndMutate() internal {
+        require(counter == 7, "case storage leaked");
+        require(block.timestamp == 123, "case timestamp leaked");
+        require(block.number == 456, "case block leaked");
+        require(this.sender() == address(this), "case prank leaked");
+        (bool ok, bytes memory output) = TARGET.staticcall("");
+        require(ok && abi.decode(output, (uint256)) == 41, "backing storage leaked");
+
+        counter = 8;
+        vm.store(TARGET, bytes32(0), bytes32(uint256(99)));
+        (ok, output) = TARGET.staticcall("");
+        require(ok && abi.decode(output, (uint256)) == 99, "case write missing");
+        vm.warp(124);
+        vm.roll(457);
+        vm.startPrank(PRANK);
+        require(this.sender() == PRANK, "case prank missing");
+        // Leave the prank and environment changes active at the end of the case.
+    }
+}
+
+contract LocalFuzzCaseIsolationTest is FuzzCaseIsolation {
+    function setUp() public override {
+        super.setUp();
+        // Returns storage slot zero for any calldata.
+        vm.etch(TARGET, hex"60005460005260206000f3");
+        vm.store(TARGET, bytes32(0), bytes32(uint256(41)));
+    }
+}
+
+// The fork supplies TARGET's code and storage.
+contract ForkFuzzCaseIsolationTest is FuzzCaseIsolation {}
+"#;
+
+// Each stateless fuzz case starts from the post-setup state, whether the previous case was
+// accepted or rejected by `vm.assume`.
+#[forgetest_init]
+fn fuzz_cases_start_from_setup_state(prj: _, cmd: _) {
+    prj.add_test("FuzzCaseIsolation.t.sol", FUZZ_CASE_ISOLATION);
+
+    cmd.args([
+        "test",
+        "--mc",
+        "^LocalFuzzCaseIsolationTest$",
+        "--fuzz-runs",
+        "16",
+        "--fuzz-seed",
+        "1",
+    ])
+    .assert_success()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/FuzzCaseIsolation.t.sol:LocalFuzzCaseIsolationTest
+[PASS] testFuzzAcceptedCaseIsolation(uint256) (runs: 16, [AVG_GAS])
+[PASS] testFuzzRejectedCaseIsolation(bool) (runs: 16, [AVG_GAS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
+
+"#]]);
+}
+
+// Same as `fuzz_cases_start_from_setup_state`, with the target's code and storage read from a
+// fork.
+#[forgetest_init]
+async fn fuzz_cases_start_from_setup_state_fork(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let target = Address::from_word(B256::from(U256::from(0x10000)));
+    api.anvil_set_code(target, bytes!("60005460005260206000f3")).await.unwrap();
+    api.anvil_set_storage_at(target, U256::ZERO, B256::from(U256::from(41))).await.unwrap();
+    api.anvil_mine(Some(U256::ONE), None).await.unwrap();
+
+    prj.add_test("FuzzCaseIsolation.t.sol", FUZZ_CASE_ISOLATION);
+
+    cmd.args([
+        "test",
+        "--mc",
+        "^ForkFuzzCaseIsolationTest$",
+        "--fuzz-runs",
+        "16",
+        "--fuzz-seed",
+        "1",
+        "--fork-url",
+        &handle.http_endpoint(),
+        "--fork-block-number",
+        "1",
+    ])
+    .assert_success()
+    .stdout_eq(str![[r#"
+...
+Ran 2 tests for test/FuzzCaseIsolation.t.sol:ForkFuzzCaseIsolationTest
+[PASS] testFuzzAcceptedCaseIsolation(uint256) (runs: 16, [AVG_GAS])
+[PASS] testFuzzRejectedCaseIsolation(bool) (runs: 16, [AVG_GAS])
+Suite result: ok. 2 passed; 0 failed; 0 skipped; [ELAPSED]
+
+Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
+
+"#]]);
+}
 
 fn random_failure_reason(stdout: &str) -> String {
     Regex::new(r"\[FAIL: (Random\([^)]+\))")
@@ -4194,4 +6317,146 @@ fn random_failure_reason(stdout: &str) -> String {
         .captures(stdout)
         .unwrap_or_else(|| panic!("{stdout}"))[1]
         .to_string()
+}
+
+// `forge fuzz replay` warns when a persisted failure is replayed at a different fork block, and
+// keeps persisted handler failures it cannot judge on the changed state. Forks selected by
+// `beforeTestSetup` count as the recorded fork block.
+#[forgetest_init]
+async fn fuzz_replay_warns_on_fork_block_change(prj: _, cmd: _) {
+    let (api, handle) = spawn(NodeConfig::test()).await;
+    let fork_url = handle.http_endpoint();
+    prj.update_config(|config| {
+        config.invariant.runs = 1;
+        config.invariant.depth = 5;
+    });
+    prj.add_test(
+        "ForkBlockReplay.t.sol",
+        &r#"
+contract Touch {
+    bool public touched;
+    function touch() external { touched = true; }
+}
+
+contract BlockAssert {
+    function poke() external { assert(block.number != 0); }
+}
+
+contract ForkBlockFuzzTest {
+    function testFuzz_block(uint256) public view {
+        require(block.number != 0, "block 0");
+    }
+}
+
+contract ForkBlockInvariantTest {
+    Touch target;
+    function setUp() public { target = new Touch(); }
+    function invariant_block() public view {
+        require(block.number != 0 || !target.touched(), "block 0");
+    }
+}
+
+contract ForkBlockHandlerTest {
+    BlockAssert target;
+    function setUp() public { target = new BlockAssert(); }
+    function invariant_ok() public view {}
+}
+
+interface Vm {
+    function createSelectFork(string calldata url) external returns (uint256);
+}
+
+contract BeforeSetupForkTest {
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+
+    function beforeTestSetup(bytes4) public view returns (bytes[] memory calls) {
+        calls = new bytes[](1);
+        calls[0] = abi.encodeCall(this.forkAnvil, ());
+    }
+
+    function forkAnvil() public {
+        vm.createSelectFork("FORK_URL");
+    }
+
+    function testFuzz_beforeSetupBlock(uint256) public view {
+        require(block.number != 0, "block 0");
+    }
+}
+   "#
+        .replace("FORK_URL", &fork_url),
+    );
+
+    cmd.args(["test", "--fork-url", &fork_url, "--mc", "^ForkBlock"]).assert_failure();
+    let handlers_dir = prj.root().join("cache/invariant/failures/ForkBlockHandlerTest/handlers");
+    assert_eq!(find_json_files(&handlers_dir).len(), 1);
+    cmd.forge_fuse().args(["test", "--mc", "BeforeSetupForkTest"]).assert_failure();
+
+    api.anvil_mine(Some(U256::ONE), None).await.unwrap();
+
+    cmd.forge_fuse()
+        .args(["fuzz", "replay", "--mc", "BeforeSetupForkTest"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+[PASS] testFuzz_beforeSetupBlock(uint256) (runs: 1, [AVG_GAS])
+...
+"#]])
+        .stderr_eq(str![[r#"
+Warning: Persisted failure for testFuzz_beforeSetupBlock was recorded at fork block 0 but is replayed at block 1; pin the fork block (e.g. `--fork-block-number 0` or a block in `vm.createSelectFork`) to replay it against the recorded state.
+
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["fuzz", "replay", "--fork-url", &fork_url, "--mt", "testFuzz_block"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+[PASS] testFuzz_block(uint256) (runs: 1, [AVG_GAS])
+...
+"#]])
+        .stderr_eq(str![[r#"
+Warning: Persisted failure for testFuzz_block was recorded at fork block 0 but is replayed at block 1; pin the fork block (e.g. `--fork-block-number 0` or a block in `vm.createSelectFork`) to replay it against the recorded state.
+
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["fuzz", "replay", "--fork-url", &fork_url, "--mt", "invariant_block"])
+        .assert_success()
+        .stdout_eq(str![[r#"
+...
+[SKIP: no persisted invariant failure reproduced for selected invariants] invariant_block() ([GAS])
+...
+"#]])
+        .stderr_eq(str![[r#"
+Warning: Persisted failure for invariant_block was recorded at fork block 0 but is replayed at block 1; pin the fork block (e.g. `--fork-block-number 0` or a block in `vm.createSelectFork`) to replay it against the recorded state.
+
+"#]]);
+
+    cmd.forge_fuse()
+        .args(["fuzz", "replay", "--fork-url", &fork_url, "--mc", "ForkBlockHandlerTest"])
+        .assert_success()
+        .stderr_eq(str![[r#"
+Warning: Persisted failure for [..] was recorded at fork block 0 but is replayed at block 1; pin the fork block (e.g. `--fork-block-number 0` or a block in `vm.createSelectFork`) to replay it against the recorded state.
+
+"#]]);
+    assert_eq!(find_json_files(&handlers_dir).len(), 1);
+
+    cmd.forge_fuse()
+        .args([
+            "fuzz",
+            "replay",
+            "--fork-url",
+            &fork_url,
+            "--fork-block-number",
+            "0",
+            "--mt",
+            "testFuzz_block",
+        ])
+        .assert_failure()
+        .stdout_eq(str![[r#"
+...
+[FAIL: block 0; counterexample: [..]] testFuzz_block(uint256) (block: 0) (runs: 0, [AVG_GAS])
+...
+"#]])
+        .stderr_eq(str![""]);
 }

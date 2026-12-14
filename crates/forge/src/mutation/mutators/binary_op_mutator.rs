@@ -23,10 +23,11 @@ impl Mutator for BinaryOpMutator {
             BinOpKind::And,
         ];
 
+        // `>>>` is parsed but not implemented for integer types in Solidity, so a `Sar` mutant
+        // never compiles and only costs a build per mutation site.
         let operations_num_bitwise = vec![
             BinOpKind::Shr,
             BinOpKind::Shl,
-            BinOpKind::Sar,
             BinOpKind::BitAnd,
             BinOpKind::BitOr,
             BinOpKind::BitXor,
@@ -119,7 +120,9 @@ fn get_bin_op_parts<'a>(
     match &expr.kind {
         ExprKind::Assign(lhs, Some(op), rhs) => Ok((*op, op.span, lhs, rhs, true)),
         ExprKind::Binary(lhs, op, rhs) => Ok((*op, op.span, lhs, rhs, false)),
-        _ => eyre::bail!("BinaryOpMutator: unexpected expression kind"),
+        _ => {
+            eyre::bail!("BinaryOpMutator: unexpected expression kind");
+        }
     }
 }
 

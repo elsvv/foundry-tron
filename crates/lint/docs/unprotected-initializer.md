@@ -1,11 +1,11 @@
 # Unprotected initializer
 
-`unprotected-initializer` flags upgradeable contracts whose public or external initializer can
-still be called directly on an implementation contract that exposes a destructive entry point.
+**Severity**: `High`
+**ID**: `unprotected-initializer`
 
-## What it detects
+## What it does
 
-This lint reports initializer-like functions that:
+Reports initializer-like functions that:
 
 - are public or external;
 - are marked with `initializer` or `reinitializer`;
@@ -14,7 +14,15 @@ This lint reports initializer-like functions that:
 - are in a contract with a public or external `delegatecall`, `callcode`, or `selfdestruct` path
   that is not restricted to proxy calls with `onlyProxy`.
 
-## Examples
+## Why is this bad?
+
+An attacker may initialize the implementation directly and gain authority over implementation
+state or its privileged entry points. Consequences depend on the reachable operations and the
+target chain's fork rules: `selfdestruct` does not universally delete an already deployed
+contract. Review the implementation's access controls and initialization separately from the
+proxy's state.
+
+## Example
 
 ```solidity
 contract Vault is Initializable {
@@ -31,7 +39,11 @@ contract Vault is Initializable {
 }
 ```
 
-Prefer locking the implementation contract during deployment:
+Use instead:
+
+Disable direct implementation initialization in the constructor. This example also removes the
+unnecessary public delegatecall entry point; adding `_disableInitializers()` alone would not
+protect that unrestricted function.
 
 ```solidity
 contract Vault is Initializable {
@@ -47,14 +59,9 @@ contract Vault is Initializable {
 }
 ```
 
-## Configuration
-
-This lint has no additional configuration.
-
 ## Notes
 
-The lint is intentionally local: it does not inspect deployment scripts to prove whether a proxy is
-initialized atomically. It focuses on implementation contracts that remain directly initializable
-and can reach code paths that may destroy or replace implementation state.
-
-The `onlyProxy` exemption is a name-based heuristic for common UUPS implementations.
+This rule concerns direct initialization of the implementation. Separately ensure the
+proxy is initialized atomically during deployment.
+The `onlyProxy` exemption recognizes the modifier's name; it does not verify a custom
+modifier's implementation.

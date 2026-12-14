@@ -5,32 +5,19 @@ use alloy_primitives::{
 use eyre::Result;
 use foundry_cli::opts::TempoOpts;
 use foundry_common::tempo::ResolvedSessionSigner;
-use foundry_wallets::{TempoAccessKeyConfig, WalletSigner};
+use foundry_wallets::TempoAccountsWallet;
 use itertools::Itertools;
 
 /// A transaction sender scoped to one chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SignerScope {
-    chain: u64,
-    sender: Address,
+    pub(crate) chain: u64,
+    pub(crate) sender: Address,
 }
 
 impl SignerScope {
     pub(crate) const fn new(chain: u64, sender: Address) -> Self {
         Self { chain, sender }
-    }
-}
-
-/// A remaining unsigned script transaction, represented only by the data needed for signer lookup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RemainingScriptTransaction {
-    pub(crate) chain: u64,
-    pub(crate) from: Address,
-}
-
-impl RemainingScriptTransaction {
-    pub(crate) const fn scope(&self) -> SignerScope {
-        SignerScope::new(self.chain, self.from)
     }
 }
 
@@ -59,13 +46,14 @@ fn single_session_sender(required_addresses: &AddressHashSet) -> Result<Option<A
 /// Transactions from the session root on any other chain are rejected up front, so callers do not
 /// accidentally fall back to a long-lived root signer for the same session account.
 pub(crate) fn insert_session_access_key_for_remaining_transactions(
-    access_keys: &mut HashMap<SignerScope, (WalletSigner, TempoAccessKeyConfig)>,
+    access_keys: &mut HashMap<SignerScope, TempoAccountsWallet>,
     session: ResolvedSessionSigner,
-    remaining_transactions: &[RemainingScriptTransaction],
+    remaining_transactions: &[SignerScope],
 ) -> Result<()> {
     let chain = session.session.chain_id;
     let root = session.session.root_account;
-    if let Some(tx) = remaining_transactions.iter().find(|tx| tx.from == root && tx.chain != chain)
+    if let Some(tx) =
+        remaining_transactions.iter().find(|tx| tx.sender == root && tx.chain != chain)
     {
         eyre::bail!(
             "Tempo session is for chain {}, but a remaining transaction from session root {} is on chain {}",
@@ -75,8 +63,8 @@ pub(crate) fn insert_session_access_key_for_remaining_transactions(
         );
     }
 
-    if remaining_transactions.iter().any(|tx| tx.from == root) {
-        access_keys.insert(SignerScope::new(chain, root), (session.signer, session.access_key));
+    if remaining_transactions.iter().any(|tx| tx.sender == root) {
+        access_keys.insert(SignerScope::new(chain, root), session.access_key);
     }
 
     Ok(())
@@ -84,8 +72,9 @@ pub(crate) fn insert_session_access_key_for_remaining_transactions(
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
-    use alloy_primitives::{B256, address};
+    use alloy_primitives::B256;
     use alloy_signer::Signer;
     use foundry_common::tempo::{KeyType, SessionEntry, SessionKeyMaterial, SessionStatus};
 
@@ -96,8 +85,8 @@ mod tests {
 
     #[test]
     fn session_sender_requires_single_root_account() {
-        let one = address!("0x1111111111111111111111111111111111111111");
-        let two = address!("0x2222222222222222222222222222222222222222");
+        let one = Address::repeat_byte(0x11);
+        let two = Address::repeat_byte(0x22);
         let single_sender = [one].into_iter().collect();
         let multiple_senders = [one, two].into_iter().collect();
 
@@ -108,7 +97,7 @@ mod tests {
     #[test]
     fn session_access_key_rejects_session_root_on_wrong_chain() {
         let (session, root_address, _) = session_signer(4217);
-        let remaining = [RemainingScriptTransaction { chain: 1, from: root_address }];
+        let remaining = [SignerScope { chain: 1, sender: root_address }];
         let mut access_keys = HashMap::default();
 
         let err = insert_session_access_key_for_remaining_transactions(
@@ -128,30 +117,25 @@ mod tests {
     #[test]
     fn session_access_key_is_inserted_for_session_chain() {
         let (session, root_address, access_key_address) = session_signer(4217);
-        let remaining = [RemainingScriptTransaction { chain: 4217, from: root_address }];
+        let remaining = [SignerScope { chain: 4217, sender: root_address }];
         let mut access_keys = HashMap::default();
 
         insert_session_access_key_for_remaining_transactions(&mut access_keys, session, &remaining)
             .unwrap();
 
-        let (signer, config) =
+        let wallet =
             access_keys.get(&SignerScope::new(4217, root_address)).expect("session access key");
-        assert_eq!(signer.address(), access_key_address);
-        assert_eq!(config.wallet_address, root_address);
-        assert_eq!(config.key_address, access_key_address);
+        assert_eq!(wallet.account(), root_address);
+        assert_eq!(wallet.key_id().unwrap(), access_key_address);
     }
 
     fn session_signer(chain_id: u64) -> (ResolvedSessionSigner, Address, Address) {
         let root = foundry_wallets::utils::create_private_key_signer(ROOT_PRIVATE_KEY).unwrap();
         let root_address = root.address();
-        let signer =
-            foundry_wallets::utils::create_private_key_signer(ACCESS_KEY_PRIVATE_KEY).unwrap();
+        let signer = foundry_wallets::utils::create_local_signer(ACCESS_KEY_PRIVATE_KEY).unwrap();
         let key_address = signer.address();
-        let access_key = TempoAccessKeyConfig {
-            wallet_address: root_address,
-            key_address,
-            key_authorization: None,
-        };
+        let access_key =
+            TempoAccountsWallet::from_secp256k1(root_address, signer, None).with_chain_id(chain_id);
         let session = SessionEntry {
             session_id: B256::ZERO,
             root_account: root_address,
@@ -168,6 +152,6 @@ mod tests {
             }),
         };
 
-        (ResolvedSessionSigner { session, signer, access_key }, root_address, key_address)
+        (ResolvedSessionSigner { session, access_key }, root_address, key_address)
     }
 }

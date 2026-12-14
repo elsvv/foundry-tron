@@ -1,6 +1,9 @@
 use crate::invariant::RandomCallGenerator;
 use alloy_primitives::{Address, B256, Bytes, U256, map::AddressMap};
-use foundry_common::mapping_slots::{MappingSlots, step as mapping_step};
+use foundry_common::mapping_slots::{
+    MappingSlots, PendingMappingHash, capture_hash as capture_mapping_hash,
+    record_hash as record_mapping_hash, step as mapping_step,
+};
 use foundry_evm_core::constants::CHEATCODE_ADDRESS;
 use revm::{
     Inspector,
@@ -35,29 +38,36 @@ pub struct Fuzzer {
     pub max_collected_values: usize,
     /// Mapping accesses observed during execution, used for storage slot sampling.
     pub mapping_slots: Option<AddressMap<MappingSlots>>,
+    /// A 64-byte Keccak operation waiting to be recorded after execution.
+    pending_mapping_hash: Option<PendingMappingHash>,
     /// Whether sub-calls should be buffered for later corpus seeding.
     record_calls: bool,
     /// Sub-calls observed since the last drain.
     observed_calls: Vec<ObservedCall>,
     /// Current EVM call depth. 0 means no active call, 1 means top-level call.
     call_depth: u32,
+    /// Additional network-specific cheatcode addresses that must not be overridden.
+    extra_cheatcode_addresses: &'static [Address],
 }
 
 impl<CTX: ContextTr> Inspector<CTX> for Fuzzer {
     #[inline]
     fn step(&mut self, interp: &mut Interpreter, _context: &mut CTX) {
+        self.capture_mapping_hash(interp);
         // We only collect `stack` and `memory` data before and after calls.
         if self.collect {
             self.collect_data(interp);
-            if let Some(mapping_slots) = &mut self.mapping_slots {
-                mapping_step(mapping_slots, interp);
-            }
         }
+    }
+
+    #[inline]
+    fn step_end(&mut self, interp: &mut Interpreter, _context: &mut CTX) {
+        self.record_mapping_hash(interp);
     }
 
     fn call(&mut self, ecx: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
         // We don't want to override the very first call made to the test contract.
-        if self.call_generator.is_some() && ecx.tx().caller() != inputs.caller {
+        if self.call_generator.is_some() && ecx.tx().caller() != inputs.transfer_from() {
             self.override_call(ecx, inputs);
         }
 
@@ -65,8 +75,8 @@ impl<CTX: ContextTr> Inspector<CTX> for Fuzzer {
         if self.should_record_observed_call(inputs.scheme) {
             self.observed_calls.push(ObservedCall {
                 depth: self.call_depth - 1,
-                caller: inputs.caller,
-                target: inputs.target_address,
+                caller: inputs.transfer_from(),
+                target: inputs.transfer_to(),
                 calldata: inputs.input.bytes(ecx),
                 value: inputs.transfer_value().filter(|value| !value.is_zero()),
             });
@@ -96,6 +106,22 @@ impl<CTX: ContextTr> Inspector<CTX> for Fuzzer {
 }
 
 impl Fuzzer {
+    fn capture_mapping_hash(&mut self, interpreter: &Interpreter) {
+        if let Some(mapping_slots) = &mut self.mapping_slots {
+            mapping_step(mapping_slots, interpreter);
+            self.pending_mapping_hash = capture_mapping_hash(interpreter);
+        }
+    }
+
+    fn record_mapping_hash(&mut self, interpreter: &Interpreter) {
+        if let Some(pending) = self.pending_mapping_hash.take()
+            && interpreter.bytecode.action.is_none()
+            && let Some(mapping_slots) = &mut self.mapping_slots
+        {
+            record_mapping_hash(mapping_slots, interpreter, pending);
+        }
+    }
+
     /// Constructs a new `Fuzzer` inspector.
     pub const fn new(
         max_collected_values: usize,
@@ -107,10 +133,18 @@ impl Fuzzer {
             collected_values: Vec::new(),
             max_collected_values,
             mapping_slots,
+            pending_mapping_hash: None,
             record_calls: false,
             observed_calls: Vec::new(),
             call_depth: 0,
+            extra_cheatcode_addresses: &[],
         }
+    }
+
+    /// Sets additional network-specific cheatcode addresses that must not be overridden.
+    pub const fn with_extra_cheatcode_addresses(mut self, addresses: &'static [Address]) -> Self {
+        self.extra_cheatcode_addresses = addresses;
+        self
     }
 
     /// Enables or disables sub-call buffering.
@@ -129,29 +163,14 @@ impl Fuzzer {
         std::mem::take(&mut self.observed_calls)
     }
 
-    #[cfg(test)]
-    fn record_observed_call(
-        &mut self,
-        caller: Address,
-        target: Address,
-        calldata: Bytes,
-        value: Option<U256>,
-        scheme: CallScheme,
-    ) {
-        if self.should_record_observed_call(scheme) {
-            self.observed_calls.push(ObservedCall {
-                depth: self.call_depth - 1,
-                caller,
-                target,
-                calldata,
-                value,
-            });
-        }
+    #[inline]
+    const fn should_record_observed_call(&self, scheme: CallScheme) -> bool {
+        self.record_calls && self.call_depth > 1 && scheme.is_call()
     }
 
     #[inline]
-    const fn should_record_observed_call(&self, scheme: CallScheme) -> bool {
-        self.record_calls && self.call_depth > 1 && matches!(scheme, CallScheme::Call)
+    fn is_cheatcode_address(&self, address: Address) -> bool {
+        address == CHEATCODE_ADDRESS || self.extra_cheatcode_addresses.contains(&address)
     }
 
     /// Collects `stack` and `memory` values into the fuzz dictionary.
@@ -186,6 +205,7 @@ impl Fuzzer {
     ///
     /// This simulates malicious contracts that immediately reenter when called.
     fn override_call<CTX: ContextTr>(&mut self, ecx: &mut CTX, call: &mut CallInputs) {
+        let target_is_cheatcode = self.is_cheatcode_address(call.transfer_to());
         let Some(ref mut call_generator) = self.call_generator else {
             return;
         };
@@ -200,22 +220,23 @@ impl Fuzzer {
         // We override calls when either the caller OR target is a handler. This covers:
         // 1. EtherStore pattern: handler sends ETH out, attacker reenters handler
         // 2. Rari pattern: external protocol sends ETH to handler, handler reenters protocol
-        if call.caller == call_generator.test_address
-            || call.scheme != CallScheme::Call
+        if call.transfer_from() == call_generator.test_address
+            || !call.scheme.is_call()
             || call_generator.override_depth > 0
-            || call.target_address == CHEATCODE_ADDRESS
+            || target_is_cheatcode
         {
             return;
         }
         {
             let handlers = call_generator.handler_addresses.read();
-            if !handlers.contains(&call.caller) && !handlers.contains(&call.target_address) {
+            if !handlers.contains(&call.transfer_from()) && !handlers.contains(&call.transfer_to())
+            {
                 return;
             }
         }
 
         // There's only a ~27% chance that an override happens (90% * 30% from strategy).
-        let Some(tx) = call_generator.next(call.caller, call.target_address) else {
+        let Some(tx) = call_generator.next(call.transfer_from(), call.transfer_to()) else {
             return;
         };
 
@@ -223,7 +244,8 @@ impl Fuzzer {
         // This simulates a malicious receive() that gets the ETH and then reenters.
         let value = call.transfer_value().unwrap_or_default();
         let has_value = !value.is_zero() && call.gas_limit > 2300;
-        if has_value && ecx.journal_mut().transfer(call.caller, call.target_address, value).is_err()
+        if has_value
+            && ecx.journal_mut().transfer(call.transfer_from(), call.transfer_to(), value).is_err()
         {
             return;
         }
@@ -240,7 +262,8 @@ impl Fuzzer {
         // Clear known_bytecode to force REVM to load bytecode from the new target.
         // Without this, REVM uses cached bytecode from the original target (e.g., empty
         // bytecode for EOA), causing the call to short-circuit before executing any code.
-        call.known_bytecode = (target.info.code_hash, target.info.code.clone().unwrap_or_default());
+        call.known_bytecode =
+            (target.info.code_hash(), target.info.code.clone().unwrap_or_default());
         // Clear value since ETH was already transferred above
         call.value = CallValue::Transfer(alloy_primitives::U256::ZERO);
 
@@ -252,9 +275,78 @@ impl Fuzzer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::keccak256;
+    use foundry_evm_core::constants::MONAD_CHEATCODE_ADDRESS;
+    use revm::{Context, MainContext, bytecode::Bytecode};
 
     fn fuzzer(record_calls: bool) -> Fuzzer {
         Fuzzer::new(16, None).with_call_recording(record_calls)
+    }
+
+    /// Runs [`Inspector::call`] for a call at the current `call_depth` of `fuzzer`.
+    fn observe_call(
+        fuzzer: &mut Fuzzer,
+        caller: Address,
+        target: Address,
+        calldata: Bytes,
+        value: U256,
+        scheme: CallScheme,
+    ) {
+        let mut inputs = CallInputs {
+            input: CallInput::Bytes(calldata),
+            return_memory_offset: 0..0,
+            gas_limit: 0,
+            reservoir: 0,
+            bytecode_address: target,
+            known_bytecode: Default::default(),
+            target_address: target,
+            caller,
+            value: CallValue::Transfer(value),
+            scheme,
+            is_static: false,
+            charged_new_account_state_gas: false,
+        };
+        // `call` enters the new frame, so start from the parent depth.
+        fuzzer.call_depth -= 1;
+        fuzzer.call(&mut Context::mainnet(), &mut inputs);
+    }
+
+    #[test]
+    fn network_cheatcode_addresses_are_opt_in() {
+        let ethereum = Fuzzer::new(16, None);
+        assert!(!ethereum.is_cheatcode_address(MONAD_CHEATCODE_ADDRESS));
+
+        let monad =
+            Fuzzer::new(16, None).with_extra_cheatcode_addresses(&[MONAD_CHEATCODE_ADDRESS]);
+        assert!(monad.is_cheatcode_address(MONAD_CHEATCODE_ADDRESS));
+    }
+
+    #[test]
+    fn mapping_hashes_are_recorded_outside_dictionary_collection() {
+        let key = B256::with_last_byte(1);
+        let parent = B256::with_last_byte(2);
+        let preimage = [key.as_slice(), parent.as_slice()].concat();
+        let result = keccak256(&preimage);
+        let mut interpreter =
+            Interpreter::default().with_bytecode(Bytecode::new_raw(Bytes::from_static(&[
+                revm::bytecode::opcode::KECCAK256,
+            ])));
+        interpreter.memory.resize(64);
+        interpreter.memory.set(0, &preimage);
+        assert!(interpreter.stack.push(U256::from(64)));
+        assert!(interpreter.stack.push(U256::ZERO));
+
+        let mut fuzzer = Fuzzer::new(16, Some(AddressMap::default()));
+        fuzzer.collect = false;
+        fuzzer.capture_mapping_hash(&interpreter);
+
+        interpreter.stack.pop().unwrap();
+        interpreter.stack.pop().unwrap();
+        assert!(interpreter.stack.push(result.into()));
+        fuzzer.record_mapping_hash(&interpreter);
+
+        let slots = fuzzer.mapping_slots.unwrap();
+        assert_eq!(slots[&Address::ZERO].seen_sha3.get(&result), Some(&(key, parent)));
     }
 
     #[test]
@@ -262,11 +354,12 @@ mod tests {
         let mut fuzzer = Fuzzer::new(16, None);
         fuzzer.call_depth = 2;
 
-        fuzzer.record_observed_call(
-            Address::from([0xaa; 20]),
-            Address::from([0x11; 20]),
+        observe_call(
+            &mut fuzzer,
+            Address::repeat_byte(0xaa),
+            Address::repeat_byte(0x11),
             Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
-            Some(U256::from(1)),
+            U256::ONE,
             CallScheme::Call,
         );
 
@@ -278,11 +371,12 @@ mod tests {
         let mut fuzzer = fuzzer(true);
         fuzzer.call_depth = 1;
 
-        fuzzer.record_observed_call(
-            Address::from([0xaa; 20]),
-            Address::from([0x11; 20]),
+        observe_call(
+            &mut fuzzer,
+            Address::repeat_byte(0xaa),
+            Address::repeat_byte(0x11),
             Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
-            None,
+            U256::ZERO,
             CallScheme::Call,
         );
 
@@ -292,18 +386,35 @@ mod tests {
     #[test]
     fn observed_calls_record_subcall_depth_target_calldata_and_value() {
         let mut fuzzer = fuzzer(true);
-        let caller = Address::from([0x11; 20]);
-        let target = Address::from([0x22; 20]);
+        let caller = Address::repeat_byte(0x11);
+        let target = Address::repeat_byte(0x22);
         let calldata = Bytes::from_static(&[0xca, 0xfe, 0xba, 0xbe]);
-        let value = Some(U256::from(7));
+        let value = U256::from(7);
         fuzzer.call_depth = 3;
 
-        fuzzer.record_observed_call(caller, target, calldata.clone(), value, CallScheme::Call);
+        observe_call(&mut fuzzer, caller, target, calldata.clone(), value, CallScheme::Call);
 
         assert_eq!(
             fuzzer.take_observed_calls(),
-            vec![ObservedCall { depth: 2, caller, target, calldata, value }]
+            vec![ObservedCall { depth: 2, caller, target, calldata, value: Some(value) }]
         );
+    }
+
+    #[test]
+    fn observed_calls_drop_zero_value() {
+        let mut fuzzer = fuzzer(true);
+        fuzzer.call_depth = 2;
+
+        observe_call(
+            &mut fuzzer,
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+            U256::ZERO,
+            CallScheme::Call,
+        );
+
+        assert_eq!(fuzzer.take_observed_calls()[0].value, None);
     }
 
     #[test]
@@ -311,11 +422,12 @@ mod tests {
         let mut fuzzer = fuzzer(true);
         fuzzer.call_depth = 2;
 
-        fuzzer.record_observed_call(
-            Address::from([0x11; 20]),
-            Address::from([0x22; 20]),
+        observe_call(
+            &mut fuzzer,
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
             Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
-            None,
+            U256::ZERO,
             CallScheme::DelegateCall,
         );
 
@@ -326,11 +438,12 @@ mod tests {
     fn take_observed_calls_drains_buffer() {
         let mut fuzzer = fuzzer(true);
         fuzzer.call_depth = 2;
-        fuzzer.record_observed_call(
-            Address::from([0xaa; 20]),
-            Address::from([0x33; 20]),
+        observe_call(
+            &mut fuzzer,
+            Address::repeat_byte(0xaa),
+            Address::repeat_byte(0x33),
             Bytes::from_static(&[0x12, 0x34, 0x56, 0x78]),
-            None,
+            U256::ZERO,
             CallScheme::Call,
         );
 

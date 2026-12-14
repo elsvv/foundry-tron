@@ -2,9 +2,7 @@
 
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-
-#[cfg(feature = "optimism")]
-use op_alloy_rpc_types as _;
+#![recursion_limit = "256"]
 
 use crate::{
     error::{NodeError, NodeResult},
@@ -27,7 +25,6 @@ use alloy_signer_local::PrivateKeySigner;
 use eth::backend::fork::ClientFork;
 use eyre::{Result, WrapErr};
 use foundry_common::provider::{ProviderBuilder, RetryProvider};
-pub use foundry_evm::hardfork::EthereumHardfork;
 use foundry_primitives::FoundryNetwork;
 use futures::{FutureExt, TryFutureExt};
 use parking_lot::Mutex;
@@ -43,6 +40,11 @@ use tokio::{
     task::{JoinError, JoinHandle},
 };
 use tracing_subscriber::EnvFilter;
+
+#[cfg(feature = "optimism")]
+use op_alloy_rpc_types as _;
+
+pub use foundry_evm::hardfork::EthereumHardfork;
 
 /// contains the background service that drives the node
 mod service;
@@ -141,12 +143,27 @@ pub async fn try_spawn(mut config: NodeConfig) -> Result<(EthApi<FoundryNetwork>
     let logger = if config.enable_tracing { init_tracing() } else { Default::default() };
     logger.set_enabled(!config.silent);
 
-    let backend = config.setup::<FoundryNetwork>().await?;
+    let init_state = config.init_state.take();
+    let (backend, fork_transaction_replay) = config.setup::<FoundryNetwork>().await?;
 
-    if let Some(state) = config.init_state.clone() {
+    if let Some(state) = init_state {
         backend.load_state(state).await.wrap_err("failed to load init state")?;
     }
 
+    if let Some(replay) = fork_transaction_replay {
+        backend
+            .apply_fork_transaction_replay(replay)
+            .await
+            .wrap_err("failed to replay fork transaction prefix")?;
+    }
+
+    let tempo_consensus_identity = if !config.silent && backend.is_tempo() {
+        Some(backend.tempo_consensus_identity().await?)
+    } else {
+        None
+    };
+
+    backend.commit_startup_fork_cache();
     let backend = Arc::new(backend);
 
     if config.enable_auto_impersonate {
@@ -168,7 +185,7 @@ pub async fn try_spawn(mut config: NodeConfig) -> Result<(EthApi<FoundryNetwork>
         ..
     } = config.clone();
 
-    let pool = Arc::new(Pool::default());
+    let pool = Arc::new(Pool::new(backend.fees().clone()));
 
     let mode = if let Some(block_time) = block_time {
         if mixed_mining {
@@ -185,12 +202,7 @@ pub async fn try_spawn(mut config: NodeConfig) -> Result<(EthApi<FoundryNetwork>
         MiningMode::instant(max_transactions, listener)
     };
 
-    let miner = match &fork {
-        Some(fork) => {
-            Miner::new(mode).with_forced_transactions(fork.config.read().force_transactions.clone())
-        }
-        _ => Miner::new(mode),
-    };
+    let miner = Miner::new(mode.with_coalescing_window(config.transaction_coalescing_window));
 
     let dev_signer: Box<dyn EthSigner<foundry_primitives::FoundryNetwork>> =
         Box::new(DevSigner::new(signer_accounts));
@@ -209,7 +221,7 @@ pub async fn try_spawn(mut config: NodeConfig) -> Result<(EthApi<FoundryNetwork>
 
     let fee_history_cache = Arc::new(Mutex::new(Default::default()));
     let fee_history_service = FeeHistoryService::new(
-        backend.blob_params(),
+        backend.fees().clone(),
         backend.new_block_notifications(),
         Arc::clone(&fee_history_cache),
         StorageInfo::new(Arc::clone(&backend)),
@@ -271,6 +283,14 @@ pub async fn try_spawn(mut config: NodeConfig) -> Result<(EthApi<FoundryNetwork>
     };
 
     handle.print(fork.as_ref())?;
+    if let Some(identity) = tempo_consensus_identity {
+        sh_eprintln!(
+            "\nTempo Consensus\n==================\nIdentity:       {}\nProposer:       {}\nEpoch length:   {}",
+            identity.identity,
+            identity.proposer,
+            identity.epoch_length,
+        )?;
+    }
 
     Ok((api, handle))
 }

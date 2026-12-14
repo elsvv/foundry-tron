@@ -1,14 +1,21 @@
-# require-revert-in-loop
+# `require` or `revert` inside a loop
 
-## Description
+**Severity**: `Low`
+**ID**: `require-revert-in-loop`
 
-Detects `require` calls and `revert` statements inside loops, including checks reached through
-internal helper calls, modifier placeholders, and inline assembly `revert`.
+## What it does
 
-## Why is this bad?
+Reports `require` calls and Solidity or Yul `revert` operations inside loops.
+This includes operations reached through modifiers and internal helpers called from a loop.
+
+## Why restrict this?
 
 A single invalid item can revert the entire loop, which can make batched operations unusable when
 one element fails validation.
+
+Atomic batches may intentionally require every item to succeed. Skip invalid items only when
+partial processing is part of the API's intended behavior; otherwise keep the revert and suppress
+the lint after review.
 
 ## Example
 
@@ -22,7 +29,17 @@ contract Batch {
 }
 ```
 
-## Recommended
+Use instead:
 
-Validate inputs before the loop, skip invalid entries explicitly, or split work into smaller calls
-when one failing element should not revert the whole batch.
+When the batch permits partial processing:
+
+```solidity
+contract Batch {
+    function process(uint256[] calldata values) external {
+        for (uint256 i; i < values.length; ++i) {
+            if (values[i] == 0) continue;
+            // Process valid entries.
+        }
+    }
+}
+```

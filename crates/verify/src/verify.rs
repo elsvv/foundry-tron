@@ -3,7 +3,10 @@
 use crate::{
     RetryArgs,
     etherscan::EtherscanVerificationProvider,
-    provider::{VerificationContext, VerificationProvider, VerificationProviderType},
+    provider::{
+        ExternalVerificationContext, VerificationContext, VerificationProvider,
+        VerificationProviderType,
+    },
     sourcify::SourcifyVerificationProvider,
     tronscan::{TronscanVerificationProvider, resolve_tronscan_hosts},
     utils::wrap_verifier_url_error,
@@ -17,9 +20,9 @@ use foundry_cli::{
     utils::{self, LoadConfig},
 };
 use foundry_common::{ContractsByArtifact, compile::ProjectCompiler};
-use foundry_compilers::{artifacts::EvmVersion, compilers::solc::Solc, info::ContractInfo};
+use foundry_compilers::{artifacts::EvmVersion, info::ContractInfo};
 use foundry_config::{
-    Chain, Config, SolcReq,
+    Chain, Config,
     figment::{
         Error, Metadata, Profile, Provider as FigmentProvider,
         value::{Dict, Map, Value},
@@ -109,10 +112,10 @@ fn classify_verifier_credential_response(
     }
 }
 
-fn parse_http_verifier_url(url: &str, label: &str) -> Result<Url> {
-    let url = Url::parse(url).wrap_err_with(|| format!("invalid {label} URL `{url}`"))?;
+pub(crate) fn parse_http_verifier_url(url: &str, label: &str) -> Result<Url> {
+    let url = Url::parse(url).wrap_err_with(|| format!("invalid {label} URL"))?;
     if !matches!(url.scheme(), "http" | "https") {
-        eyre::bail!("invalid {label} URL `{url}`: URL scheme must be http or https");
+        eyre::bail!("invalid {label} URL: URL scheme must be http or https");
     }
     Ok(url)
 }
@@ -236,7 +239,7 @@ impl VerifierArgs {
                             | VerifierCredentialProbe::Inconclusive,
                         ) => {}
                         Ok(VerifierCredentialProbe::InvalidApiKey) => {
-                            eyre::bail!("verifier credential check failed: invalid API key")
+                            eyre::bail!("verifier credential check failed: invalid API key");
                         }
                     }
                 }
@@ -419,9 +422,9 @@ pub struct VerifyArgs {
     #[arg(long, help_heading = "Compiler options")]
     pub no_auto_detect: bool,
 
-    /// Specify the solc version, or a path to a local solc, to build with.
+    /// Specify the solc version, path, or executable name on `PATH` to build with.
     ///
-    /// Valid values are in the format `x.y.z`, `solc:x.y.z` or `path/to/solc`.
+    /// Valid values are in the format `x.y.z`, `solc:x.y.z`, `path/to/solc`, or `solc`.
     #[arg(long = "use", help_heading = "Compiler options", value_name = "SOLC_VERSION")]
     pub use_solc: Option<String>,
 
@@ -576,27 +579,73 @@ struct ProviderRun {
     required: bool,
 }
 
+#[derive(Clone)]
+enum RunContext {
+    Local(Box<VerificationContext>),
+    External(Box<ExternalVerificationContext>),
+}
+
 impl VerifyArgs {
     /// Run the verify command to submit the contract's source code for verification on etherscan
-    pub async fn run(mut self) -> Result<()> {
-        let config = self.load_config()?;
-
+    pub async fn run(self) -> Result<()> {
         // Tron is config-file driven (`network = "tron"`). It routes to TronScan's keyless,
         // synchronous verify API and must branch *before* the alloy chain-resolution below, which
         // a Tron node's partial `eth_*` surface would make unreliable. Mirrors `forge create`
         // (`create.rs`: `if config.networks.is_tron() { return self.run_tron(config).await; }`).
+        let config = self.load_config()?;
         if config.networks.is_tron() {
             return self.run_tron(config).await;
         }
+        let context = self.resolve_context().await?;
+        let config = context.config.clone();
+        self.run_with_resolved_context(RunContext::Local(Box::new(context)), config).await
+    }
 
+    /// Runs verification using caller-provided Standard JSON input.
+    pub async fn run_with_external_context(
+        self,
+        context: ExternalVerificationContext,
+    ) -> Result<()> {
+        self.validate_external_args()?;
+        eyre::ensure!(
+            !context.target.is_empty()
+                && context.target.len() <= 8193
+                && context.target.is_ascii()
+                && !context.target.bytes().any(|byte| byte.is_ascii_control()),
+            "external contract identifier must contain bounded printable ASCII"
+        );
+        let config = context.config.clone();
+        self.run_with_resolved_context(RunContext::External(Box::new(context)), config).await
+    }
+
+    fn validate_external_args(&self) -> Result<()> {
+        eyre::ensure!(!self.flatten, "flattening is unsupported for external verification");
+        eyre::ensure!(
+            !matches!(self.language, Some(ContractLanguage::Vyper)),
+            "Vyper is unsupported for external verification"
+        );
+        eyre::ensure!(
+            !self.guess_constructor_args,
+            "constructor argument guessing is unsupported for external verification"
+        );
+        eyre::ensure!(
+            self.constructor_args_path.is_none(),
+            "constructor args paths are unsupported for external verification; provide encoded constructor args"
+        );
+        Ok(())
+    }
+
+    async fn run_with_resolved_context(
+        mut self,
+        context: RunContext,
+        config: Config,
+    ) -> Result<()> {
         if self.guess_constructor_args && config.get_rpc_url().is_none() {
             eyre::bail!(
                 "You have to provide a valid RPC URL to use --guess-constructor-args feature"
-            )
+            );
         }
 
-        // If chain is not set, we try to get it from the RPC.
-        // If RPC is not set, the default chain is used.
         let chain = match config.get_rpc_url() {
             Some(_) => {
                 let provider = utils::get_provider(&config)?;
@@ -605,18 +654,27 @@ impl VerifyArgs {
             None => config.chain.unwrap_or_default(),
         };
 
-        let context = self.resolve_context().await?;
-
         // Set Etherscan options.
         self.etherscan.chain = Some(chain);
         // `get_etherscan_config_with_chain` returns None for chains with no known Etherscan API
         // URL (even when a key was explicitly passed), because `ResolvedEtherscanConfig::create`
         // requires `chain.etherscan_urls()`. Fall back to the raw `etherscan_api_key` from config
         // so that the key survives for warning/fallback logic in `client()`.
-        self.etherscan.key = config
-            .get_etherscan_config_with_chain(Some(chain))?
-            .map(|c| c.key)
-            .or_else(|| config.etherscan_api_key.clone());
+        let config_key = match config.get_etherscan_config_with_chain(Some(chain)) {
+            Ok(config) => config.map(|config| config.key),
+            // A user-selected URL does not depend on the optional configured endpoint. Explicit
+            // Sourcify likewise must not fail because an unrelated Etherscan fallback is invalid.
+            Err(_)
+                if self.verifier.verifier_url.is_some()
+                    || self.verifier.verifier.is_some_and(|provider| provider.is_sourcify()) =>
+            {
+                None
+            }
+            Err(err) => return Err(err.into()),
+        }
+        .or_else(|| config.etherscan_api_key.clone());
+        self.etherscan.key =
+            self.verifier.resolve_api_key(config_key.as_deref()).map(str::to_owned);
 
         // Capture whether the user explicitly provided a verifier URL *before* any auto-injection.
         // This is passed to `client()` so that an auto-injected Sourcify URL does not look like a
@@ -639,10 +697,17 @@ impl VerifyArgs {
         }
 
         if self.show_standard_json_input {
-            let args = EtherscanVerificationProvider::default()
-                .create_verify_request(&self, &context)
-                .await?;
-            sh_println!("{}", args.source)?;
+            match &context {
+                RunContext::Local(context) => {
+                    let args = EtherscanVerificationProvider::default()
+                        .create_verify_request(&self, context)
+                        .await?;
+                    sh_println!("{}", args.source)?;
+                }
+                RunContext::External(context) => {
+                    sh_println!("{}", serde_json::to_string(&context.standard_json_input)?)?;
+                }
+            }
             return Ok(());
         }
 
@@ -672,7 +737,11 @@ impl VerifyArgs {
         for ProviderRun { label, args, mut provider, required } in runs {
             sh_status!("\nVerifying on {label}...")?;
             let watch = args.watch;
-            match provider.submit(args, context.clone()).await {
+            let submission = match context.clone() {
+                RunContext::Local(context) => provider.submit(args, *context).await,
+                RunContext::External(context) => provider.submit_external(args, *context).await,
+            };
+            match submission {
                 Ok(check_args) => {
                     if required
                         && watch
@@ -793,7 +862,7 @@ impl VerifyArgs {
         // fully determines the TronScan compiler string.
         let compiler_version = if let Some(version) = &self.compiler_version {
             version.trim_start_matches('v').parse()?
-        } else if let Some(SolcReq::Version(version)) = &config.solc {
+        } else if let Some(foundry_config::SolcReq::Version(version)) = &config.solc {
             version.clone()
         } else {
             foundry_tron_solc::default_version()
@@ -873,7 +942,7 @@ impl VerifyArgs {
     /// Resolves [VerificationContext] object either from entered contract name or by trying to
     /// match bytecode located at given address.
     pub async fn resolve_context(&self) -> Result<VerificationContext> {
-        let mut config = self.load_config()?;
+        let mut config = self.load_config_with_dependencies()?;
         config.libraries.extend(self.libraries.clone());
 
         let project = config.project()?;
@@ -890,10 +959,7 @@ impl VerifyArgs {
             let mut version = if let Some(ref version) = self.compiler_version {
                 version.trim_start_matches('v').parse()?
             } else if let Some(ref solc) = config.solc {
-                match solc {
-                    SolcReq::Version(version) => version.to_owned(),
-                    SolcReq::Local(solc) => Solc::new(solc)?.version,
-                }
+                solc.try_version()?
             } else if let Some(entry) =
                 cache.as_ref().and_then(|cache| cache.files.get(&contract_path).cloned())
             {
@@ -916,14 +982,14 @@ impl VerifyArgs {
                     );
                     eyre::bail!(
                         "Compiler version has to be set in `foundry.toml`. If the project was not deployed with foundry, specify the version through `--compiler-version` flag."
-                    )
+                    );
                 }
 
                 unique_versions.into_iter().next().unwrap().to_owned()
             } else {
                 eyre::bail!(
                     "If cache is disabled, compiler version must be either provided with `--compiler-version` option or set in foundry.toml"
-                )
+                );
             };
 
             let settings = if let Some(profile) = &self.compilation_profile {
@@ -932,7 +998,7 @@ impl VerifyArgs {
                 } else if let Some(settings) = project.additional_settings.get(profile.as_str()) {
                     settings
                 } else {
-                    eyre::bail!("Unknown compilation profile: {}", profile)
+                    eyre::bail!("Unknown compilation profile: {}", profile);
                 }
             } else if let Some((cache, entry)) = cache
                 .as_ref()
@@ -951,8 +1017,14 @@ impl VerifyArgs {
                         // as `0.8.20+commit.a1b79de6`.
                         // See <https://github.com/foundry-rs/foundry/issues/9510>.
                         if cached_artifacts.is_none() && version.build != BuildMetadata::EMPTY {
-                            version.build = BuildMetadata::EMPTY;
-                            cached_artifacts = artifacts.get(&version);
+                            let mut stripped = version.clone();
+                            stripped.build = BuildMetadata::EMPTY;
+                            cached_artifacts = artifacts.get(&stripped);
+                            // Solar's build metadata identifies the compiler, so keep it for
+                            // the verifier.
+                            if !version.build.as_str().contains("solar") {
+                                version = stripped;
+                            }
                         }
                         cached_artifacts
                     })
@@ -970,7 +1042,7 @@ impl VerifyArgs {
                     eyre::bail!(
                         "Ambiguous compilation profiles found in cache: {}, please specify the profile through `--compilation-profile` flag",
                         profiles.iter().join(", ")
-                    )
+                    );
                 }
 
                 let profile = profiles.into_iter().next().unwrap().to_owned();
@@ -980,7 +1052,7 @@ impl VerifyArgs {
             } else {
                 eyre::bail!(
                     "If cache is disabled, compilation profile must be provided with `--compilation-profile` option or set in foundry.toml"
-                )
+                );
             };
 
             VerificationContext::new(
@@ -992,7 +1064,7 @@ impl VerifyArgs {
             )
         } else {
             if config.get_rpc_url().is_none() {
-                eyre::bail!("You have to provide a contract name or a valid RPC URL")
+                eyre::bail!("You have to provide a contract name or a valid RPC URL");
             }
             let provider = utils::get_provider(&config)?;
             let code = provider.get_code_at(self.address).await?;
@@ -1002,11 +1074,13 @@ impl VerifyArgs {
                 output.artifact_ids().map(|(id, artifact)| (id, artifact.clone().into())),
             );
 
-            let Some((artifact_id, _)) = contracts.find_by_deployed_code_exact(&code) else {
+            let Some((artifact_id, _)) =
+                contracts.find_by_deployed_code_exact_unambiguous(&code)?
+            else {
                 eyre::bail!(format!(
                     "Bytecode at {} does not match any local contracts",
                     self.address
-                ))
+                ));
             };
 
             let settings = project
@@ -1061,7 +1135,9 @@ impl_figment_convert_cast!(VerifyCheckArgs);
 
 impl VerifyCheckArgs {
     /// Run the verify command to submit the contract's source code for verification on etherscan
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(mut self) -> Result<()> {
+        self.etherscan.key =
+            self.verifier.resolve_api_key(self.etherscan.key.as_deref()).map(str::to_owned);
         sh_status!("Checking verification status on {}", self.etherscan.chain.unwrap_or_default())?;
         self.verifier
             .effective_type()
@@ -1095,7 +1171,7 @@ impl FigmentProvider for VerifyCheckArgs {
 ///
 /// Some chains register their Sourcify-compatible verification API under `etherscan_urls` in
 /// alloy-chains. This function returns the properly formatted URL for such chains.
-fn sourcify_api_url(chain: Chain) -> Option<String> {
+pub fn sourcify_api_url(chain: Chain) -> Option<String> {
     if chain.is_custom_sourcify() {
         chain.etherscan_urls().map(|(api_url, _)| {
             let api_url = api_url.trim_end_matches('/');
@@ -1115,6 +1191,46 @@ const fn is_dev_chain(chain: Chain) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verifier_api_key_takes_precedence_over_etherscan_key() {
+        let args = VerifierArgs { verifier_api_key: Some("explicit".into()), ..Default::default() };
+        assert_eq!(args.resolve_api_key(Some("config")), Some("explicit"));
+        assert_eq!(VerifierArgs::default().resolve_api_key(Some("config")), Some("config"));
+    }
+
+    #[tokio::test]
+    async fn external_context_rejects_control_characters_in_fqn() {
+        let args =
+            VerifyArgs::parse_from(["foundry-cli", "0xd8509bee9c9bf012282ad33aba0d87241baf5064"]);
+        let context = ExternalVerificationContext {
+            config: Config::default(),
+            compiler_version: semver::Version::new(0, 8, 30),
+            standard_json_input: std::sync::Arc::new(serde_json::json!({})),
+            target: "A.sol:A\nforged".into(),
+        };
+        assert!(
+            args.run_with_external_context(context)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("printable")
+        );
+    }
+
+    #[test]
+    fn external_run_context_clone_shares_standard_json() {
+        let input = std::sync::Arc::new(serde_json::json!({"large": [1, 2, 3]}));
+        let context = RunContext::External(Box::new(ExternalVerificationContext {
+            config: Config::default(),
+            compiler_version: semver::Version::new(0, 8, 30),
+            standard_json_input: input.clone(),
+            target: "A.sol:A".into(),
+        }));
+        let RunContext::External(context) = &context else { unreachable!() };
+        let cloned = context.clone();
+        assert!(std::sync::Arc::ptr_eq(&input, &cloned.standard_json_input));
+    }
 
     #[test]
     fn can_parse_verify_contract() {
@@ -1315,10 +1431,7 @@ mod tests {
         assert!(parse_http_verifier_url("http://example.com/api", "verifier").is_ok());
 
         let err = parse_http_verifier_url("gopher://example.com/api", "verifier").unwrap_err();
-        assert!(
-            err.to_string().contains("URL scheme must be http or https"),
-            "unexpected error: {err:?}"
-        );
+        assert_eq!(err.to_string(), "invalid verifier URL: URL scheme must be http or https");
     }
 
     #[test]
