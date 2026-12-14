@@ -197,8 +197,10 @@ impl TronscanVerificationProvider {
     fn build_form(&self, args: &VerifyArgs, context: &VerificationContext) -> Result<TronscanForm> {
         let compiler = tronscan_compiler_string(&context.compiler_version).ok_or_else(|| {
             eyre!(
-                "no pinned TronScan compiler string for tron-solc {}. Supported: 0.8.25, 0.8.26, \
-                 0.8.27. Pass `--compiler-version <x.y.z>` matching a pinned tron-solc release.",
+                "no TronScan compiler string for tron-solc {}. Pinned releases: 0.8.23–0.8.33 \
+                 (newer releases are resolved automatically when downloaded online via the \
+                 tron-solc long-version sidecar). Pass `--compiler-version <x.y.z>` matching a \
+                 pinned or cached tron-solc release.",
                 context.compiler_version
             )
         })?;
@@ -624,11 +626,24 @@ mod tests {
 
         // A too-new config `evm_version` is clamped down to what the compiler actually supports:
         // 0.8.27 caps at prague, 0.8.25/0.8.26 cap at cancun (see upstream normalize_version_solc).
+        // 0.8.33 supports osaka directly and keeps it unclamped.
+        assert_eq!(normalized(EvmVersion::Osaka, Version::new(0, 8, 33)), "osaka");
         assert_eq!(normalized(EvmVersion::Osaka, Version::new(0, 8, 27)), "prague");
         assert_eq!(normalized(EvmVersion::Osaka, Version::new(0, 8, 26)), "cancun");
         assert_eq!(normalized(EvmVersion::Osaka, Version::new(0, 8, 25)), "cancun");
         // An in-range version passes through unchanged.
         assert_eq!(normalized(EvmVersion::London, Version::new(0, 8, 27)), "london");
+
+        // Verify the 0.8.33 default compiler string and Osaka EVM version end-to-end in
+        // `assemble_fields`.
+        let v33 = Version::new(0, 8, 33);
+        let compiler_v33 = tronscan_compiler_string(&v33)
+            .expect("0.8.33 must have a pinned TronScan compiler string");
+        assert_eq!(compiler_v33, "tron_v0.8.33+commit.b6af945a");
+        let config = Config { evm_version: EvmVersion::Osaka, ..Default::default() };
+        let fields = assemble_fields(&args, &config, "C", &v33, compiler_v33, None);
+        assert_eq!(field(&fields, "compiler"), Some("tron_v0.8.33+commit.b6af945a"));
+        assert_eq!(field(&fields, "evmVersion"), Some("osaka"));
     }
 
     #[test]

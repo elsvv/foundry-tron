@@ -58,7 +58,7 @@ forgetest_init!(
             config.networks = NetworkConfigs::with_tron();
             // The test template pins `solc = SOLC_VERSION` (currently 0.8.35), which the native
             // tron-solc resolver has no pinned build for. Clear it so the resolver falls back to
-            // its pinned default (0.8.28), matching the sandbox project.
+            // its pinned default (0.8.33), matching the sandbox project.
             config.solc = None;
         });
 
@@ -67,7 +67,7 @@ forgetest_init!(
             r#"
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Own pragma so the harness does not inject `=SOLC_VERSION` (0.8.35), for which no native
-// tron-solc build is pinned; the caret range is satisfied by the resolved tron-solc 0.8.28.
+// tron-solc build is pinned; the caret range is satisfied by the resolved tron-solc 0.8.33.
 pragma solidity ^0.8.0;
 
 import "forge-std/Test.sol";
@@ -242,7 +242,7 @@ forgetest_init!(
             r#"
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Own pragma so the harness does not inject `=SOLC_VERSION`, for which no native tron-solc build is
-// pinned; the caret range is satisfied by the resolved tron-solc 0.8.28.
+// pinned; the caret range is satisfied by the resolved tron-solc 0.8.33.
 pragma solidity ^0.8.0;
 
 import "forge-std/Test.sol";
@@ -298,7 +298,7 @@ forgetest_init!(
             config.networks = NetworkConfigs::with_tron();
             // Clear the harness-pinned solc (0.8.35, no native tron build) so the resolver falls
             // back to its pinned default; the Counter's `^0.8.13` pragma is satisfied
-            // by tron-solc 0.8.28.
+            // by tron-solc 0.8.33.
             config.solc = None;
             config.gas_reports = vec!["*".to_string()];
             config.gas_reports_ignore = vec![];
@@ -418,7 +418,7 @@ Ran 1 test suite [ELAPSED]: 2 tests passed, 0 failed, 0 skipped (2 total tests)
 // deploys a `Child` from inside a contract method (`new Child()` at depth>1), which the EVM gas
 // report pins to 0 (issue #9300) but the Tron path must meter: the fix records `contract_info.gas`
 // before the top-level depth guard, so `Child`'s **Deployment Energy** is the real create-frame
-// TVM energy, not 0. Deterministic (non-fuzz, pinned tron-solc 0.8.28), so the value is snapshot-
+// TVM energy, not 0. Deterministic (non-fuzz, pinned tron-solc 0.8.33), so the value is snapshot-
 // stable; gated on the cached native compiler and skipped cleanly when absent.
 forgetest_init!(
     #[expect(clippy::disallowed_macros)]
@@ -434,7 +434,7 @@ forgetest_init!(
         prj.update_config(|config| {
             config.networks = NetworkConfigs::with_tron();
             // Clear the harness-pinned solc (0.8.35, no native tron build); the `^0.8.13` pragma is
-            // satisfied by the resolver's pinned default tron-solc 0.8.28.
+            // satisfied by the resolver's pinned default tron-solc 0.8.33.
             config.solc = None;
             config.gas_reports = vec!["*".to_string()];
             config.gas_reports_ignore = vec![];
@@ -714,7 +714,7 @@ forgetest_init!(
             config.networks = NetworkConfigs::with_tron();
             // Deliberately leave `chain_id` unset: the default must resolve to Tron mainnet.
             // Clear the harness-pinned solc (0.8.35, no native tron build) so the resolver falls
-            // back to its pinned default (0.8.28); the test's `^0.8.13` pragma is satisfied.
+            // back to its pinned default (0.8.33); the test's `^0.8.13` pragma is satisfied.
             config.solc = None;
         });
 
@@ -723,7 +723,7 @@ forgetest_init!(
             r#"
 // SPDX-License-Identifier: MIT
 // Own `^0.8.13` pragma so the harness does not inject `=SOLC_VERSION` (0.8.35), which has no
-// native tron-solc build; the caret range is satisfied by the resolved tron-solc 0.8.28.
+// native tron-solc build; the caret range is satisfied by the resolved tron-solc 0.8.33.
 pragma solidity ^0.8.13;
 
 import "forge-std/Test.sol";
@@ -828,7 +828,7 @@ forgetest_init!(
             // `--verifier-url`; setting it exercises the real host-routing path offline.
             config.chain = Some(3_448_148_188u64.into());
             // Clear the harness-pinned solc (0.8.35, no native tron build) so the resolver falls
-            // back to its pinned default (0.8.28); the Counter's `^0.8.13` pragma is satisfied.
+            // back to its pinned default (0.8.33); the Counter's `^0.8.13` pragma is satisfied.
             config.solc = None;
         });
 
@@ -917,7 +917,7 @@ forgetest_init!(
             // Pin the exact tron-solc whose TronScan compiler string was live-confirmed
             // (`tron_v0.8.27+commit.19164bed`, Nile contract TDKFWYmx4D4makUGMg6kuVvWCjuXnCTJHQ).
             // Both deploy and verify must share this version, and the toolchain default has since
-            // moved to 0.8.28, so pin explicitly rather than relying on the default. The harness's
+            // moved to 0.8.33, so pin explicitly rather than relying on the default. The harness's
             // `=SOLC_VERSION` (0.8.35) has no native tron build; the Counter's `^0.8.13` is met.
             config.solc = Some(SolcReq::Version(Version::new(0, 8, 27)));
         });

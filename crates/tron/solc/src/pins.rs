@@ -1,20 +1,22 @@
 //! Pinned sha256 checksums for native tron-solc release binaries.
 //!
 //! Source: `https://tronprotocol.github.io/solc-bin/{platform}/list.json`,
-//! platform ∈ {`linux-amd64`, `macosx-amd64`, `windows-amd64`}. The
-//! `0.8.25`–`0.8.27` pins were fetched 2026-07-12; the `0.8.23` / `0.8.24` pins
-//! were fetched 2026-07-16; the `0.8.28` pins were fetched 2026-07-23. The list
-//! is a checksum table only (no download URLs); the binaries themselves come
-//! from the GitHub releases of `tronprotocol/solidity` (tag `tv_{version}`).
+//! platform ∈ {`linux-amd64`, `linux-arm64`, `macosx-amd64`, `windows-amd64`}.
+//! The `0.8.25`–`0.8.27` pins were fetched 2026-07-12; the `0.8.23` / `0.8.24`
+//! pins were fetched 2026-07-16; the `0.8.28` pins were fetched 2026-07-23; the
+//! `0.8.29`–`0.8.33` pins (there is no `0.8.32` release) and native
+//! `linux-arm64` pins (`0.8.31+`) were fetched 2026-12-14. The list is a
+//! checksum table only (no download URLs); the binaries themselves come from
+//! the GitHub releases of `tronprotocol/solidity` (tag `tv_{version}`).
 //!
 //! Versions released after this toolchain shipped are not pinned here; they are
 //! resolved at runtime from the same live `list.json` (see `resolve_via_list`),
 //! sha256-verified against that list's own checksum.
 //!
 //! macOS ARM is served by the universal fat `solc-macos` binary, whose
-//! checksum lives under the `macosx-amd64` list. There is no native Linux ARM
-//! build (`linux-arm64` / `macosx-aarch64` lists 404), so no ARM Linux pins
-//! exist here.
+//! checksum lives under the `macosx-amd64` list. Native Linux ARM64 builds
+//! (`solc-static-linux-arm`, `linux-arm64` list) shipped starting with
+//! `0.8.31`, so earlier versions have no `linux-arm64` pin.
 //!
 //! Cross-checked: the `0.8.27` / `macosx-amd64` pin equals the sha256 of the
 //! manually installed Stage-1 binary at `~/.foundry-tron/solc/tron-solc-0.8.27`.
@@ -48,7 +50,8 @@ pub(crate) struct LongVersion {
 /// Embedded long-version table for the supported tron-solc versions.
 ///
 /// Source: `list.json` `builds[].longVersion` (0.8.25/0.8.26/0.8.27 fetched
-/// 2026-07-14; 0.8.23/0.8.24 fetched 2026-07-16; 0.8.28 fetched 2026-07-23).
+/// 2026-07-14; 0.8.23/0.8.24 fetched 2026-07-16; 0.8.28 fetched 2026-07-23;
+/// 0.8.29/0.8.30/0.8.31/0.8.33 fetched 2026-12-14).
 /// The 0.8.25 entry is
 /// additionally confirmed live: TronScan stores
 /// `compiler="tron_v0.8.25+commit.77bd169f"` for the verified mainnet contract
@@ -60,6 +63,10 @@ pub(crate) const LONG_VERSIONS: &[LongVersion] = &[
     LongVersion { version: "0.8.26", long_version: "0.8.26+commit.733b4d28" },
     LongVersion { version: "0.8.27", long_version: "0.8.27+commit.19164bed" },
     LongVersion { version: "0.8.28", long_version: "0.8.28+commit.9c4253d2" },
+    LongVersion { version: "0.8.29", long_version: "0.8.29+commit.c4efc248" },
+    LongVersion { version: "0.8.30", long_version: "0.8.30+commit.343938e7" },
+    LongVersion { version: "0.8.31", long_version: "0.8.31+commit.c2812a3d" },
+    LongVersion { version: "0.8.33", long_version: "0.8.33+commit.b6af945a" },
 ];
 
 /// Embedded checksum table for the supported tron-solc versions and platforms.
@@ -95,6 +102,37 @@ pub(crate) const PINS: &[Pin] = &[
         platform: "linux-amd64",
         sha256: "0eba121b08e9fbc1019e71bb6d36467a7f653929af9f51a793a17688d859f856",
     },
+    Pin {
+        version: "0.8.29",
+        platform: "linux-amd64",
+        sha256: "7188205993df83bdf31e870779b252a437bec048714404230f401e5f0fbc2220",
+    },
+    Pin {
+        version: "0.8.30",
+        platform: "linux-amd64",
+        sha256: "dd5c34fdfd628f2009510e9ffebf544899c391c3a56b0a6d2d31dc6842b83834",
+    },
+    Pin {
+        version: "0.8.31",
+        platform: "linux-amd64",
+        sha256: "fa664fe58fb300ead5fb7ffda7bf75bc0b0db03fcb6f1686a53edaa16b6a9a91",
+    },
+    Pin {
+        version: "0.8.33",
+        platform: "linux-amd64",
+        sha256: "4886a3cdee40b8d57972a8694bdfe4b50c629173bc2f797fe25bc43cf2c9c090",
+    },
+    // linux-arm64 (solc-static-linux-arm, aarch64; shipped starting with 0.8.31).
+    Pin {
+        version: "0.8.31",
+        platform: "linux-arm64",
+        sha256: "8388ebaba91254f2be08c334fb0d853ec6f9745797fbd5db9f952cec18a88991",
+    },
+    Pin {
+        version: "0.8.33",
+        platform: "linux-arm64",
+        sha256: "7ec41ad7f6a0a5741a8263f555622402d7ed2b088b3d9ad6cd4f31a277484b64",
+    },
     // macosx-amd64 (solc-macos, universal fat binary covering arm64 + x86_64).
     Pin {
         version: "0.8.23",
@@ -126,6 +164,26 @@ pub(crate) const PINS: &[Pin] = &[
         platform: "macosx-amd64",
         sha256: "e492e14fd3da07e65830c1189758ac34f8a3f06c3f59df42f5c5f6a744e0dbd2",
     },
+    Pin {
+        version: "0.8.29",
+        platform: "macosx-amd64",
+        sha256: "37e4469a8d06b8d04ef5f44f7ffec52efd010a7986709923717c1e9cc70e02dd",
+    },
+    Pin {
+        version: "0.8.30",
+        platform: "macosx-amd64",
+        sha256: "a1f992308eec8085da9dc7cde8911ff7f42f40f44381a51bd174ef7278389f6f",
+    },
+    Pin {
+        version: "0.8.31",
+        platform: "macosx-amd64",
+        sha256: "a29ada19f85fbcb42e910b797b6672f6e47add7320c5cd227a72aeb6d1d08061",
+    },
+    Pin {
+        version: "0.8.33",
+        platform: "macosx-amd64",
+        sha256: "dca2e0b0d29af15c4a63a299ee24ccb517c5c042f0d44b5a01fa7853eaa9887a",
+    },
     // windows-amd64 (solc-windows.exe).
     Pin {
         version: "0.8.23",
@@ -156,5 +214,25 @@ pub(crate) const PINS: &[Pin] = &[
         version: "0.8.28",
         platform: "windows-amd64",
         sha256: "000b24310f0b849d886b280908fde4c2dd63658bca3ffb4909ac7d9c6ab647e9",
+    },
+    Pin {
+        version: "0.8.29",
+        platform: "windows-amd64",
+        sha256: "16bf680644d4af05c845ffef1f8838e2c91c7501209de7e36ca1cb3c88da4d17",
+    },
+    Pin {
+        version: "0.8.30",
+        platform: "windows-amd64",
+        sha256: "d10b4717d6dc8151907d911da8f525ff4415741698bbc11ac45560eac2a0d4db",
+    },
+    Pin {
+        version: "0.8.31",
+        platform: "windows-amd64",
+        sha256: "e1a682e4153f17969349ea4b5b19f2cb37d20e8dedf8200fc61f87549a80ac62",
+    },
+    Pin {
+        version: "0.8.33",
+        platform: "windows-amd64",
+        sha256: "65434eb5853db54d75734a2ab0b92ad83ea09485b11ee0672796293ae69a1176",
     },
 ];

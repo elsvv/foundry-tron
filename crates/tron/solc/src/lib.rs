@@ -9,7 +9,7 @@
 //! against the Tron release layout:
 //!
 //! - binaries come from GitHub releases of `tronprotocol/solidity`, tag `tv_{version}`, with bare
-//!   asset names (`solc-macos`, `solc-static-linux`, `solc-windows.exe`);
+//!   asset names (`solc-macos`, `solc-static-linux`, `solc-static-linux-arm`, `solc-windows.exe`);
 //! - checksums come from a table pinned in [`pins`], sourced from
 //!   `tronprotocol.github.io/solc-bin/{platform}/list.json`;
 //! - the cache lives at `~/.foundry-tron/solc/tron-solc-{version}` (Stage-1 convention, codified
@@ -48,7 +48,7 @@ pub enum TronSolcError {
     /// The current platform has no native `tron-solc` build.
     #[error(
         "no native tron-solc build for platform '{0}' (build from source; \
-         Linux ARM and other non-amd64 targets are unsupported)"
+         supported targets are macOS, Linux x86_64/arm64, and Windows x86_64)"
     )]
     UnsupportedPlatform(&'static str),
     /// No pinned checksum exists for this version/platform combination, and (when
@@ -112,7 +112,7 @@ pub enum TronSolcError {
 
 /// A `tron-solc` target platform.
 ///
-/// `LinuxAarch64` is modelled explicitly (and used as the fallback for unknown
+/// `Unsupported` is modelled explicitly (and used as the fallback for unknown
 /// targets) so that the "no native build" path is representable and testable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
@@ -120,10 +120,12 @@ pub enum Platform {
     MacOs,
     /// Linux x86_64, `solc-static-linux`.
     LinuxAmd64,
+    /// Linux ARM64, `solc-static-linux-arm` (shipped starting with `0.8.31`).
+    LinuxAarch64,
     /// Windows x86_64, `solc-windows.exe`.
     WindowsAmd64,
-    /// Linux ARM64 (or any unsupported target): no native build exists.
-    LinuxAarch64,
+    /// Any other OS/architecture with no native `tron-solc` build.
+    Unsupported,
 }
 
 impl Platform {
@@ -135,9 +137,10 @@ impl Platform {
             Self::WindowsAmd64
         } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
             Self::LinuxAmd64
-        } else {
-            // Linux ARM and any other target has no native tron-solc build.
+        } else if cfg!(target_os = "linux") && cfg!(target_arch = "aarch64") {
             Self::LinuxAarch64
+        } else {
+            Self::Unsupported
         }
     }
 
@@ -147,8 +150,9 @@ impl Platform {
         match self {
             Self::MacOs => Ok("solc-macos"),
             Self::LinuxAmd64 => Ok("solc-static-linux"),
+            Self::LinuxAarch64 => Ok("solc-static-linux-arm"),
             Self::WindowsAmd64 => Ok("solc-windows.exe"),
-            Self::LinuxAarch64 => Err(TronSolcError::UnsupportedPlatform(self.name())),
+            Self::Unsupported => Err(TronSolcError::UnsupportedPlatform(self.name())),
         }
     }
 
@@ -158,8 +162,9 @@ impl Platform {
         match self {
             Self::MacOs => Some("macosx-amd64"),
             Self::LinuxAmd64 => Some("linux-amd64"),
+            Self::LinuxAarch64 => Some("linux-arm64"),
             Self::WindowsAmd64 => Some("windows-amd64"),
-            Self::LinuxAarch64 => None,
+            Self::Unsupported => None,
         }
     }
 
@@ -168,15 +173,16 @@ impl Platform {
         match self {
             Self::MacOs => "macos",
             Self::LinuxAmd64 => "linux-amd64",
+            Self::LinuxAarch64 => "linux-arm64",
             Self::WindowsAmd64 => "windows-amd64",
-            Self::LinuxAarch64 => "linux-aarch64",
+            Self::Unsupported => "unsupported",
         }
     }
 }
 
 /// The default `tron-solc` version (latest pinned release).
 pub const fn default_version() -> Version {
-    Version::new(0, 8, 28)
+    Version::new(0, 8, 33)
 }
 
 /// Returns the cache directory for `tron-solc` binaries: `~/.foundry-tron/solc`.
@@ -526,12 +532,14 @@ mod tests {
     const WINDOWS_LIST_FIXTURE: &str = include_str!("../testdata/list-windows-amd64.json");
 
     #[test]
-    fn default_version_is_0_8_28() {
-        assert_eq!(default_version(), Version::new(0, 8, 28));
-        // The default must always be a pinned version so it resolves offline.
+    fn default_version_is_0_8_33() {
+        assert_eq!(default_version(), Version::new(0, 8, 33));
+        // The default must always be a pinned version across all supported platforms so it
+        // resolves offline.
         assert!(pinned_sha256(&default_version(), Platform::MacOs).is_some());
         assert!(pinned_sha256(&default_version(), Platform::LinuxAmd64).is_some());
         assert!(pinned_sha256(&default_version(), Platform::WindowsAmd64).is_some());
+        assert!(pinned_sha256(&default_version(), Platform::LinuxAarch64).is_some());
     }
 
     #[test]
@@ -548,10 +556,11 @@ mod tests {
     fn asset_name_per_platform() {
         assert_eq!(Platform::MacOs.asset_name().unwrap(), "solc-macos");
         assert_eq!(Platform::LinuxAmd64.asset_name().unwrap(), "solc-static-linux");
+        assert_eq!(Platform::LinuxAarch64.asset_name().unwrap(), "solc-static-linux-arm");
         assert_eq!(Platform::WindowsAmd64.asset_name().unwrap(), "solc-windows.exe");
         assert!(matches!(
-            Platform::LinuxAarch64.asset_name(),
-            Err(TronSolcError::UnsupportedPlatform("linux-aarch64"))
+            Platform::Unsupported.asset_name(),
+            Err(TronSolcError::UnsupportedPlatform("unsupported"))
         ));
     }
 
@@ -614,9 +623,72 @@ mod tests {
             pinned_sha256(&v28, Platform::WindowsAmd64),
             Some("000b24310f0b849d886b280908fde4c2dd63658bca3ffb4909ac7d9c6ab647e9")
         );
-        // Unknown version and unsupported platform have no pin.
+        // 0.8.29 / 0.8.30 / 0.8.31 / 0.8.33 pins (fetched from list.json 2026-12-14).
+        let v29 = Version::new(0, 8, 29);
+        assert_eq!(
+            pinned_sha256(&v29, Platform::LinuxAmd64),
+            Some("7188205993df83bdf31e870779b252a437bec048714404230f401e5f0fbc2220")
+        );
+        assert_eq!(
+            pinned_sha256(&v29, Platform::MacOs),
+            Some("37e4469a8d06b8d04ef5f44f7ffec52efd010a7986709923717c1e9cc70e02dd")
+        );
+        assert_eq!(
+            pinned_sha256(&v29, Platform::WindowsAmd64),
+            Some("16bf680644d4af05c845ffef1f8838e2c91c7501209de7e36ca1cb3c88da4d17")
+        );
+        let v30 = Version::new(0, 8, 30);
+        assert_eq!(
+            pinned_sha256(&v30, Platform::LinuxAmd64),
+            Some("dd5c34fdfd628f2009510e9ffebf544899c391c3a56b0a6d2d31dc6842b83834")
+        );
+        assert_eq!(
+            pinned_sha256(&v30, Platform::MacOs),
+            Some("a1f992308eec8085da9dc7cde8911ff7f42f40f44381a51bd174ef7278389f6f")
+        );
+        assert_eq!(
+            pinned_sha256(&v30, Platform::WindowsAmd64),
+            Some("d10b4717d6dc8151907d911da8f525ff4415741698bbc11ac45560eac2a0d4db")
+        );
+        // Native Linux ARM64 builds shipped starting with 0.8.31.
+        let v31 = Version::new(0, 8, 31);
+        assert_eq!(
+            pinned_sha256(&v31, Platform::LinuxAmd64),
+            Some("fa664fe58fb300ead5fb7ffda7bf75bc0b0db03fcb6f1686a53edaa16b6a9a91")
+        );
+        assert_eq!(
+            pinned_sha256(&v31, Platform::LinuxAarch64),
+            Some("8388ebaba91254f2be08c334fb0d853ec6f9745797fbd5db9f952cec18a88991")
+        );
+        assert_eq!(
+            pinned_sha256(&v31, Platform::MacOs),
+            Some("a29ada19f85fbcb42e910b797b6672f6e47add7320c5cd227a72aeb6d1d08061")
+        );
+        assert_eq!(
+            pinned_sha256(&v31, Platform::WindowsAmd64),
+            Some("e1a682e4153f17969349ea4b5b19f2cb37d20e8dedf8200fc61f87549a80ac62")
+        );
+        let v33 = Version::new(0, 8, 33);
+        assert_eq!(
+            pinned_sha256(&v33, Platform::LinuxAmd64),
+            Some("4886a3cdee40b8d57972a8694bdfe4b50c629173bc2f797fe25bc43cf2c9c090")
+        );
+        assert_eq!(
+            pinned_sha256(&v33, Platform::LinuxAarch64),
+            Some("7ec41ad7f6a0a5741a8263f555622402d7ed2b088b3d9ad6cd4f31a277484b64")
+        );
+        assert_eq!(
+            pinned_sha256(&v33, Platform::MacOs),
+            Some("dca2e0b0d29af15c4a63a299ee24ccb517c5c042f0d44b5a01fa7853eaa9887a")
+        );
+        assert_eq!(
+            pinned_sha256(&v33, Platform::WindowsAmd64),
+            Some("65434eb5853db54d75734a2ab0b92ad83ea09485b11ee0672796293ae69a1176")
+        );
+        // Unknown version, pre-0.8.31 Linux ARM64, and unsupported platform have no pin.
         assert_eq!(pinned_sha256(&Version::new(0, 8, 99), Platform::MacOs), None);
         assert_eq!(pinned_sha256(&v27, Platform::LinuxAarch64), None);
+        assert_eq!(pinned_sha256(&v33, Platform::Unsupported), None);
     }
 
     #[test]
@@ -654,10 +726,30 @@ mod tests {
             tron_solc_long_version(&Version::new(0, 8, 27)).as_deref(),
             Some("0.8.27+commit.19164bed")
         );
-        // 0.8.28 is the newest pinned release.
+        // 0.8.28 through 0.8.33 long versions from list.json.
         assert_eq!(
             tronscan_compiler_string(&Version::new(0, 8, 28)).as_deref(),
             Some("tron_v0.8.28+commit.9c4253d2")
+        );
+        assert_eq!(
+            tronscan_compiler_string(&Version::new(0, 8, 29)).as_deref(),
+            Some("tron_v0.8.29+commit.c4efc248")
+        );
+        assert_eq!(
+            tronscan_compiler_string(&Version::new(0, 8, 30)).as_deref(),
+            Some("tron_v0.8.30+commit.343938e7")
+        );
+        assert_eq!(
+            tronscan_compiler_string(&Version::new(0, 8, 31)).as_deref(),
+            Some("tron_v0.8.31+commit.c2812a3d")
+        );
+        assert_eq!(
+            tronscan_compiler_string(&Version::new(0, 8, 33)).as_deref(),
+            Some("tron_v0.8.33+commit.b6af945a")
+        );
+        assert_eq!(
+            tron_solc_long_version(&Version::new(0, 8, 33)).as_deref(),
+            Some("0.8.33+commit.b6af945a")
         );
         // Unpinned versions have no compiler string (absent any list-resolve sidecar).
         assert_eq!(tronscan_compiler_string(&Version::new(0, 4, 25)), None);
@@ -675,7 +767,11 @@ mod tests {
             download_url(&version, Platform::LinuxAmd64).unwrap(),
             "https://github.com/tronprotocol/solidity/releases/download/tv_0.8.27/solc-static-linux"
         );
-        assert!(download_url(&version, Platform::LinuxAarch64).is_err());
+        assert_eq!(
+            download_url(&Version::new(0, 8, 33), Platform::LinuxAarch64).unwrap(),
+            "https://github.com/tronprotocol/solidity/releases/download/tv_0.8.33/solc-static-linux-arm"
+        );
+        assert!(download_url(&version, Platform::Unsupported).is_err());
     }
 
     #[test]
@@ -708,10 +804,28 @@ mod tests {
     #[test]
     fn unsupported_platform_errors_before_offline() {
         let dir = tempfile::tempdir().unwrap();
+        let version = Version::new(0, 8, 33);
+        let err = resolve_in(dir.path(), &version, Platform::Unsupported, true).unwrap_err();
+        assert!(
+            matches!(err, TronSolcError::UnsupportedPlatform("unsupported")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn linux_arm64_pre_0_8_31_has_no_pin() {
+        let dir = tempfile::tempdir().unwrap();
         let version = Version::new(0, 8, 27);
         let err = resolve_in(dir.path(), &version, Platform::LinuxAarch64, true).unwrap_err();
         assert!(
-            matches!(err, TronSolcError::UnsupportedPlatform("linux-aarch64")),
+            matches!(
+                err,
+                TronSolcError::NoPin {
+                    version: ref v,
+                    platform: "linux-arm64",
+                    searched_solc_bin: false,
+                } if *v == version
+            ),
             "unexpected error: {err:?}"
         );
     }
