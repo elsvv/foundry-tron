@@ -7,7 +7,9 @@ use alloy_eips::eip2718::{Decodable2718, Encodable2718};
 use alloy_network::{Network, ReceiptResponse, TransactionBuilder, TransactionResponse};
 use alloy_primitives::{Address, B256, Bytes, TxKind, keccak256};
 use eyre::{ContextCompat, Result, WrapErr, bail};
-use forge_script_sequence::{DRY_RUN_DIR, ScriptSequence, TransactionWithMetadata, now};
+use forge_script_sequence::{
+    DRY_RUN_DIR, ScriptSequence, TransactionWithMetadata, TronTxMeta, now,
+};
 use foundry_common::{FoundryTransactionBuilder, TransactionMaybeSigned};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -237,6 +239,33 @@ where
     pub(crate) fn save(&self) -> Result<()> {
         self.plan.validate(self.plan.batch)?;
         write_snapshot(&self.path, &self.plan)
+    }
+
+    /// Bind native signing progress and the resolved TVM address to this operation.
+    /// Verify the old fingerprint first so this cannot legitimize unrelated request changes.
+    pub(crate) fn record_tron_transaction(
+        &mut self,
+        sequence: usize,
+        index: usize,
+        metadata: TronTxMeta,
+        resolved: Option<Address>,
+    ) -> Result<()> {
+        let tx = &mut self.plan.data.sequences_mut()[sequence].transactions[index];
+        let operation = &mut self.plan.deployments[sequence].operations[index];
+        if operation.fingerprint != operation_fingerprint(tx)? {
+            bail!("Tron transaction changed before checkpoint");
+        }
+        if let Some(address) = resolved {
+            tx.contract_address = Some(address);
+            if let Some(request) = tx.transaction.as_unsigned_mut()
+                && request.to().is_some()
+            {
+                request.set_to(address);
+            }
+        }
+        tx.tron = Some(metadata);
+        operation.fingerprint = operation_fingerprint(tx)?;
+        Ok(())
     }
 
     fn submission_attempts(
@@ -1486,6 +1515,37 @@ mod tests {
         let mut store = RecoveryStore::create(sequence(dir.path()), false, None).unwrap();
         store.data_mut().sequences_mut()[0].transactions.clear();
         assert!(store.save().unwrap_err().to_string().contains("does not match"));
+    }
+
+    #[test]
+    fn tron_checkpoint_rejects_changed_requests_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = sequence(dir.path());
+        let paths = data.paths();
+        let mut store = RecoveryStore::create(data, false, None).unwrap();
+        let pending = TronTxMeta {
+            txid: B256::repeat_byte(1),
+            owner_base58: foundry_tron_primitives::to_base58(Address::ZERO),
+            contract_address_base58: None,
+            simulated_address: None,
+            fee_limit: 100_000_000,
+            energy_used: None,
+            fee_sun: None,
+            expiration_ms: Some(123),
+        };
+        store.record_tron_transaction(0, 0, pending.clone(), None).unwrap();
+        store.save().unwrap();
+        drop(store);
+        let mut store = load(&paths, false).unwrap();
+        let tx = &mut store.data_mut().sequences_mut()[0].transactions[0];
+        tx.transaction.as_unsigned_mut().unwrap().set_value(U256::from(1));
+        assert!(store.record_tron_transaction(0, 0, pending, None).is_err());
+        assert!(store.save().is_err());
+        drop(store);
+        let mut store = load(&paths, false).unwrap();
+        store.data_mut().sequences_mut()[0].transactions[0].tron.as_mut().unwrap().txid =
+            B256::ZERO;
+        assert!(store.save().is_err());
     }
 
     #[test]

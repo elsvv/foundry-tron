@@ -5754,6 +5754,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "path-slash",
  "proptest",
+ "prost 0.13.5",
  "quick-junit",
  "rand 0.9.5",
  "rayon",

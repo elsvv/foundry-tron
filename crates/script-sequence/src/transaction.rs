@@ -38,6 +38,9 @@ pub struct TronTxMeta {
     /// Deployed contract address in base58check form, for deploys only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_address_base58: Option<String>,
+    /// Local CREATE address, retained so resume can resolve later calls to this deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulated_address: Option<Address>,
     /// The `fee_limit` (SUN) the transaction was signed with.
     pub fee_limit: i64,
     /// Energy consumed by the transaction, once confirmed.

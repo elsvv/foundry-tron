@@ -313,6 +313,7 @@ impl<FEN: FoundryEvmNetwork> CompiledState<FEN> {
 
     /// Tries loading the resumed state from the cache files, skipping simulation stage.
     pub async fn resume(mut self) -> Result<BundledState<FEN>> {
+        let tron = self.script_config.evm_opts.networks.is_tron();
         let endpoint = if self.args.multi {
             if self.args.evm.rpc.rpc_url.is_some() {
                 sh_warn!(
@@ -320,7 +321,7 @@ impl<FEN: FoundryEvmNetwork> CompiledState<FEN> {
                 )?;
             }
             None
-        } else if self.script_config.evm_opts.networks.is_tron() {
+        } else if tron {
             // Tron has no eth fork provider: `resolved_evm_opts` intentionally leaves `fork_url`
             // unset (the endpoint speaks `/wallet/*`, not full `eth_*`), so the generic fork-url
             // path below cannot resolve the chain id. Read it from the node's `/jsonrpc` endpoint
@@ -376,7 +377,9 @@ impl<FEN: FoundryEvmNetwork> CompiledState<FEN> {
             self.args.resume_tx_hash,
             self.args.resume_retry,
         )?;
-        if !self.args.batch {
+        // Native txids are reconciled by broadcast_tron via gettransactioninfobyid.
+        // Ethereum receipt polling cannot handle them or their expiration window.
+        if !self.args.batch && !tron {
             if let Some((sequence_index, _, attempt_id, hash)) = resolution {
                 let provider = ProviderBuilder::<FEN::Network>::from_config_with_url(
                     &self.script_config.config,

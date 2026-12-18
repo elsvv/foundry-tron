@@ -22,9 +22,8 @@
 use crate::{broadcast::BundledState, sequence::ScriptSequenceKind, verify::BroadcastedState};
 use alloy_consensus::{Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom};
 use alloy_network::Ethereum;
-use alloy_primitives::{Address, B256, Bloom, TxKind, U256, hex};
+use alloy_primitives::{Address, B256, Bloom, U256, hex};
 use alloy_rpc_types::TransactionReceipt;
-use alloy_signer::Signer;
 use eyre::{Context, Result, bail};
 use forge_script_sequence::{ScriptSequence, TransactionWithMetadata, TronTxMeta};
 use forge_verify::{
@@ -124,7 +123,7 @@ impl BundledState<TronEvmNetwork> {
         let (attempts, interval) = poll_params(&tron_cfg);
 
         for i in 0..sequence.sequences().len() {
-            let rpc = sequence.sequences()[i].rpc_url().to_string();
+            let rpc = sequence.rpc_url(i).to_owned();
             let chain = sequence.sequences()[i].chain;
             let provider = build_provider(&rpc)?;
 
@@ -151,7 +150,12 @@ impl BundledState<TronEvmNetwork> {
 
             // Maps an EVM-simulation deploy address to the real on-chain Tron address, so calls to
             // a just-deployed contract are retargeted from the simulated address to the real one.
-            let mut remap: HashMap<Address, Address> = HashMap::new();
+            let mut remap = sequence.sequences()[i]
+                .transactions
+                .iter()
+                .take(already)
+                .filter_map(|tx| Some((tx.tron.as_ref()?.simulated_address?, tx.contract_address?)))
+                .collect::<HashMap<_, _>>();
             // Caches `getcontract` per resolved destination for this chain, so a value-only send to
             // a contract is routed through `TriggerSmartContract` (see `upgrade_value_only_call`)
             // with at most one lookup per address across the whole broadcast.
@@ -169,94 +173,62 @@ impl BundledState<TronEvmNetwork> {
                 // upgraded against its real on-chain address.
                 let call = upgrade_value_only_call(&provider, call, &mut contract_cache).await?;
 
-                let signer = signers.get(&from).ok_or_else(|| {
-                    eyre::eyre!("no wallet signer available for tron sender {from:#x}")
-                })?;
-                let owner = signer.address();
-
-                // A prior run may have checkpointed a txid for this index before crashing between
-                // broadcast and confirmation. Adopt that exact txid rather than build a competing
-                // one; only fall through to a fresh build once it has provably expired unconfirmed.
-                let recorded = sequence.sequences()[i].transactions[index].tron.clone();
-                let sent = match recorded {
-                    Some(prev) => {
-                        match adopt_recorded(&provider, &prev, &call, owner, interval).await? {
-                            Some(sent) => sent,
-                            None => {
-                                broadcast_fresh(
-                                    &mut sequence,
-                                    i,
-                                    index,
-                                    &provider,
-                                    signer,
-                                    owner,
-                                    &call,
-                                    &opts,
-                                    attempts,
-                                    interval,
-                                    tron_cfg.origin_energy_limit,
-                                    tron_cfg.user_fee_percentage,
-                                )
-                                .await?
-                            }
-                        }
-                    }
-                    None => {
-                        broadcast_fresh(
-                            &mut sequence,
-                            i,
-                            index,
-                            &provider,
-                            signer,
-                            owner,
-                            &call,
-                            &opts,
-                            attempts,
-                            interval,
-                            tron_cfg.origin_energy_limit,
-                            tron_cfg.user_fee_percentage,
-                        )
-                        .await?
-                    }
+                // Resolve any recorded txid before requesting a fresh signature. A
+                // confirmed native transaction can be recovered without signing again.
+                let owner = from;
+                let recorded = sequence.sequences()[i].transactions[index].tron.as_ref();
+                let confirmed = match recorded {
+                    Some(prev) => adopt_recorded(&provider, prev, &call, owner, interval).await?,
+                    None => None,
+                };
+                let sent = if let Some(sent) = confirmed {
+                    sent
+                } else {
+                    let signer = signers.get(&owner).ok_or_else(|| {
+                        eyre::eyre!("no wallet signer available for tron sender {owner:#x}")
+                    })?;
+                    broadcast_fresh(
+                        &mut sequence,
+                        i,
+                        index,
+                        &provider,
+                        signer,
+                        owner,
+                        &call,
+                        &opts,
+                        attempts,
+                        interval,
+                        tron_cfg.origin_energy_limit,
+                        tron_cfg.user_fee_percentage,
+                    )
+                    .await?
                 };
 
                 report_progress(&sent)?;
 
                 let contract_address = sent.contract_address;
-                {
-                    let seq = &mut sequence.sequences_mut()[i];
-                    let meta = &mut seq.transactions[index];
-                    meta.hash = Some(sent.txid);
-                    if let Some(real) = contract_address {
-                        // Record the simulation → on-chain remap and overwrite the EVM-scheme
-                        // address the simulation guessed with the true Tron deploy address.
-                        if let Some(sim) = sim_addr {
-                            remap.insert(sim, real);
-                        }
-                        meta.contract_address = Some(real);
-                    } else if let Some(real_to) = to_for_receipt {
-                        // Call/transfer: `to` may have been remapped from a simulation deploy
-                        // address to the real on-chain one. Rewrite the recorded target and the
-                        // request's `to` so the artifact is honest and a later `--resume`
-                        // re-classifies straight to the real address (the in-memory remap, rebuilt
-                        // per run, is empty then).
-                        meta.contract_address = Some(real_to);
-                        if let Some(req) = meta.transaction.as_unsigned_mut() {
-                            req.to = Some(TxKind::Call(real_to));
-                        }
-                    }
-                    // Confirmed: drop the expiration (its only use is bounding a pending resume)
-                    // and clear the pending marker now that a receipt records
-                    // the outcome.
-                    meta.tron = Some(TronTxMeta {
+                let simulated_address = sim_addr.filter(|_| contract_address.is_some());
+                if let Some((sim, real)) = simulated_address.zip(contract_address) {
+                    remap.insert(sim, real);
+                }
+                sequence.record_tron_transaction(
+                    i,
+                    index,
+                    TronTxMeta {
                         txid: sent.txid,
                         owner_base58: to_base58(owner),
                         contract_address_base58: contract_address.map(to_base58),
+                        simulated_address,
                         fee_limit: sent.fee_limit,
                         energy_used: Some(sent.info.energy_used),
                         fee_sun: Some(sent.info.fee_sun),
                         expiration_ms: None,
-                    });
+                    },
+                    contract_address.or(to_for_receipt),
+                )?;
+                {
+                    let seq = &mut sequence.sequences_mut()[i];
+                    seq.transactions[index].hash = Some(sent.txid);
                     seq.remove_pending(sent.txid);
                     seq.receipts.push(tron_receipt(
                         sent.txid,
@@ -391,7 +363,7 @@ async fn broadcast_fresh(
 ) -> Result<SentTx> {
     let mut rebuilds = 0u8;
     // txid of the previous, now-expired attempt (rebuild only), cleared from `pending` on rebuild.
-    let mut prev_txid: Option<B256> = None;
+    let mut prev_txid = seq.sequences()[i].transactions[index].tron.as_ref().map(|meta| meta.txid);
     loop {
         let (rb, now_ms) = tapos_with_retry(provider).await?;
         let raw = match call {
@@ -423,23 +395,27 @@ async fn broadcast_fresh(
 
         // Record the txid + expiration and checkpoint BEFORE broadcasting, so a crash in the
         // broadcast/confirm window leaves a record `--resume` can adopt.
-        {
-            let s = &mut seq.sequences_mut()[i];
-            if let Some(old) = prev_txid.take() {
-                // Superseded by this rebuild; the old txid has expired and can never confirm.
-                s.remove_pending(old);
-            }
-            s.transactions[index].tron = Some(TronTxMeta {
+        seq.record_tron_transaction(
+            i,
+            index,
+            TronTxMeta {
                 txid: signed.txid,
                 owner_base58: to_base58(owner),
                 contract_address_base58: local_addr.map(to_base58),
+                simulated_address: None,
                 fee_limit: opts.fee_limit,
                 energy_used: None,
                 fee_sun: None,
                 expiration_ms: Some(expiration_ms),
-            });
-            s.add_pending(index, signed.txid);
+            },
+            None,
+        )?;
+        let s = &mut seq.sequences_mut()[i];
+        if let Some(old) = prev_txid.take() {
+            // Superseded by this rebuild. The previous txid has expired.
+            s.remove_pending(old);
         }
+        s.add_pending(index, signed.txid);
         seq.save(true, false)?;
         prev_txid = Some(signed.txid);
 
@@ -511,16 +487,11 @@ async fn adopt_recorded(
                     fee_limit: prev.fee_limit,
                 }));
             }
+            Ok(None) if is_expired(prev.expiration_ms) => return Ok(None),
             Ok(None) => {}
-            // Transient HTTP hiccup: treat like a still-pending poll and retry within the loop.
-            Err(TronError::Http(_)) => {}
+            // A transport failure is never proof of non-inclusion.
+            Err(TronError::Http(_)) if !is_expired(prev.expiration_ms) => {}
             Err(e) => return Err(e.into()),
-        }
-        // Not confirmed yet. Once the recorded window has closed the txid can never mine, so a
-        // rebuild is finally safe. Checked after every non-confirming poll (including HTTP errors)
-        // so a dead endpoint past expiration still terminates.
-        if is_expired(prev.expiration_ms) {
-            return Ok(None);
         }
         tokio::time::sleep(interval).await;
     }
@@ -1058,6 +1029,7 @@ mod tests {
             txid: txid1,
             owner_base58: to_base58(Address::ZERO),
             contract_address_base58: Some(to_base58(deploy1_addr)),
+            simulated_address: None,
             fee_limit: 100_000_000,
             energy_used: Some(10_000),
             fee_sun: Some(100_000),
@@ -1071,6 +1043,7 @@ mod tests {
             txid: txid2,
             owner_base58: to_base58(Address::ZERO),
             contract_address_base58: None,
+            simulated_address: None,
             fee_limit: 100_000_000,
             energy_used: Some(5_000),
             fee_sun: Some(50_000),
@@ -1084,6 +1057,7 @@ mod tests {
             txid: txid3,
             owner_base58: to_base58(Address::ZERO),
             contract_address_base58: Some(to_base58(deploy2_addr)),
+            simulated_address: None,
             fee_limit: 100_000_000,
             energy_used: Some(12_000),
             fee_sun: Some(120_000),

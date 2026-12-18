@@ -28,7 +28,10 @@ use foundry_common::{
     tempo::known_fee_token_symbol,
 };
 use foundry_evm::{
-    core::{FoundryBlock, evm::FoundryEvmNetwork},
+    core::{
+        FoundryBlock,
+        evm::{FoundryEvmNetwork, TronEvmNetwork},
+    },
     traces::{
         CallTraceDecoder, Traces, debug::ContractSources, decode_trace_arena, prune_trace_depth,
         render_trace_arena_inner,
@@ -107,6 +110,14 @@ async fn build_rpc_decoder<FEN: FoundryEvmNetwork>(
         script_config.source_chain_id.map(Chain::from),
     )?;
     Ok((rpc, decoder))
+}
+
+impl PreSimulationState<TronEvmNetwork> {
+    /// TVM executes locally. Its decoder already knows the script's contracts and ABIs.
+    pub(crate) fn fill_tron_metadata(self) -> Result<FilledTransactionsState<TronEvmNetwork>> {
+        let transactions = self.transaction_metadata(|_| &self.execution_artifacts.decoder)?;
+        Ok(self.into_filled(transactions))
+    }
 }
 
 impl<FEN: FoundryEvmNetwork> PreSimulationState<FEN> {

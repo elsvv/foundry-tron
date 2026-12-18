@@ -581,25 +581,24 @@ impl ScriptArgs {
                 .await
             }
             NetworkVariant::Tron => {
-                // Tron dispatch: simulation reuses `prepare_bundled` (running on `TronEvmFactory`);
-                // broadcast diverges into `broadcast_tron`, which assembles protobuf transactions
-                // and sends them through `/wallet/*` rather than `eth_sendRawTransaction`.
-                // On-chain fork simulation (phase 2) needs full `eth_*` and is skipped by forcing
-                // `skip_simulation`.
+                // A wallet URL is a broadcast target. Neither fork simulation nor an
+                // Ethereum decoder probe is valid at its root.
                 let mut this = self;
                 this.skip_simulation = true;
                 Box::pin(async move {
-                    let bundled = match this
-                        .prepare_bundled::<TronEvmNetwork>(
-                            config,
-                            evm_opts,
-                            ExecutorBuilder::<TronEvmNetwork>::new(),
-                        )
+                    let Some(prepared) = this
+                        .prepare_script(config, evm_opts, ExecutorBuilder::<TronEvmNetwork>::new())
                         .await?
-                    {
-                        Some(bundled) => bundled,
-                        None => return Ok(()),
+                    else {
+                        return Ok(());
                     };
+                    let bundled = match prepared {
+                        PreparedScript::Resume(bundled) => *bundled,
+                        PreparedScript::Simulate(state) => {
+                            state.fill_tron_metadata()?.bundle().await?
+                        }
+                    };
+                    let Some(bundled) = Self::finish_bundle(bundled).await? else { return Ok(()) };
                     let broadcasted = bundled.broadcast_tron().await?;
                     if broadcasted.args.verify {
                         broadcasted.verify().await?;

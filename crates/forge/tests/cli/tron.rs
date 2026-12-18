@@ -8,10 +8,20 @@
 //! that the shim, the Tron network dispatch, and the Tron energy model all cooperate on a real
 //! mainnet fork.
 
+use alloy_network::Ethereum;
+use alloy_primitives::{B256, address, hex};
+use axum::{Json, Router, routing::post};
+use forge_script_sequence::ScriptSequence;
 use foundry_config::SolcReq;
 use foundry_evm_networks::NetworkConfigs;
+use foundry_tron_primitives::{
+    Transaction, TriggerSmartContract, contract_address_from_txid, to_hex41, txid,
+};
 use foundry_tron_solc::{binary_path, default_version};
+use prost::Message;
 use semver::Version;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 
 /// True when the pinned native `tron-solc` binary is cached on this machine
 /// (`~/.foundry-tron/solc/tron-solc-<version>`), so an offline compile-and-run Tron test can build
@@ -974,4 +984,174 @@ contract Counter {
         stderr.contains("Contract successfully verified on TronScan"),
         "expected TronScan verification confirmation\nstderr: {stderr}"
     );
+}
+
+const TRON_DEPLOY_SCRIPT: &str = r#"
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.13;
+interface Vm {
+    function startBroadcast(uint256) external;
+    function stopBroadcast() external;
+}
+contract Target {
+    uint256 public value;
+    function set(uint256 v) external { value = v; }
+}
+contract Deploy {
+    function run() external {
+        Vm vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+        vm.startBroadcast(0xa11ce);
+        Target target = new Target();
+        target.set(1);
+        target.set(2);
+        vm.stopBroadcast();
+    }
+}
+"#;
+
+// Like TronGrid, only /jsonrpc serves eth_chainId. The wallet root has no EVM RPC.
+fn tron_script_router() -> Router {
+    Router::new().route(
+        "/jsonrpc",
+        post(|Json(req): Json<Value>| async move {
+            assert_eq!(req["method"], "eth_chainId");
+            Json(json!({"jsonrpc":"2.0", "id":req["id"], "result":"0xcd8690dc"}))
+        }),
+    )
+}
+
+async fn serve_tron_script(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    endpoint
+}
+
+#[forgetest]
+async fn tron_script_uses_local_decoder_without_fork(prj: _, cmd: _) {
+    if foundry_tron_solc::Platform::current() == foundry_tron_solc::Platform::Unsupported {
+        return;
+    }
+    prj.update_config(|config| {
+        config.networks = NetworkConfigs::with_tron();
+        config.solc = None;
+    });
+    prj.add_raw_script("Deploy.s.sol", TRON_DEPLOY_SCRIPT);
+    let rpc = serve_tron_script(tron_script_router()).await;
+    cmd.forge_fuse()
+        .args(["script", "script/Deploy.s.sol:Deploy", "--rpc-url", &rpc])
+        .assert_success();
+    let path = prj.root().join("broadcast/Deploy.s.sol/3448148188/dry-run/run-latest.json");
+    let run: ScriptSequence<Ethereum> = foundry_common::fs::read_json_file(&path).unwrap();
+    assert_eq!(run.transactions.len(), 3);
+    assert_eq!(run.transactions[1].function.as_deref(), Some("set(uint256)"));
+    assert!(run.receipts.is_empty());
+}
+
+#[forgetest]
+async fn tron_script_checkpoint_and_resume(prj: _, cmd: _) {
+    if foundry_tron_solc::Platform::current() == foundry_tron_solc::Platform::Unsupported {
+        return;
+    }
+    prj.update_config(|config| {
+        config.networks = NetworkConfigs::with_tron();
+        config.solc = None;
+    });
+    prj.add_raw_script("Deploy.s.sol", TRON_DEPLOY_SCRIPT);
+
+    let submitted = Arc::new(Mutex::new(Vec::new()));
+    let broadcasts = submitted.clone();
+    let receipts = submitted.clone();
+    let app = tron_script_router()
+        .route("/wallet/getchainparameters", post(|| async { Json(json!({"chainParameter":[]})) }))
+        .route(
+            "/wallet/getnowblock",
+            post(|| async {
+                Json(
+                    serde_json::from_str::<Value>(include_str!(
+                        "../../../tron/provider/testdata/nile_getnowblock.json"
+                    ))
+                    .unwrap(),
+                )
+            }),
+        )
+        .route(
+            "/wallet/broadcasthex",
+            post(move |Json(req): Json<Value>| {
+                let broadcasts = broadcasts.clone();
+                async move {
+                    let bytes = hex::decode(req["transaction"].as_str().unwrap()).unwrap();
+                    let tx = Transaction::decode(bytes.as_slice()).unwrap();
+                    assert_eq!(tx.signature.len(), 1);
+                    let mut sent = broadcasts.lock().unwrap();
+                    sent.push(tx.raw_data.unwrap());
+                    // Simulate an ambiguous response after the node accepted the first call.
+                    if sent.len() == 2 {
+                        return Json(
+                            json!({"result":false, "code":"SERVER_BUSY", "message":"interrupted"}),
+                        );
+                    }
+                    Json(json!({"result":true}))
+                }
+            }),
+        )
+        .route(
+            "/wallet/gettransactioninfobyid",
+            post(move |Json(req): Json<Value>| {
+                let receipts = receipts.clone();
+                async move {
+                    let hash: B256 = req["value"].as_str().unwrap().parse().unwrap();
+                    let sent = receipts.lock().unwrap();
+                    let mut result = json!({"blockNumber":69090546,"receipt":{"result":"SUCCESS"}});
+                    if hash == txid(&sent[0]) {
+                        let owner = address!("e05fcc23807536bee418f142d19fa0d21bb0cff7");
+                        result["contract_address"] =
+                            json!(to_hex41(contract_address_from_txid(hash, owner)));
+                    }
+                    Json(result)
+                }
+            }),
+        );
+    let rpc = serve_tron_script(app).await;
+    let args = [
+        "script",
+        "script/Deploy.s.sol:Deploy",
+        "--rpc-url",
+        &rpc,
+        "--broadcast",
+        "--non-interactive",
+    ];
+    cmd.forge_fuse().args(args).assert_failure().stderr_eq(str![[r#"
+tron: [..] confirmed (0.000000 TRX fee, 0 energy)
+tron: deployed to [..]
+Error: node error SERVER_BUSY: interrupted
+
+"#]]);
+    let path = prj.root().join("broadcast/Deploy.s.sol/3448148188/run-latest.json");
+    let interrupted: ScriptSequence<Ethereum> = foundry_common::fs::read_json_file(&path).unwrap();
+    assert_eq!(interrupted.receipts.len(), 1);
+    let pending = interrupted.transactions[1].tron.as_ref().unwrap();
+    assert!(pending.expiration_ms.is_some());
+    assert_eq!(interrupted.pending, [pending.txid]);
+
+    cmd.forge_fuse().args(args).arg("--resume").assert_success();
+    let run: ScriptSequence<Ethereum> = foundry_common::fs::read_json_file(&path).unwrap();
+    let sent = submitted.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    assert!(run.pending.is_empty());
+    assert_eq!(run.receipts.len(), 3);
+    assert_eq!(run.transactions[1].hash, Some(pending.txid));
+    let real = run.transactions[0].contract_address.unwrap();
+    for (i, raw) in sent.iter().enumerate() {
+        let meta = run.transactions[i].tron.as_ref().unwrap();
+        assert_eq!(meta.txid, txid(raw));
+        assert_eq!(meta.expiration_ms, None);
+        if i > 0 {
+            let payload = &raw.contract[0].parameter.as_ref().unwrap().value;
+            let call = TriggerSmartContract::decode(payload.as_slice()).unwrap();
+            assert_eq!(hex::encode(call.contract_address), to_hex41(real));
+            assert_eq!(run.transactions[i].contract_address, Some(real));
+            assert_eq!(call.data.last(), Some(&(i as u8)));
+        }
+    }
 }

@@ -13,7 +13,7 @@ Everything here is a fork addition. When `network = "tron"` is **not** set,
 
 > This build identifies itself in `forge --version` / `cast --version` with a
 > `tron` marker carrying the Tron toolchain version (e.g.
-> `forge 1.9.0-dev (tron 0.3.0; <sha> <ts>)`), so you can tell a Tron build apart
+> `forge 1.9.0-dev (tron 0.3.1; <sha> <ts>)`), so you can tell a Tron build apart
 > from an upstream one and see which fidelity stage it carries.
 
 ---
@@ -136,6 +136,20 @@ by tests and/or confirmed live on Nile/mainnet.
 - The TUI debugger.
 
 ---
+
+### Script RPC and recovery (0.3.1)
+
+Pass the wallet base URL to `forge script --rpc-url`, for example
+`https://nile.trongrid.io`. Forge decodes the local TVM simulation using its
+compiled ABIs, reads the chain ID at `/jsonrpc` and submits native transactions
+through `/wallet/*`. A script that needs to read existing contracts during local
+execution can use an explicit `vm.rpc` call to the JSON-RPC endpoint.
+
+After an interrupted broadcast, keep both the broadcast and cache files. Run
+the same command with `--resume`. Forge checks the recorded txid before signing
+another transaction and restores the mapping from simulated CREATE addresses
+to confirmed TRON addresses for subsequent calls. This mapping applies to
+transaction destinations. Addresses embedded in calldata are unchanged.
 
 ## `[tron]` configuration reference
 

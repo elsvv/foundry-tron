@@ -7,7 +7,7 @@ use alloy_eips::eip2718::{Decodable2718, Encodable2718};
 use alloy_network::{Network, ReceiptResponse};
 use alloy_primitives::{Address, B256, Bytes};
 use eyre::{ContextCompat, Report, Result, bail, eyre};
-use forge_script_sequence::{ScriptSequence, TransactionWithMetadata};
+use forge_script_sequence::{ScriptSequence, TransactionWithMetadata, TronTxMeta};
 use foundry_cli::utils::Git;
 use foundry_common::{FoundryTransactionBuilder, fmt::UIfmt};
 use foundry_compilers::ArtifactId;
@@ -290,6 +290,16 @@ where
     /// Returns the endpoint used to reach the sequence at `index`.
     pub(crate) fn rpc_url(&self, index: usize) -> &str {
         self.rpc_override.as_deref().unwrap_or_else(|| self.sequences()[index].rpc_url())
+    }
+
+    pub(crate) fn record_tron_transaction(
+        &mut self,
+        sequence: usize,
+        index: usize,
+        metadata: TronTxMeta,
+        resolved: Option<Address>,
+    ) -> Result<()> {
+        self.recovery.record_tron_transaction(sequence, index, metadata, resolved)
     }
 
     pub(crate) fn signed_payload(&self, sequence: usize, index: usize) -> Option<&SignedPayload> {
